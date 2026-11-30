@@ -16,8 +16,26 @@ pub const SERVER_NAME: &str = "hoppy";
 /// The `hoppy` console CLI: this executable if it is the CLI, else its sibling.
 pub fn hoppy_cli_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot find this program's path")?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = exe.canonicalize().map(plain_path).unwrap_or(exe);
     cli_next_to(&exe)
+}
+
+/// Windows `canonicalize` returns verbatim paths (`\\?\C:\…`) that `claude` would store
+/// as such and some tools cannot run: back to `C:\…` when it is a plain drive path
+/// (`\\?\UNC\…` and other verbatim forms are left as they are).
+pub fn plain_path(p: PathBuf) -> PathBuf {
+    match strip_verbatim(&p.to_string_lossy()) {
+        Some(plain) => PathBuf::from(plain),
+        None => p,
+    }
+}
+
+/// `\\?\X:\rest` → `X:\rest`; anything else → `None`.
+fn strip_verbatim(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    let b = rest.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+        .then(|| rest.to_owned())
 }
 
 fn cli_name() -> &'static str {
@@ -56,12 +74,39 @@ pub fn add_args(hoppy: &Path) -> Vec<OsString> {
 /// The command to paste in a terminal when `claude` is not found.
 pub fn manual_command(hoppy: &Path) -> String {
     let p = hoppy.display().to_string();
-    let quoted = if p.contains(' ') {
-        format!("\"{p}\"")
+    let quoted = if cfg!(windows) {
+        quote_windows(&p)
     } else {
-        p
+        quote_unix(&p)
     };
     format!("claude mcp add --scope user {SERVER_NAME} -- {quoted} mcp")
+}
+
+/// A POSIX shell word: as is when only safe characters, else in single quotes (`'` →
+/// `'\''`).
+fn quote_unix(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:,@%".contains(&b));
+    if safe {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// A cmd/PowerShell argument: in double quotes when it has spaces or shell characters
+/// (Windows paths cannot contain `"`).
+fn quote_windows(s: &str) -> String {
+    let plain = !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || "&|<>^()%!'`;,=$@{}[]".contains(c));
+    if plain {
+        s.to_owned()
+    } else {
+        format!("\"{}\"", s.replace('"', ""))
+    }
 }
 
 /// The `claude` CLI on `PATH` (Windows: `claude.cmd`, `claude.exe`, `claude.bat` too), or in
@@ -73,8 +118,13 @@ pub fn find_claude() -> Option<PathBuf> {
     } else {
         &["claude"]
     };
+    // Empty or relative `PATH` entries would resolve against the current folder: skipped.
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
         .unwrap_or_default();
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".local").join("bin"));
@@ -206,9 +256,10 @@ mod tests {
                 "mcp"
             ]
         );
+        #[cfg(unix)]
         assert_eq!(
             manual_command(Path::new("/opt/My Apps/hoppy")),
-            "claude mcp add --scope user hoppy -- \"/opt/My Apps/hoppy\" mcp"
+            "claude mcp add --scope user hoppy -- '/opt/My Apps/hoppy' mcp"
         );
         let dir = tempfile::tempdir().unwrap();
         let gui = dir.path().join(if cfg!(windows) {
@@ -221,5 +272,34 @@ mod tests {
         assert_eq!(cli_next_to(&gui).unwrap(), dir.path().join(cli_name()));
         let cli = dir.path().join(cli_name());
         assert_eq!(cli_next_to(&cli).unwrap(), cli);
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(quote_unix("/usr/bin/hoppy"), "/usr/bin/hoppy");
+        assert_eq!(quote_unix("/opt/My Apps/hoppy"), "'/opt/My Apps/hoppy'");
+        assert_eq!(quote_unix("/tmp/it's/$(x)"), r"'/tmp/it'\''s/$(x)'");
+        assert_eq!(quote_unix(""), "''");
+        assert_eq!(
+            quote_windows(r"C:\Program Files\Hoppy\hoppy.exe"),
+            r#""C:\Program Files\Hoppy\hoppy.exe""#
+        );
+        assert_eq!(quote_windows(r"C:\Hoppy\hoppy.exe"), r"C:\Hoppy\hoppy.exe");
+        assert_eq!(quote_windows(r"C:\A&B\hoppy.exe"), r#""C:\A&B\hoppy.exe""#);
+    }
+
+    #[test]
+    fn verbatim_prefix_is_stripped_for_drive_paths() {
+        assert_eq!(
+            strip_verbatim(r"\\?\C:\Program Files\Hoppy\hoppy.exe").as_deref(),
+            Some(r"C:\Program Files\Hoppy\hoppy.exe")
+        );
+        assert_eq!(strip_verbatim(r"\\?\UNC\server\share\hoppy.exe"), None);
+        assert_eq!(strip_verbatim(r"C:\Hoppy\hoppy.exe"), None);
+        assert_eq!(strip_verbatim("/usr/bin/hoppy"), None);
+        assert_eq!(
+            plain_path(PathBuf::from("/usr/bin/hoppy")),
+            PathBuf::from("/usr/bin/hoppy")
+        );
     }
 }

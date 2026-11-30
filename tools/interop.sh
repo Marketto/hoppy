@@ -16,8 +16,9 @@ export PYTHONUNBUFFERED=1  # receivers' logs are read from files while they run
 REF="python3 -u $ROOT/tools/hoppy_ref.py"
 cargo build -q --manifest-path "$ROOT/Cargo.toml" -p hoppy
 cargo build -q --manifest-path "$ROOT/Cargo.toml" -p hoppy-core --example link_peer
-BIN="$ROOT/target/debug/hoppy"
-LINK_PEER="$ROOT/target/debug/examples/link_peer"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+BIN="$TARGET/debug/hoppy"
+LINK_PEER="$TARGET/debug/examples/link_peer"
 WORK="$(mktemp -d)"
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$WORK"; }

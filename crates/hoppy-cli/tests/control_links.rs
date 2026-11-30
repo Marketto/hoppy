@@ -11,7 +11,7 @@ use hoppy::control::{self, Client, ControlGuard, ControlState, ControlUi};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
     DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message, Offer,
-    Peer, ReceiveHandler, SessionInfo,
+    Peer, ReceiveHandler, SessionInfo, TrustState,
 };
 use serde_json::{Value, json};
 
@@ -51,9 +51,17 @@ struct LocalUser {
 }
 
 impl ControlUi for LocalUser {
-    fn confirm_ai_link(&self, d: &Peer, dir: LinkDir, ai: LinkAi, by: &str) -> bool {
+    fn confirm_ai_link(
+        &self,
+        d: &Peer,
+        dir: LinkDir,
+        ai: LinkAi,
+        by: &str,
+        trust: Option<TrustState>,
+        _: &str,
+    ) -> bool {
         self.asked.lock().unwrap().push(format!(
-            "{}/{}/{}/{by}",
+            "{}/{}/{}/{by}/{trust:?}",
             d.device.name,
             dir.as_str(),
             ai.as_str()
@@ -141,12 +149,22 @@ fn control_channel_end_to_end() {
     );
     assert_eq!(d["trust"], "new");
 
+    // A new device: an AI must use its exact id, not a name (nobody is asked).
+    let e = a
+        .client
+        .request(ai(
+            json!({"cmd": "link_open", "device": "pc-b", "ai": "off"}),
+        ))
+        .unwrap_err();
+    assert!(e.to_string().contains("exact id"), "{e}");
+    assert!(a.user.asked.lock().unwrap().is_empty());
+
     // The local user says no: nothing goes on the wire.
     *a.user.answer.lock().unwrap() = false;
     let e = a
         .client
         .request(ai(
-            json!({"cmd": "link_open", "device": "pc-b", "ai": "off"}),
+            json!({"cmd": "link_open", "device": "id-b", "ai": "off"}),
         ))
         .unwrap_err();
     assert!(e.to_string().contains("not allowed on this device"), "{e}");
@@ -162,14 +180,14 @@ fn control_channel_end_to_end() {
     let opened = a
         .client
         .request(ai(
-            json!({"cmd": "link_open", "device": "pc-b", "ai": "off"}),
+            json!({"cmd": "link_open", "device": "id-b", "ai": "off"}),
         ))
         .unwrap();
     let link_id = opened["link"]["id"].as_str().unwrap().to_string();
     assert_eq!(opened["link"]["dir"], "both");
     assert_eq!(
         a.user.asked.lock().unwrap().last().unwrap(),
-        "PC-B/both/off/ai",
+        "PC-B/both/off/ai/None",
         "the local user saw who asked"
     );
     let b_links = b.client.request(json!({"cmd": "links"})).unwrap();
@@ -217,6 +235,20 @@ fn control_channel_end_to_end() {
         (Some("link"), Some(link_id.as_str()))
     );
     let inbox = waiter.join().unwrap().unwrap();
+    // ai: auto: files asked by the AI go without a local question (LocalUser has none).
+    let auto_file = src.path().join("auto.txt");
+    std::fs::write(&auto_file, b"auto").unwrap();
+    let sent = a
+        .client
+        .request(ai(
+            json!({"cmd": "send_files", "to": "PC-B", "paths": [auto_file.to_str().unwrap()]}),
+        ))
+        .unwrap();
+    assert_eq!(sent["via"], "link");
+    assert_eq!(
+        std::fs::read(b.files.path().join("auto.txt")).unwrap(),
+        b"auto"
+    );
     let m = &inbox["messages"][0];
     assert_eq!(m["text"], "run the tests\nplease");
     assert_eq!(

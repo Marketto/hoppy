@@ -355,6 +355,32 @@ pub fn restart_explorer() -> Result<()> {
     }
 }
 
+/// Whether process `pid` is running (control channel: a `control.json` left by a crash
+/// names a dead process). Unix: `kill(pid, 0)` (a process of another user counts as gone:
+/// it cannot be our receiver). Windows: `OpenProcess` + `GetExitCodeProcess`.
+pub fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        match i32::try_from(pid) {
+            // SAFETY: signal 0 only checks that the process exists and may be signalled.
+            Ok(pid) if pid > 0 => unsafe { kill(pid, 0) == 0 },
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        win::process_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Hides the console window a child process would otherwise open (`hoppyw` is a GUI
 /// app, so `netsh`/`powershell` would flash a black window).
 pub fn no_window(cmd: &mut std::process::Command) {
@@ -737,6 +763,28 @@ pub mod win {
     }
 
     /// A process started through UAC; its handle is closed on drop.
+    /// See [`super::process_alive`].
+    pub fn process_alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: plain query; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // Exists but not ours to query (e.g. elevated): let the handshake decide.
+            // SAFETY: plain call.
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        // SAFETY: live handle from OpenProcess, valid out-pointer, closed exactly once.
+        unsafe {
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE as u32
+        }
+    }
+
     pub struct Elevated(usize);
 
     impl Elevated {

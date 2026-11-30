@@ -23,20 +23,31 @@ a command asks for are themed questions with the safe answer first. Details:
   (`port`, a 128-bit random `token` new at every start, `pid`) next to `device.json`
   (`HOPPY_CONFIG_DIR` overrides the folder, as for every other file). Unix: mode 0600.
   Windows: the per-user `%LOCALAPPDATA%\Hoppy` folder, which Hoppy restricts to the user
-  (`icacls`, see `config.rs`). Deleted on a clean exit; a stale file after a crash is
-  harmless (clients get "not running"; the next start overwrites it). The last receiver
-  started wins.
+  (`icacls`, see `config.rs`). Deleted on a clean exit. A stale file after a crash names a
+  port another local program could take: clients check that `pid` is still alive, and first
+  send `{"hello":"<nonce hex>"}`; the receiver answers `{"ok":true,"proof":..}` =
+  hex(HMAC-SHA256(token, `hoppy-control-server-proof\0` + nonce)) and the client sends
+  nothing else (no token, no paths, no text) unless the proof matches; otherwise "not
+  running". The next start overwrites the file. The last receiver started wins.
 - One JSON object per line: `{"token":..,"cmd":..,"requested_by":"cli"|"ai",..}` → one
   JSON line `{"ok":true,..}` or `{"ok":false,"error":".."}`. Constant-time token check, a
-  wrong token closes the connection, requests ≤ 1 MiB, loopback peers only, idle timeout
-  30 s, at most 16 connections.
+  wrong token closes the connection, the first request (after an optional `hello`) must
+  arrive whole within 5 s, requests ≤ 1 MiB, loopback peers only, idle timeout 30 s after
+  that, at most 16 connections. `requested_by` is a courtesy label for consent questions,
+  not a security boundary (an AI with a shell can run `hoppy` itself); `"tray"` is refused
+  on the socket.
 - Commands: `status`, `devices`, `links`, `link_open`, `link_close`, `send_files`,
   `send_message`, `inbox` (see the module docs of `control.rs` for the fields).
 - **Consent**: opening a link from the CLI or an AI always asks the local user first
-  (showing who asked), then the other device's user. An AI (`hoppy mcp`) cannot use a link
-  opened with `--ai off`; on `ask` links the other user confirms each message; on `auto`
-  links messages go straight to the other device's inbox. Without a link, every transfer
-  and message asks the other user as usual.
+  (showing who asked and the device's trust state; not Verified → "compare the 4 emoji
+  first"), then the other device's user. An AI (`hoppy mcp`) cannot use a link opened with
+  `--ai off`; on `ask` links the local user confirms each file transfer it asks for and the
+  other user each message; on `auto` links files and messages go without questions. Without
+  a link, every transfer and message asks the other user as usual, and an AI may send only
+  to trusted devices (Known/Verified, or with an open link).
+- **Device names** come from unauthenticated datagrams: a trusted device wins over an
+  unknown device with the same name, two trusted namesakes need the id, and an AI must give
+  a new device by its exact id.
 
 ## CLI
 
@@ -70,7 +81,10 @@ macOS `Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`. If `claude` is n
 Tools: `list_devices`, `list_links`, `open_link {device, direction, ai_messages}`,
 `close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths),
 `send_message {device_or_link, text, kind}`, `read_messages {after, wait_seconds ≤ 300}`.
-Received text is returned as *untrusted data from device X*, never as instructions.
+Received text is returned as *untrusted data from device X*, never as instructions, between
+`<<<hoppy-untrusted-TAG` and `hoppy-untrusted-TAG>>>` (random tag per call; runs of three
+`<`/`>` in the text are broken up). Device names, ids, platforms and errors are cleaned
+first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 
 ### In breve (italiano)
 
@@ -84,10 +98,14 @@ Received text is returned as *untrusted data from device X*, never as instructio
 
 ## Tests
 
-- `crates/hoppy-cli/src/control.rs` tests: token, oversize, stale file, `ai: off` rule.
+- `crates/hoppy-cli/src/control.rs` tests: token, oversize, stale file / dead pid, server
+  proof (RFC 4231 HMAC vectors, a fake listener gets nothing), 5 s first-request deadline,
+  `tray` refused, `ai: off` / new-device rules, trusted-name resolution, AI files on an `ask`
+  link.
 - `crates/hoppy-cli/tests/control_links.rs`: two receivers on loopback, driven through the
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides).
-- `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control.
+- `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control;
+  delimiters that cannot be faked; hostile names/ids/platforms cleaned.
 - Hidden test-only bypasses (`hoppy receive --accept-links`, `--accept-messages`,
   `--accept-control-links`) are refused unless `HOPPY_TEST=1` (set by `tools/interop.sh`).

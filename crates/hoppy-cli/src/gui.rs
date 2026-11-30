@@ -2054,25 +2054,39 @@ impl GuiControlUi {
 }
 
 impl ControlUi for GuiControlUi {
-    fn confirm_ai_link(&self, device: &Peer, dir: LinkDir, ai: LinkAi, requested_by: &str) -> bool {
+    fn confirm_ai_link(
+        &self,
+        device: &Peer,
+        dir: LinkDir,
+        ai: LinkAi,
+        requested_by: &str,
+        trust: Option<TrustState>,
+        fingerprint: &str,
+    ) -> bool {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log("control: link request refused (another question is open)");
             return false;
         };
-        let known = self.link.local.trust.get(&device.device.id);
-        let trust = known.as_ref().map(|e| {
-            if e.verified {
-                TrustState::Verified
-            } else {
-                TrustState::Known
-            }
-        });
-        let fingerprint = known.map(|e| e.fingerprint).unwrap_or_default();
-        let view = ai_link_dialog(self.s, device, dir, ai, requested_by, trust, &fingerprint);
+        let view = ai_link_dialog(self.s, device, dir, ai, requested_by, trust, fingerprint);
         let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
         diag::log(format!(
             "control: {requested_by} asked to link ({}, ai {}): allowed={yes}",
             dir.as_str(),
+            ai.as_str()
+        ));
+        yes
+    }
+
+    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> bool {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log("control: AI file send refused (another question is open)");
+            return false;
+        };
+        let view = ai_files_dialog(self.s, device, ai, paths);
+        let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
+        diag::log(format!(
+            "control: ai asked to send {} file(s) on a link (ai {}): allowed={yes}",
+            paths.len(),
             ai.as_str()
         ));
         yes

@@ -30,9 +30,12 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
    or an accepted session on the link), on `bye`, or on the next `link_unknown`. No
    keep-alive frame is needed: discovery announces every 5 s already are one.
 3. **AI consent is a property of the link** (`ai`): `off` (files only), `ask` (each message is
-   confirmed on the receiving device), `auto` (persistent, in the link's directions). The local
-   user consents when the link is opened from the tray, or, if an AI asks to open it, through a
-   local confirmation before anything goes on the wire.
+   confirmed on the receiving device; each file transfer an AI asks for is confirmed by the
+   local user first), `auto` (persistent, in the link's directions: messages and files go
+   without questions). The local user consents when the link is opened from the tray, or, if
+   an AI asks to open it, through a local confirmation before anything goes on the wire; that
+   confirmation shows the device's trust state and, unless it is Verified, warns to compare the
+   4 emoji first (spec §8.4).
 4. **Desktop control channel.** The running receiver (`hoppyw` or `hoppy receive`) owns the
    links and the inbox. It listens on `127.0.0.1` (ephemeral port) and writes
    `control.json` `{port, token}` (128-bit random token, file mode 0600 / user-only ACL) next to
@@ -50,11 +53,22 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
 
 ### Desktop implementation notes (points 4–5)
 - `crates/hoppy-cli/src/control.rs`: `control.json` also carries `pid`; each request names who
-  asked (`requested_by`: `cli`, `ai`, `tray`). A `link_open` through the channel always asks the
-  local user first, whoever asked. An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use
-  a link opened with `ai: off` at all (files or messages), refused locally; it may still send
-  without a link, which asks the other user as usual. Wrong token → connection closed; requests
-  ≤ 1 MiB; loopback only. How-to: `docs/platforms/desktop-links-mcp.md`.
+  asked (`requested_by`: `cli`, `ai`; `tray` only in-process, refused on the socket). A
+  `link_open` through the channel always asks the local user first, whoever asked, showing the
+  trust state. An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use a link opened with
+  `ai: off` at all (files or messages), refused locally; on an `ask` link its file transfers
+  need the local user (`ControlUi::confirm_ai_files`); without a link it may send only to a
+  trusted device (Known/Verified, or with an open link), which asks the other user as usual.
+  Device names come from unauthenticated datagrams: a trusted device wins over an unknown
+  namesake (every requester), two trusted namesakes need the id, and an AI must give a new
+  device by its exact id. Clients check that `pid` is alive and make the receiver prove it
+  knows the token (`hello` nonce → HMAC-SHA256) before sending anything. Wrong token →
+  connection closed; the first request must arrive within 5 s; requests ≤ 1 MiB; loopback
+  only. How-to: `docs/platforms/desktop-links-mcp.md`.
+- `hoppy mcp` cleans every network field before the model sees it (ids `[0-9A-Za-z_-]{1,64}`,
+  platforms from a fixed list, names/errors one clean line without `'` or `<<<`/`>>>` runs) and
+  wraps received text between `<<<hoppy-untrusted-TAG` … `hoppy-untrusted-TAG>>>` with a random
+  per-call tag.
 - `hoppy mcp --install` (`crates/hoppy-cli/src/claude_setup.rs`) runs
   `claude mcp add --scope user hoppy -- <hoppy CLI> mcp`, replacing an older entry.
 - The hidden consent bypasses used by automated tests (`hoppy receive --accept-links`,
@@ -69,6 +83,10 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   AI's own permission prompts still apply.
 - The control token is as sensitive as the user account it lives in; it is regenerated at every
   start and never leaves the machine.
+- `requested_by` is a courtesy label, not a security boundary: anything running as the user can
+  read the token and claim to be the CLI, and an AI with shell access can run `hoppy link|msg`
+  itself (or `hoppy send`). The AI rules protect a user who gives an AI only the MCP tools;
+  the remote user's questions (and the local link confirmation) still apply to every caller.
 - Older v1 nodes (no `links`) keep working; they are simply not offered links.
 - Link lifetime signals are unauthenticated: `bye` and the 60 s silence rule come from
   plaintext discovery datagrams, so anyone on the LAN can end a link early (denial of service).
