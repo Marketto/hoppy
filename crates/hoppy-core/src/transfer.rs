@@ -25,13 +25,13 @@ use crate::discovery::{
     same_ip,
 };
 use crate::guard::{Guard, MAX_ABORTS_PER_IP};
-use crate::links::{InboxEntry, Link, LinkEnd, Links, new_link_id};
+use crate::links::{InboxEntry, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id};
 use crate::protocol::{
     self, CRYPTO_VERSION, CallbackHello, Decision, DeviceInfo, FileEntry, HASH_LEN, LINKS_VERSION,
-    LinkAi, LinkDir, LinkField, LinkOp, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer,
-    TextKind, TransferResult, VERSION_V1,
+    LinkAi, LinkDir, LinkField, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer, TextKind,
+    TransferResult, VERSION_V1,
 };
-use crate::sanitize::{sanitize_file_name, unique_path};
+use crate::sanitize::unique_path;
 use crate::session::{
     Cipher, Initiator, MAX_HANDSHAKE_MESSAGE, NoiseReader, NoiseWriter, Responder, read_frame,
     write_frame,
@@ -291,6 +291,10 @@ pub fn open_link(
     let (outcome, key) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
     match (outcome, key) {
         (SendOutcome::Delivered, Some((key, name))) => {
+            // The peer recorded the link before its accept. If ours cannot be recorded now
+            // (another `open` filled the table meanwhile), the peer holds a link we do not:
+            // it ends there by the idle rule or at our next `link_unknown`, and is harmless
+            // meanwhile (only this device could use it).
             let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true);
             links
                 .table
@@ -312,9 +316,13 @@ pub fn close_link(
     discovery: Option<&Discovery>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<LinkSendOutcome, Error> {
+    // Forgotten first: even when the peer cannot be told (no capability, unreachable).
+    let pinned = local
+        .links
+        .as_ref()
+        .and_then(|l| l.table.remove(link_id, LinkEnd::Closed))
+        .map(|l| l.peer_key);
     let links = link_capable(peer, local)?;
-    let pinned = links.table.get(link_id).map(|l| l.peer_key);
-    links.table.remove(link_id, LinkEnd::Closed);
     let offer = control_offer(local, LinkField::close(link_id), None);
     let (stream, route) = connect(peer, discovery, true, progress)?;
     let rules = SessionRules::link(pinned);
@@ -430,10 +438,14 @@ fn control_offer(local: &Local, link: LinkField, message: Option<Message>) -> Of
     }
 }
 
-/// `link_unknown` drops our copy of the link too (spec §8.4).
+/// `link_unknown` drops our copy of the link too; an accepted session on the link keeps it
+/// alive (spec §8.4).
 fn link_outcome(links: &Links, id: &str, outcome: SendOutcome) -> LinkSendOutcome {
     match outcome {
-        SendOutcome::Delivered => LinkSendOutcome::Delivered,
+        SendOutcome::Delivered => {
+            links.table.touch(id, Instant::now());
+            LinkSendOutcome::Delivered
+        }
         SendOutcome::Declined(Some(r)) if r == "link_unknown" => {
             links.table.remove(id, LinkEnd::Unknown);
             LinkSendOutcome::LinkUnknown
@@ -815,17 +827,18 @@ fn send_session(
                 .as_ref()
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            // Spec §8.4: a link ends when the peer's key changes; nothing goes to a link
-            // peer with another key.
-            if let (Some(links), Some(p)) = (&local.links, &peer_key)
-                && links
-                    .table
-                    .for_peer(&p.id)
-                    .is_some_and(|l| l.peer_key != public)
+            // Spec §8.4: nothing goes to a linked device that answers with another key. The
+            // link stays: only its real peer (close, bye, silence) or this user ends it.
+            let linked_elsewhere = |l: &Links| {
+                peer_key.as_ref().is_some_and(|p| {
+                    l.table
+                        .for_peer(&p.id)
+                        .is_some_and(|link| link.peer_key != public)
+                })
+            };
+            if rules.expected_key.is_some_and(|k| k != public)
+                || local.links.as_ref().is_some_and(linked_elsewhere)
             {
-                links.table.end_peer(&p.id, LinkEnd::KeyChanged);
-            }
-            if rules.expected_key.is_some_and(|k| k != public) {
                 return Err(Error::KeyChanged(name));
             }
             progress(Progress::Session(info));
@@ -861,13 +874,8 @@ fn send_session(
                 " (old Hoppy version?)"
             }
         ))),
-        Err(Handshake::Failed(e)) => {
-            // Spec §8.4: a remembered key that changed ends the link with that device.
-            if let (Error::KeyChanged(_), Some(links)) = (&e, &local.links) {
-                links.table.end_peer(&peer.device.id, LinkEnd::KeyChanged);
-            }
-            Err(e)
-        }
+        // A remembered key that changed (KeyChanged) leaves any link as it is (spec §8.4).
+        Err(Handshake::Failed(e)) => Err(e),
     }
 }
 
@@ -1126,7 +1134,8 @@ pub fn receive_one(
         handler,
         remote_key: None,
     };
-    receive_offer(&mut reader, &mut writer, offer, session, &ctx)
+    let verdict = judge(&offer, None, local.links.as_ref().map(|l| &l.table));
+    receive_offer(&mut reader, &mut writer, offer, session, verdict, &ctx)
 }
 
 fn reject(writer: &mut dyn Write, reason: &str) {
@@ -1226,25 +1235,16 @@ fn receive_v1(
             return None;
         }
     };
-    if offer.sender.id != peer.id {
-        reject(&mut writer, "invalid_offer"); // the offer must come from the handshake's id
-        return None;
-    }
-    // Spec §8.4: a link ends when the peer's key changes.
-    if let Some(links) = &local.links
-        && links
-            .table
-            .for_peer(&peer.id)
-            .is_some_and(|l| l.peer_key != remote.public)
-    {
-        links.table.end_peer(&peer.id, LinkEnd::KeyChanged);
-    }
-    if state == TrustState::KeyChanged {
-        // The specific reason stays local: an impostor learns nothing (spec §7.4).
-        reject(&mut writer, "declined");
-        report_blocked(local, handler, from, &offer, &session, "key_changed");
-        return None;
-    }
+    // Spec §8.3 order: shape (incl. the handshake's id), KeyChanged, then the link rules.
+    let verdict = judge(
+        &offer,
+        Some(RemoteEnd {
+            id: &peer.id,
+            key: &remote.public,
+            trust: state,
+        }),
+        local.links.as_ref().map(|l| &l.table),
+    );
     let ctx = Ctx {
         from,
         dir,
@@ -1252,7 +1252,7 @@ fn receive_v1(
         handler,
         remote_key: Some(remote.public),
     };
-    receive_offer(&mut reader, &mut writer, offer, session, &ctx)
+    receive_offer(&mut reader, &mut writer, offer, session, verdict, &ctx)
 }
 
 /// What a connection's offer is handled with.
@@ -1265,32 +1265,43 @@ struct Ctx<'a> {
     remote_key: Option<[u8; 32]>,
 }
 
-/// Common to v0 and v1 once the offer is read: validate, ask, receive, answer.
+/// Common to v0 and v1 once the offer is read and judged ([`judge`]): ask, receive, answer.
 fn receive_offer(
     reader: &mut Box<dyn Read>,
     writer: &mut Box<dyn Write>,
     offer: Offer,
     session: SessionInfo,
+    verdict: Verdict,
     ctx: &Ctx<'_>,
 ) -> Option<Result<Vec<PathBuf>, Error>> {
-    if let Err(reason) = offer.validate(session.encrypted) {
-        reject(writer, reason);
-        return None;
+    match verdict {
+        Verdict::Reject(reason) => {
+            reject(writer, reason);
+            None
+        }
+        Verdict::Blocked => {
+            // The specific reason stays local: an impostor learns nothing (spec §7.4).
+            reject(writer, "declined");
+            report_blocked(
+                ctx.local,
+                ctx.handler,
+                ctx.from,
+                &offer,
+                &session,
+                "key_changed",
+            );
+            None
+        }
+        Verdict::AskFiles(names) => {
+            if !ctx.handler.decide(&offer, ctx.from, &session) {
+                reject(writer, "declined");
+                return None;
+            }
+            pin_on_yes(ctx, &session);
+            accept_and_receive(reader, writer, &offer, &names, ctx)
+        }
+        link_verdict => receive_link_offer(reader, writer, offer, session, link_verdict, ctx),
     }
-    if offer.link.is_some() || offer.message.is_some() {
-        return receive_link_offer(reader, writer, offer, session, ctx);
-    }
-    let Some(names) = sanitized_names(&offer) else {
-        reject(writer, "invalid_offer");
-        return None;
-    };
-    let (from, handler) = (ctx.from, ctx.handler);
-    if !handler.decide(&offer, from, &session) {
-        reject(writer, "declined");
-        return None;
-    }
-    pin_on_yes(ctx, &session);
-    accept_and_receive(reader, writer, &offer, &names, ctx)
 }
 
 /// TOFU: remembered once a person accepted (never on automatic accepts).
@@ -1349,51 +1360,37 @@ fn accept_without_files(writer: &mut Box<dyn Write>) {
     }
 }
 
-/// Spec §8.3 (the offer passed [`Offer::validate`], so it came in a v1 session). Returns
-/// `Some` only for files sent on a link; open/close/messages end here.
+/// Spec §8.3 after [`judge`] (so the offer came in a v1 session on a node with links).
+/// Returns `Some` only for files sent on a link; open/close/messages end here.
 fn receive_link_offer(
     reader: &mut Box<dyn Read>,
     writer: &mut Box<dyn Write>,
     offer: Offer,
     session: SessionInfo,
+    verdict: Verdict,
     ctx: &Ctx<'_>,
 ) -> Option<Result<Vec<PathBuf>, Error>> {
     let (from, handler) = (ctx.from, ctx.handler);
     let (Some(links), Some(key), Some(peer)) =
         (&ctx.local.links, ctx.remote_key, session.peer.as_ref())
     else {
-        reject(writer, "declined"); // this device does not take part in links
+        reject(writer, "declined"); // unreachable: `judge` needs all three for these verdicts
         return None;
     };
-    let Some(field) = &offer.link else {
-        // A message without a link: always asks.
-        let message = offer.message.as_ref()?;
-        if !handler.message_request(from, &offer, &session, None, message) {
-            reject(writer, "declined");
-            return None;
-        }
-        pin_on_yes(ctx, &session);
-        deliver_message(writer, links, peer, None, message, ctx);
-        return None;
-    };
-    match field.op {
-        LinkOp::Open => {
-            let (Some(wire_dir), Some(ai)) = (field.dir, field.ai) else {
-                reject(writer, "invalid_offer");
-                return None;
-            };
-            let dir = wire_dir.flipped();
-            if !links.table.has_room_for(&peer.id) {
-                reject(writer, "busy");
-                return None;
-            }
+    match verdict {
+        Verdict::AskLink { dir, ai } => {
+            let id = offer
+                .link
+                .as_ref()
+                .map(|f| f.id.clone())
+                .unwrap_or_default();
             if !handler.link_request(from, &offer, &session, dir, ai) {
                 reject(writer, "declined");
                 return None;
             }
-            let link = Link::new(&field.id, &peer.id, &peer.name, key, dir, ai, false);
+            let link = Link::new(&id, &peer.id, &peer.name, key, dir, ai, false);
             if links.table.insert(link.clone()).is_err() {
-                reject(writer, "busy");
+                reject(writer, "busy"); // filled up (or the id got taken) while asking
                 return None;
             }
             pin_on_yes(ctx, &session);
@@ -1401,46 +1398,47 @@ fn receive_link_offer(
             handler.link_opened(from, &link);
             None
         }
-        LinkOp::Close => {
-            links.table.close_from(&field.id, &key);
+        Verdict::Close => {
+            if let Some(field) = &offer.link {
+                links.table.close_from(&field.id, &key);
+            }
             accept_without_files(writer);
             None
         }
-        LinkOp::Use => {
-            let link = links
-                .table
-                .get(&field.id)
-                .filter(|l| l.peer_id == peer.id && l.peer_key == key);
-            let Some(link) = link else {
-                reject(writer, "link_unknown");
-                return None;
-            };
-            if !link.dir.can_receive() {
-                reject(writer, "link_direction");
+        Verdict::AskMessage(link) => {
+            let message = offer.message.as_ref()?;
+            if !handler.message_request(from, &offer, &session, link.as_ref(), message) {
+                reject(writer, "declined");
                 return None;
             }
+            pin_on_yes(ctx, &session);
+            if let Some(link) = &link {
+                links.table.touch(&link.id, Instant::now());
+            }
+            deliver_message(
+                writer,
+                links,
+                peer,
+                link.as_ref().map(|l| l.id.as_str()),
+                message,
+                ctx,
+            );
+            None
+        }
+        Verdict::DeliverMessage(link) => {
+            let message = offer.message.as_ref()?;
             links.table.touch(&link.id, Instant::now());
-            if let Some(message) = &offer.message {
-                let ok = match link.ai {
-                    LinkAi::Off => false,
-                    LinkAi::Auto => true,
-                    LinkAi::Ask => {
-                        handler.message_request(from, &offer, &session, Some(&link), message)
-                    }
-                };
-                if !ok {
-                    reject(writer, "declined");
-                    return None;
-                }
-                deliver_message(writer, links, peer, Some(&link.id), message, ctx);
-                return None;
-            }
+            deliver_message(writer, links, peer, Some(&link.id), message, ctx);
+            None
+        }
+        Verdict::LinkFiles(link, names) => {
             // Files on the link: accepted without asking (the user opted in at `open`).
-            let Some(names) = sanitized_names(&offer) else {
-                reject(writer, "invalid_offer");
-                return None;
-            };
+            links.table.touch(&link.id, Instant::now());
             accept_and_receive(reader, writer, &offer, &names, ctx)
+        }
+        Verdict::Reject(_) | Verdict::Blocked | Verdict::AskFiles(_) => {
+            reject(writer, "declined"); // handled by `receive_offer`
+            None
         }
     }
 }
@@ -1467,15 +1465,6 @@ fn deliver_message(
     let _ = protocol::write_json(writer, &ok);
     let _ = writer.flush();
     ctx.handler.message_received(ctx.from, &entry);
-}
-
-/// Spec §4 names of every file, or `None` if one cannot be made safe.
-fn sanitized_names(offer: &Offer) -> Option<Vec<String>> {
-    offer
-        .files
-        .iter()
-        .map(|f| sanitize_file_name(&f.name))
-        .collect()
 }
 
 fn receive_files(

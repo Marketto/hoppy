@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Cross-implementation test: Rust CLI <-> Python reference, both directions, plus discovery,
 # the callback fallback (spec §6), protocol v1 (spec §7: encryption, same SAS on both
-# ends, fallback to/from v0 nodes) and links/messages (spec §8, legs L1–L5; the Rust sender
-# side runs as the hoppy-core example `link_peer`). Run from the repo root: tools/interop.sh
+# ends, fallback to/from v0 nodes) and links/messages (spec §8, legs L1–L5 and, with Kotlin,
+# KL1–KL4; the Rust sender side runs as the hoppy-core example `link_peer`). Run from the repo
+# root: tools/interop.sh
 #
 # The Python reference encrypts in pure Python (~1 MB/s): its encrypted legs use a 256 KB
 # file. The Kotlin legs (K1–K9, with HOPPY_KT_CP) run the Android core against both, encrypted,
@@ -275,5 +276,59 @@ if [[ -n "${HOPPY_KT_CP:-}" ]]; then
     fail "a refused receiver must not get a plaintext fallback"
   fi
   grep -q "ReceiverBusyException" "$WORK/kt-busy.log" || fail "no busy: $(cat "$WORK/kt-busy.log")"
+
+  # Links (spec §8) with the Kotlin core. The Rust (L1) and Python (L5) link receivers are
+  # still running; the Kotlin link receiver is a fresh process (K9 left kt-in refusing).
+  # `--accept-links` is a test-only bypass: HOPPY_TEST=1 must be set for every Rust receiver.
+  export HOPPY_TEST=1
+  echo "KL1/4 links: Kotlin opens a link with the Rust receiver (files unasked, prompt, close, link_unknown)"
+  $KT link 47690 both auto "$WORK/small.bin" >"$WORK/kt-link-rs.log" 2>&1 || fail "$(cat "$WORK/kt-link-rs.log")"
+  cmp "$WORK/small.bin" "$WORK/rs-link/small.bin"
+  wait_for "$WORK/rs-link.log" "opened with InteropKotlin"
+  wait_for "$WORK/rs-link.log" "prompt #[0-9]* from InteropKotlin: hello from kotlin"
+  wait_for "$WORK/rs-link.log" "Link with InteropKotlin ended (ClosedByPeer)"
+  grep -q 'stale Declined(reason=link_unknown) dropped=true' "$WORK/kt-link-rs.log" || fail "no link_unknown: $(cat "$WORK/kt-link-rs.log")"
+  $KT msg 47690 "kotlin says hi" >"$WORK/kt-msg-rs.log" 2>&1 || fail "$(cat "$WORK/kt-msg-rs.log")"
+  wait_for "$WORK/rs-link.log" "text #[0-9]* from InteropKotlin: kotlin says hi"
+
+  echo "KL2/4 links: the Rust core opens a link with the Kotlin receiver"
+  $KT receive "$WORK/kt-link" 47683 47692 >"$WORK/kt-link.log" 2>&1 &
+  PIDS+=($!)
+  wait_for "$WORK/kt-link.log" "receiving on"
+  "$LINK_PEER" 127.0.0.1:47692 InteropKotlin "$WORK/small.bin" >"$WORK/rs-link-kt.log" \
+    || fail "link_peer → Kotlin: $(cat "$WORK/rs-link-kt.log")"
+  cmp "$WORK/small.bin" "$WORK/kt-link/small.bin"
+  for want in "link open dir=both ai=auto from InteropRustLink" "link files 1 (not asked)" "message prompt link hello from rust"; do
+    wait_for "$WORK/kt-link.log" "$want"
+  done
+
+  echo "KL3/4 links: Python opens a link with the Kotlin receiver (files, prompt, close, link_unknown)"
+  $REF link-open 127.0.0.1:47683 --dir both --ai ask "${PYK[@]}" >"$WORK/py-link-kt.json" 2>/dev/null \
+    || fail "link-open → Kotlin: $(cat "$WORK/py-link-kt.json")"
+  KLINK="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["link"]["id"])' "$WORK/py-link-kt.json")"
+  wait_for "$WORK/kt-link.log" "link open dir=both ai=ask from InteropPyLink"
+  $REF send 127.0.0.1:47683 "$WORK/nota 🐰.txt" --link "$KLINK" "${PYK[@]}" >"$WORK/py-link-kt-send.json" 2>/dev/null \
+    || fail "send --link → Kotlin: $(cat "$WORK/py-link-kt-send.json")"
+  sleep 0.3
+  cmp "$WORK/nota 🐰.txt" "$WORK/kt-link/nota 🐰.txt"
+  $REF msg 127.0.0.1:47683 "ciao dal python" --link "$KLINK" --kind prompt "${PYK[@]}" >"$WORK/py-msg-kt.json" 2>/dev/null \
+    || fail "msg → Kotlin: $(cat "$WORK/py-msg-kt.json")"
+  wait_for "$WORK/kt-link.log" "message prompt link ciao dal python"
+  $REF link-close 127.0.0.1:47683 "$KLINK" "${PYK[@]}" >/dev/null 2>&1 || fail "link-close → Kotlin"
+  if $REF msg 127.0.0.1:47683 "after close" --link "$KLINK" "${PYK[@]}" >"$WORK/py-stale-kt.json" 2>/dev/null; then
+    fail "a closed link still accepted a message on the Kotlin receiver"
+  fi
+  grep -q '"declined": "link_unknown"' "$WORK/py-stale-kt.json" || fail "no link_unknown: $(cat "$WORK/py-stale-kt.json")"
+
+  echo "KL4/4 links: Kotlin opens a link with the Python receiver (files, prompt, close, link_unknown)"
+  N="$(grep -c '"event": "link_unknown"' "$WORK/py-link.log" || true)"
+  $KT link 47691 both auto "$WORK/nota 🐰.txt" >"$WORK/kt-link-py.log" 2>&1 || fail "$(cat "$WORK/kt-link-py.log")"
+  cmp "$WORK/nota 🐰.txt" "$WORK/py-link/nota 🐰.txt"
+  for want in '"event": "link_opened", "id": "[0-9a-f]*", "peer": "InteropKotlin"' '"text": "hello from kotlin"' \
+              '"event": "link_closed", "id": "[0-9a-f]*", "peer": "InteropKotlin"'; do
+    wait_for "$WORK/py-link.log" "$want"
+  done
+  wait_more "$WORK/py-link.log" '"event": "link_unknown"' "$N"
+  grep -q 'stale Declined(reason=link_unknown) dropped=true' "$WORK/kt-link-py.log" || fail "no link_unknown: $(cat "$WORK/kt-link-py.log")"
 fi
 echo "interop OK"

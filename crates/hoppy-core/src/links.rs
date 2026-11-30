@@ -2,9 +2,15 @@
 //!
 //! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*. Links
 //! are **never persisted**: a restart ends them. They end on `close`, on the peer's `bye`,
-//! after [`LINK_IDLE`] without a datagram from the peer, when the peer's key changes, and on
-//! `link_unknown`. [`LinkTable::watch`] connects a table to [`Discovery`] for the last two
-//! datagram rules; expiry is checked lazily on every lookup and by [`LinkTable::prune`].
+//! after [`LINK_IDLE`] without a sign of life from the peer (a datagram, or a session on the
+//! link), and on `link_unknown`. A session that claims a linked peer's id with another key is
+//! refused ([`Verdict::Blocked`]) but does not end the link: `bye` and the idle rule are
+//! unauthenticated, so a LAN attacker can end a link early (denial of service) but never use
+//! it. [`LinkTable::watch`] connects a table to [`Discovery`] for the datagram rules and
+//! prunes idle links every few seconds; lookups prune too ([`LinkTable::prune`]).
+//!
+//! [`judge`] is the receiver's decision table (spec §8.3, in the spec's order); the
+//! `receiver_cases` vectors check it against the Kotlin and Python implementations.
 //!
 //! The [`Inbox`] keeps delivered messages (≤ [`INBOX_MAX_MESSAGES`], ≤ [`INBOX_MAX_BYTES`],
 //! oldest dropped first) for UIs, the CLI and the MCP server; it is never written to disk.
@@ -17,12 +23,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::crypto;
 use crate::discovery::{Discovery, PeerWatch};
-use crate::protocol::{self, LinkAi, LinkDir, TextKind};
+use crate::protocol::{self, LinkAi, LinkDir, LinkOp, Offer, TextKind};
+use crate::sanitize::sanitize_file_name;
+use crate::trust::TrustState;
 
 /// Links per node (spec §8.3).
 pub const MAX_LINKS: usize = 8;
 /// A link ends after this long without a discovery datagram from the peer (spec §8.4).
 pub const LINK_IDLE: Duration = Duration::from_secs(60);
+/// How often a watched table ([`LinkTable::watch`]) drops idle links on its own, so UIs and
+/// `on_end` hooks do not wait for the next lookup.
+pub const PRUNE_EVERY: Duration = Duration::from_secs(5);
 /// Inbox bounds (spec §8.3).
 pub const INBOX_MAX_MESSAGES: usize = 256;
 pub const INBOX_MAX_BYTES: usize = 4 << 20;
@@ -46,7 +57,8 @@ pub struct Link {
     pub created: Instant,
     /// Wall-clock creation time, for UIs (seconds since the Unix epoch).
     pub created_unix: u64,
-    /// Last sign of life of the peer (a datagram or a session on this link).
+    /// Last sign of life of the peer (a valid announce, query or callback datagram from its
+    /// id, or an accepted session on this link).
     pub last_seen: Instant,
 }
 
@@ -98,17 +110,20 @@ pub enum LinkEnd {
     Idle,
     /// The peer sent `bye` (switched off, stopped receiving).
     Bye,
-    /// A session from the peer's id came with another key.
-    KeyChanged,
     /// An accepted `open` with the same device replaced it.
     Replaced,
     /// The peer answered `link_unknown` (it restarted or dropped the link).
     Unknown,
 }
 
-/// The table is full (spec §8.3: at most [`MAX_LINKS`]); the receiver answers `busy`.
+/// Why [`LinkTable::insert`] refused a link; the receiver answers `busy` (spec §8.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableFull;
+pub enum NoRoom {
+    /// Already [`MAX_LINKS`] links with other devices.
+    Full,
+    /// A link with another device holds this id (never replaced).
+    IdTaken,
+}
 
 /// Called after a link ended (outside the table lock).
 pub type LinkEndHook = Arc<dyn Fn(&Link, LinkEnd) + Send + Sync>;
@@ -118,6 +133,8 @@ struct TableState {
     links: Vec<Link>,
     watch: Option<PeerWatch>,
     on_end: Option<LinkEndHook>,
+    /// A [`PRUNE_EVERY`] pruner thread runs for this table.
+    pruner: bool,
 }
 
 /// Thread-safe, cheap to clone (shared state). At most [`MAX_LINKS`] links and one per peer
@@ -144,12 +161,33 @@ impl LinkTable {
 
     /// Uses `discovery` for the 60 s idle rule (its last datagram per peer id) and ends a
     /// peer's link at once when it sends `bye`. Replaces the discovery's peer-gone hook.
+    /// Also starts a light thread that prunes idle links every [`PRUNE_EVERY`] (it holds
+    /// only a weak reference and stops when the table is dropped).
     pub fn watch(&self, discovery: &Discovery) {
-        self.lock().watch = Some(discovery.watch());
+        let start_pruner = {
+            let mut st = self.lock();
+            st.watch = Some(discovery.watch());
+            !std::mem::replace(&mut st.pruner, true)
+        };
         let table = self.clone();
         discovery.on_peer_gone(Arc::new(move |id: &str| {
             table.end_peer(id, LinkEnd::Bye);
         }));
+        if start_pruner {
+            let weak = Arc::downgrade(&self.0);
+            let spawned = std::thread::Builder::new()
+                .name("hoppy-link-pruner".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(PRUNE_EVERY);
+                        let Some(inner) = weak.upgrade() else { return };
+                        LinkTable(inner).prune(Instant::now());
+                    }
+                });
+            if spawned.is_err() {
+                self.lock().pruner = false; // lookups still prune
+            }
+        }
     }
 
     /// Called with every link that ends (any [`LinkEnd`]), e.g. to notify the user.
@@ -230,29 +268,42 @@ impl LinkTable {
 
     /// `false` if a new link with `peer_id` would exceed [`MAX_LINKS`].
     pub fn has_room_for(&self, peer_id: &str) -> bool {
-        self.prune(Instant::now());
-        let st = self.lock();
-        st.links.len() < MAX_LINKS || st.links.iter().any(|l| l.peer_id == peer_id)
+        self.room_for(None, peer_id).is_ok()
     }
 
-    /// Records `link`, replacing any link with the same peer device or id.
-    pub fn insert(&self, link: Link) -> Result<(), TableFull> {
+    /// Could an `open` with link `id` from `peer_id` be recorded now? (Spec §8.3: at most
+    /// [`MAX_LINKS`], one per device, an id held by another device is never replaced.)
+    pub fn room_for(&self, id: Option<&str>, peer_id: &str) -> Result<(), NoRoom> {
+        self.prune(Instant::now());
+        Self::room_in(&self.lock().links, id, peer_id)
+    }
+
+    fn room_in(links: &[Link], id: Option<&str>, peer_id: &str) -> Result<(), NoRoom> {
+        if id.is_some_and(|id| links.iter().any(|l| l.id == id && l.peer_id != peer_id)) {
+            return Err(NoRoom::IdTaken);
+        }
+        if links.len() >= MAX_LINKS && !links.iter().any(|l| l.peer_id == peer_id) {
+            return Err(NoRoom::Full);
+        }
+        Ok(())
+    }
+
+    /// Records `link`, replacing the older link with the same peer device. Refused (nothing
+    /// changes) at [`MAX_LINKS`] links with other devices, or when another device's link
+    /// holds the same id.
+    pub fn insert(&self, link: Link) -> Result<(), NoRoom> {
         self.prune(Instant::now());
         let ended: Vec<(Link, LinkEnd)> = {
             let mut st = self.lock();
+            Self::room_in(&st.links, Some(&link.id), &link.peer_id)?;
             let mut ended = Vec::new();
             st.links.retain(|l| {
-                let same = l.peer_id == link.peer_id || l.id == link.id;
+                let same = l.peer_id == link.peer_id;
                 if same {
                     ended.push((l.clone(), LinkEnd::Replaced));
                 }
                 !same
             });
-            if st.links.len() >= MAX_LINKS {
-                // Nothing was replaced (a replacement frees a slot): put back what we took.
-                st.links.extend(ended.into_iter().map(|(l, _)| l));
-                return Err(TableFull);
-            }
             st.links.push(link);
             ended
         };
@@ -286,7 +337,7 @@ impl LinkTable {
         }
     }
 
-    /// Ends every link with this peer device (bye, key change).
+    /// Ends every link with this peer device (bye).
     pub fn end_peer(&self, peer_id: &str, why: LinkEnd) -> Vec<Link> {
         let ended: Vec<(Link, LinkEnd)> = {
             let mut st = self.lock();
@@ -304,12 +355,136 @@ impl LinkTable {
         ended.into_iter().map(|(l, _)| l).collect()
     }
 
-    /// Records a sign of life of the link's peer (a session on the link).
+    /// Records a sign of life of the link's peer (an accepted session on the link).
     pub fn touch(&self, id: &str, now: Instant) {
         if let Some(l) = self.lock().links.iter_mut().find(|l| l.id == id)
             && now > l.last_seen
         {
             l.last_seen = now;
+        }
+    }
+}
+
+/// The remote end of a v1 session, as [`judge`] needs it.
+#[derive(Debug, Clone, Copy)]
+pub struct RemoteEnd<'a> {
+    /// Device id from the handshake.
+    pub id: &'a str,
+    /// Static public key from the handshake.
+    pub key: &'a [u8; 32],
+    /// Trust state of that id + key (spec §7.5).
+    pub trust: TrustState,
+}
+
+/// What a receiver does with an offer that parsed as JSON (spec §3, §7.5, §8.3), decided
+/// before anyone is asked. Pure: it changes nothing in the table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Decision `{"accept":false,"reason":…}` without asking.
+    Reject(&'static str),
+    /// KeyChanged (spec §7.5), or a session claiming a linked device's id with another key
+    /// (spec §8.4): wire `declined` without asking, the user is warned (`key_changed`). The
+    /// link, if any, stays.
+    Blocked,
+    /// Plain files: ask the user. Carries the sanitized names (spec §4).
+    AskFiles(Vec<String>),
+    /// `open`: ask the user; `dir` is seen from this device.
+    AskLink { dir: LinkDir, ai: LinkAi },
+    /// A message without a link, or on a link with `ai: ask`: ask the user.
+    AskMessage(Option<Link>),
+    /// `close`: accept and answer Result ok, no question (the caller removes the link if the
+    /// key matches).
+    Close,
+    /// Files on a link: accepted without asking. Carries the sanitized names.
+    LinkFiles(Link, Vec<String>),
+    /// A message on a link with `ai: auto`: delivered without asking.
+    DeliverMessage(Link),
+}
+
+impl Verdict {
+    /// `"accept"`, `"ask"` or the wire reason: the `expect` of the `receiver_cases` vectors.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Self::Reject(reason) => reason,
+            Self::Blocked => "declined",
+            Self::AskFiles(_) | Self::AskLink { .. } | Self::AskMessage(_) => "ask",
+            Self::Close | Self::LinkFiles(..) | Self::DeliverMessage(_) => "accept",
+        }
+    }
+}
+
+/// The receiver's checks in the order of spec §8.3: offer shape (the sender must be the
+/// handshake's id; [`Offer::validate`]), KeyChanged (and a linked id with another key), no
+/// link table → `declined`, `open` room → `busy`, link lookup → `link_unknown`, direction →
+/// `link_direction`, file names → `invalid_offer`, then `ai` / asking. `session`: `None` for
+/// a v0 (plaintext) session; `links`: `None` when this node does not take part in links.
+pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkTable>) -> Verdict {
+    if session.is_some_and(|s| offer.sender.id != s.id) {
+        return Verdict::Reject("invalid_offer"); // the offer must come from the handshake's id
+    }
+    if let Err(reason) = offer.validate(session.is_some()) {
+        return Verdict::Reject(reason);
+    }
+    let names = || -> Option<Vec<String>> {
+        offer
+            .files
+            .iter()
+            .map(|f| sanitize_file_name(&f.name))
+            .collect()
+    };
+    let Some(s) = session else {
+        // v0: `validate` refused any link or message.
+        return names().map_or(Verdict::Reject("invalid_offer"), Verdict::AskFiles);
+    };
+    if s.trust == TrustState::KeyChanged
+        || links.is_some_and(|t| t.for_peer(s.id).is_some_and(|l| &l.peer_key != s.key))
+    {
+        return Verdict::Blocked;
+    }
+    if offer.link.is_none() && offer.message.is_none() {
+        return names().map_or(Verdict::Reject("invalid_offer"), Verdict::AskFiles);
+    }
+    let Some(table) = links else {
+        return Verdict::Reject("declined"); // this node does not take part in links
+    };
+    let Some(field) = &offer.link else {
+        return Verdict::AskMessage(None); // a message without a link always asks
+    };
+    match field.op {
+        LinkOp::Open => {
+            let (Some(dir), Some(ai)) = (field.dir, field.ai) else {
+                return Verdict::Reject("invalid_offer"); // `validate` already refused it
+            };
+            if table.room_for(Some(&field.id), s.id).is_err() {
+                return Verdict::Reject("busy");
+            }
+            Verdict::AskLink {
+                dir: dir.flipped(),
+                ai,
+            }
+        }
+        LinkOp::Close => Verdict::Close,
+        LinkOp::Use => {
+            let found = table
+                .get(&field.id)
+                .filter(|l| l.peer_id == s.id && &l.peer_key == s.key);
+            let Some(link) = found else {
+                return Verdict::Reject("link_unknown");
+            };
+            if !link.dir.can_receive() {
+                return Verdict::Reject("link_direction");
+            }
+            if offer.message.is_some() {
+                return match link.ai {
+                    LinkAi::Off => Verdict::Reject("declined"),
+                    LinkAi::Ask => Verdict::AskMessage(Some(link)),
+                    LinkAi::Auto => Verdict::DeliverMessage(link),
+                };
+            }
+            match names() {
+                Some(names) => Verdict::LinkFiles(link, names),
+                None => Verdict::Reject("invalid_offer"),
+            }
         }
     }
 }
@@ -493,7 +668,11 @@ mod tests {
             t.insert(link(&format!("id{i}"), &format!("p{i}"))).unwrap();
         }
         assert!(!t.has_room_for("new"));
-        assert_eq!(t.insert(link("idx", "new")), Err(TableFull));
+        assert_eq!(t.insert(link("idx", "new")), Err(NoRoom::Full));
+        // An id held by another device is never replaced (spec §8.3: `busy`).
+        assert_eq!(t.room_for(Some("id2"), "p5"), Err(NoRoom::IdTaken));
+        assert_eq!(t.insert(link("id2", "p5")), Err(NoRoom::IdTaken));
+        assert_eq!(t.get("id2").unwrap().peer_id, "p2");
         assert_eq!(t.list().len(), MAX_LINKS);
         // Same peer: replaces, even when full.
         assert!(t.has_room_for("p3"));
@@ -511,6 +690,60 @@ mod tests {
         assert!(t.close_from("id3b", &[7u8; 32]).is_none(), "idempotent");
         assert_eq!(t.end_peer("p4", LinkEnd::Bye).len(), 1);
         assert_eq!(t.list().len(), MAX_LINKS - 2);
+    }
+
+    /// Spec §8.3 decision table: the `receiver_cases` vectors (shared with Kotlin and Python).
+    #[test]
+    fn receiver_cases_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
+        let cases = v["links"]["receiver_cases"].as_array().unwrap();
+        assert!(cases.len() >= 30);
+        let key = |hex: &str| -> [u8; 32] {
+            let mut k = [0u8; 32];
+            for (i, b) in k.iter_mut().enumerate() {
+                *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            k
+        };
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let table = case["link_table"].as_array().map(|entries| {
+                let t = LinkTable::new();
+                for e in entries {
+                    let s = |k: &str| e[k].as_str().unwrap();
+                    let link = Link::new(
+                        s("id"),
+                        s("peer_id"),
+                        "P",
+                        key(s("peer_key")),
+                        LinkDir::parse(s("dir")).unwrap(),
+                        LinkAi::parse(s("ai")).unwrap(),
+                        false,
+                    );
+                    t.insert(link).unwrap();
+                }
+                t
+            });
+            let trust = match case["session_trust"].as_str().unwrap() {
+                "new" => TrustState::New,
+                "known" => TrustState::Known,
+                "verified" => TrustState::Verified,
+                "key_changed" => TrustState::KeyChanged,
+                other => panic!("{name}: trust {other}"),
+            };
+            let session_key = key(case["session_key"].as_str().unwrap());
+            let remote = RemoteEnd {
+                id: case["session_id"].as_str().unwrap(),
+                key: &session_key,
+                trust,
+            };
+            let got = match serde_json::from_str::<Offer>(case["offer_json"].as_str().unwrap()) {
+                Ok(offer) => judge(&offer, Some(remote), table.as_ref()).summary(),
+                Err(_) => "invalid_offer",
+            };
+            assert_eq!(got, case["expect"].as_str().unwrap(), "{name}");
+        }
     }
 
     #[test]

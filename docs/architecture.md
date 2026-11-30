@@ -55,8 +55,10 @@ new frame. Files on a link skip the question; text messages land in a bounded in
 Rust: `hoppy_core::links` (`LinkTable`, `Inbox`, `Links` in `Local::with_links`),
 `transfer::{open_link, close_link, send_files_on_link, send_message}` and the
 `ReceiveHandler::{link_request, message_request, message_received, link_opened}` hooks;
-`LinkTable::watch(&Discovery)` applies the 60 s idle rule (`Discovery::last_heard`) and ends
-links on `bye`. Nothing about links is ever written to disk. The desktop control channel
+`LinkTable::watch(&Discovery)` applies the 60 s idle rule (`Discovery::last_heard`, pruned
+every 5 s) and ends links on `bye`. The receiver's checks are one pure decision table in
+each implementation (`links::judge`, Kotlin `LinkRules.judge`, Python `judge`), checked by the
+shared `receiver_cases` vectors. Nothing about links is ever written to disk. The desktop control channel
 and MCP server (ADR 0012 §4–5) sit on top of this API in the running receiver.
 
 ## Transport selection (target design, v1+)

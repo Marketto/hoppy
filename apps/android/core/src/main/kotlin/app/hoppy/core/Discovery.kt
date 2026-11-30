@@ -103,7 +103,7 @@ class DiscoveryNode(
 
     /**
      * The process's link table (spec §8): when set, datagrams advertise `"links":1`, and
-     * every announce/query keeps the sender's links alive, `bye` ends them, and links idle
+     * every announce/query/callback keeps the sender's links alive, `bye` ends them, and links idle
      * for 60 s end (checked every announce interval).
      */
     @Volatile var links: Links? = null
@@ -239,7 +239,10 @@ class DiscoveryNode(
                     udpSources.remove(msg.device.id)
                     if (peers.remove(msg.device.id) != null) notifyListeners()
                 }
-                DiscoveryMessage.CALLBACK -> handleCallback(msg, packet.address)
+                DiscoveryMessage.CALLBACK -> {
+                    links?.seen(msg.device.id) // any valid datagram from the id keeps its link alive (spec §8.4)
+                    handleCallback(msg, packet.address)
+                }
                 else -> {
                     val source = packet.socketAddress as InetSocketAddress
                     // While we wait for this id to connect back, only its known IP may speak

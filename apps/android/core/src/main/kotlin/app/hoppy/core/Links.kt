@@ -120,10 +120,75 @@ object LinkRules {
         if (v == null) return null
         val m = v as? Map<String, Any?> ?: throw InvalidOfferException("message is not an object")
         val text = m["text"] as? String ?: throw InvalidOfferException("message without text")
+        // A lone surrogate is not UTF-8 (Rust's JSON parser refuses it; Python cannot encode it).
+        if (hasLoneSurrogate(text)) throw InvalidOfferException("message text is not UTF-8")
         val bytes = text.toByteArray(Charsets.UTF_8).size
         if (bytes < 1 || bytes > MAX_TEXT_BYTES) throw InvalidOfferException("message text of $bytes bytes")
         val kind = if (m["kind"] == Message.PROMPT) Message.PROMPT else Message.TEXT
         return Message(kind, text)
+    }
+
+    /** A UTF-16 string with an unpaired surrogate (no UTF-8 form). */
+    internal fun hasLoneSurrogate(s: String): Boolean {
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= s.length || !Character.isLowSurrogate(s[i + 1])) return true
+                i += 2
+                continue
+            }
+            if (Character.isLowSurrogate(c)) return true
+            i++
+        }
+        return false
+    }
+
+    /**
+     * The receiver's checks in the order of spec §8.3, before anyone is asked: shape (the
+     * sender must be the handshake's id; [check]), KeyChanged (or a linked id with another
+     * key), no link table → `declined`, `open` room → `busy`, link lookup → `link_unknown`,
+     * direction → `link_direction`, file names → `invalid_offer`, then `ai` / asking. Same
+     * table as Rust `links::judge` and Python `judge` (the `receiver_cases` vectors).
+     * [peer]/[trust]: the v1 session (null for v0); [links]: null when this node does not
+     * take part in links. Pure: changes nothing.
+     */
+    fun judge(offer: Offer, peer: PeerKey?, trust: TrustState?, links: Links?): Verdict {
+        if (peer != null && offer.sender.id != peer.id) return Verdict.Reject("invalid_offer")
+        check(offer, encrypted = peer != null)?.let { return Verdict.Reject(it) }
+        val names = offer.files.map { FileNames.sanitize(it.name) }
+        fun named(): Verdict =
+            if (names.any { it == null }) Verdict.Reject("invalid_offer") else Verdict.AskFiles(names.map { it!! })
+        if (peer == null) return named() // v0: [check] refused any link or message
+        val linked = links?.forPeer(peer.id)
+        if (trust == TrustState.KEY_CHANGED || (linked != null && linked.peerFingerprint != peer.fingerprint)) {
+            return Verdict.Blocked
+        }
+        val link = offer.link
+        val message = offer.message
+        if (link == null && message == null) return named()
+        if (links == null) return Verdict.Reject("declined") // this node does not take part in links
+        if (link == null) return Verdict.AskMessage(null) // a message without a link always asks
+        return when (link.op) {
+            LinkOp.OPEN ->
+                if (!links.canAdd(peer.id, link.id)) Verdict.Reject("busy") else Verdict.AskLink(link.dir!!.flipped(), link.ai!!)
+            LinkOp.CLOSE -> Verdict.Close
+            LinkOp.USE -> {
+                val l = links.find(link.id, peer.id, peer.fingerprint) ?: return Verdict.Reject("link_unknown")
+                if (!l.dir.allowsIn) return Verdict.Reject("link_direction")
+                if (message != null) {
+                    when (l.ai) {
+                        LinkAi.OFF -> Verdict.Reject("declined")
+                        LinkAi.ASK -> Verdict.AskMessage(l)
+                        LinkAi.AUTO -> Verdict.DeliverMessage(l)
+                    }
+                } else if (names.any { it == null }) {
+                    Verdict.Reject("invalid_offer")
+                } else {
+                    Verdict.LinkFiles(l, names.map { it!! })
+                }
+            }
+        }
     }
 
     /**
@@ -159,6 +224,45 @@ object LinkRules {
         if (offer.files.any { FileNames.sanitize(it.name) == null }) return "invalid_offer"
         return check(offer, encrypted)
     }
+}
+
+/** What a receiver does with an offer ([LinkRules.judge]), decided before anyone is asked. */
+sealed class Verdict {
+    /** Decision `{"accept":false,"reason":…}` without asking. */
+    data class Reject(val reason: String) : Verdict()
+
+    /**
+     * KeyChanged (spec §7.5) or a session claiming a linked device's id with another key
+     * (§8.4): wire `declined` without asking, the user is warned (`key_changed`). Any link stays.
+     */
+    object Blocked : Verdict()
+
+    /** Plain files: ask the user. [names] are sanitized (spec §4). */
+    data class AskFiles(val names: List<String>) : Verdict()
+
+    /** `open`: ask the user; [dir] from this device's view. */
+    data class AskLink(val dir: LinkDir, val ai: LinkAi) : Verdict()
+
+    /** A message without a link ([link] null), or on a link with `ai: ask`: ask the user. */
+    data class AskMessage(val link: Link?) : Verdict()
+
+    /** `close`: accept + Result ok without asking (removed only if the key matches). */
+    object Close : Verdict()
+
+    /** Files on [link]: accepted without asking. */
+    data class LinkFiles(val link: Link, val names: List<String>) : Verdict()
+
+    /** A message on a link with `ai: auto`: delivered without asking. */
+    data class DeliverMessage(val link: Link) : Verdict()
+
+    /** `accept`, `ask` or the wire reason: the `expect` of the `receiver_cases` vectors. */
+    val summary: String
+        get() = when (this) {
+            is Reject -> reason
+            Blocked -> "declined"
+            is AskFiles, is AskLink, is AskMessage -> "ask"
+            Close, is LinkFiles, is DeliverMessage -> "accept"
+        }
 }
 
 /**
@@ -201,9 +305,12 @@ class Inbox {
     fun addListener(l: () -> Unit) { listeners += l }
     fun removeListener(l: () -> Unit) { listeners -= l }
 
-    fun add(peer: DeviceInfo, message: Message, linkId: String?): InboxMessage {
+    fun add(peer: DeviceInfo, message: Message, linkId: String?): InboxMessage = add(peer.id, peer.name, message, linkId)
+
+    /** [peerId]/[peerName]: from the session's handshake, never from the offer. */
+    fun add(peerId: String, peerName: String, message: Message, linkId: String?): InboxMessage {
         val m = synchronized(this) {
-            val m = InboxMessage(nextSeq++, peer.id, peer.name, message.kind, message.text, linkId, System.currentTimeMillis())
+            val m = InboxMessage(nextSeq++, peerId, peerName, message.kind, message.text, linkId, System.currentTimeMillis())
             list.addLast(m)
             bytes += m.bytes
             while (list.size > LinkRules.INBOX_MAX_MESSAGES || bytes > LinkRules.INBOX_MAX_BYTES) {
@@ -239,6 +346,10 @@ class Inbox {
 /**
  * The link table of a node (spec §8.3–8.4) plus its [inbox]. One per process, shared by the
  * sender, the receiver and discovery (which reports datagrams with [seen] / [peerGone]).
+ * A link stays alive while its peer shows signs of life: any valid announce, query or
+ * callback datagram from its id, or an accepted session on the link ([seen] for both). A
+ * session with another key never ends a link ([LinkRules.judge] refuses it): `bye` and the
+ * idle rule are unauthenticated, so a LAN attacker can end a link early but never use it.
  * Thread-safe; listeners run on the calling thread. [clock] is monotonic ms.
  */
 class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
@@ -263,10 +374,16 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
 
     fun get(id: String): Link? = list().firstOrNull { it.id == id }
 
-    /** An `open` from [peerId] could be recorded now (at most 8; one per peer is replaced). */
+    /**
+     * An `open` from [peerId] could be recorded now: at most 8 (one per peer, replaced), and
+     * [id], if given, not held by another peer's link.
+     */
     @Synchronized
-    fun canAdd(peerId: String): Boolean =
-        byId.values.any { it.peerId == peerId } || byId.size < LinkRules.MAX_LINKS
+    fun canAdd(peerId: String, id: String? = null): Boolean {
+        val clash = id?.let { byId[it] }
+        if (clash != null && clash.peerId != peerId) return false
+        return byId.values.any { it.peerId == peerId } || byId.size < LinkRules.MAX_LINKS
+    }
 
     /**
      * Records [link], replacing an older one with the same peer. False (nothing changed) at
@@ -301,12 +418,10 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
     fun find(id: String, peerId: String, fingerprint: String): Link? =
         get(id)?.takeIf { it.peerId == peerId && it.peerFingerprint == fingerprint }
 
-    /** A session showed [peerId] with [fingerprint]: links pinned to another key end (spec §8.4). */
-    fun observeKey(peerId: String, fingerprint: String) {
-        removeIf { it.peerId == peerId && it.peerFingerprint != fingerprint }
-    }
-
-    /** A discovery datagram from [peerId] (announce / query). Remembered only for linked peers. */
+    /**
+     * A sign of life of [peerId]: a valid announce, query or callback datagram from its id, or
+     * an accepted session on its link (spec §8.4). Remembered only for linked peers.
+     */
     @Synchronized
     fun seen(peerId: String) {
         if (byId.values.any { it.peerId == peerId }) lastSeen[peerId] = clock()

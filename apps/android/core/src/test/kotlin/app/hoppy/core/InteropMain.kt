@@ -14,7 +14,8 @@ import kotlin.system.exitProcess
  *   send-peer UDP_PORT [--no-direct] FILE...  (discovers 127.0.0.1:UDP_PORT; callback, spec §6)
  *   peers SEED_PORT
  *   link UDP_PORT DIR AI [FILE...]   (spec §8: open a link (DIR/AI from this side), send FILEs on it,
- *                                     a `prompt` message if AI != off, then close; prints each step)
+ *                                     a `prompt` message if AI != off, close, then use the closed
+ *                                     link once more (must be `link_unknown`); prints each step)
  *   msg UDP_PORT TEXT                (a message without a link: the receiver asks)
  *
  * `receive` implements §8 like `hoppy receive --yes`: it accepts link requests and messages
@@ -138,6 +139,13 @@ fun main(args: Array<String>) {
                         println("message $last")
                     }
                     println("close ${TransferClient.closeLink(peer, local, link, node)}")
+                    // A stale copy of the closed link: the receiver must answer link_unknown,
+                    // and this side forgets it again.
+                    local.links!!.add(link)
+                    val stale = TransferClient.sendMessage(peer, local, Message(Message.TEXT, "after close"), node, printer, link)
+                    val dropped = local.links!!.get(link.id) == null
+                    println("stale $stale dropped=$dropped")
+                    if (stale != SendOutcome.Declined("link_unknown") || !dropped) return@runCatching stale
                     last
                 }
             }

@@ -120,6 +120,62 @@ class LinksTest {
     }
 
     @Test
+    fun callbackJsonVector() {
+        val text = lv()["callback_json"] as String
+        val msg = DiscoveryMessage.decode(text.toByteArray())
+        assertNotNull(msg)
+        assertEquals(DiscoveryMessage.CALLBACK, msg.type)
+        assertEquals(1, msg.links)
+        assertEquals(1, msg.crypto)
+        assertEquals(text, String(msg.encode()))
+    }
+
+    /** Spec §8.3 decision table, shared with Rust (`links::judge`) and Python (`judge`). */
+    @Test
+    fun receiverCasesVector() {
+        val cases = lv()["receiver_cases"] as List<Map<String, Any?>>
+        assertTrue(cases.size >= 30)
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
+        for (case in cases) {
+            val name = case["name"] as String
+            val table = (case["link_table"] as List<Map<String, Any?>>?)?.let { entries ->
+                Links().also { t ->
+                    for (e in entries) {
+                        val link = Link(
+                            e["id"] as String, e["peer_id"] as String, "P", Crypto.fingerprint(hex(e["peer_key"] as String)),
+                            LinkDir.fromWire(e["dir"] as String)!!, LinkAi.fromWire(e["ai"] as String)!!, false, HandshakeGuard.nowMs(),
+                        )
+                        assertTrue(t.add(link), name)
+                    }
+                }
+            }
+            val trust = when (case["session_trust"]) {
+                "new" -> TrustState.NEW
+                "known" -> TrustState.KNOWN
+                "verified" -> TrustState.VERIFIED
+                "key_changed" -> TrustState.KEY_CHANGED
+                else -> error("$name: trust ${case["session_trust"]}")
+            }
+            val peer = PeerKey(case["session_id"] as String, "P", "linux", Crypto.fingerprint(hex(case["session_key"] as String)))
+            val got = try {
+                LinkRules.judge(Offer.from(Json.decodeObject(case["offer_json"] as String)), peer, trust, table).summary
+            } catch (e: ProtocolException) {
+                "invalid_offer"
+            }
+            assertEquals(case["expect"], got, name)
+        }
+    }
+
+    @Test
+    fun loneSurrogatesAreInvalid() {
+        val s = """"sender":{"id":"a","name":"A","platform":"linux"},"files":[]"""
+        for (text in listOf("\\ud800", "\\udc00", "a\\ud83d", "\\udc00\\ud800")) {
+            assertEquals("invalid_offer", LinkRules.checkJson(Json.decodeObject("""{$s,"message":{"kind":"text","text":"$text"}}""")), text)
+        }
+        assertNull(LinkRules.checkJson(Json.decodeObject("""{$s,"message":{"kind":"text","text":"\ud83d\udc30"}}""")), "a pair is fine")
+    }
+
+    @Test
     fun lenientLinksVector() {
         val list = lv()["lenient_links"] as List<Map<String, Any?>>
         for (case in list) {
@@ -256,11 +312,11 @@ class LinksTest {
         assertNotNull(links.find(l1.id, "p1", "fp-p1"))
         assertNull(links.find(l1.id, "p2", "fp-p1"))
         assertNull(links.find(l1.id, "p1", "fp-other"))
-        // A new key for that device ends its link.
-        links.observeKey("p1", "fp-p1")
-        assertNotNull(links.forPeer("p1"))
-        links.observeKey("p1", "fp-new")
-        assertNull(links.forPeer("p1"))
+        // An id held by another device is never replaced (busy).
+        assertFalse(links.canAdd("p9", l1.id))
+        assertFalse(links.add(links.newLink(key("p9"), LinkDir.BOTH, LinkAi.OFF, false, id = l1.id)))
+        assertEquals("p1", links.get(l1.id)!!.peerId)
+        assertTrue(links.canAdd("p1", l1.id), "the same device may reopen it")
         // bye
         links.peerGone("p2")
         assertNull(links.forPeer("p2"))
@@ -456,8 +512,20 @@ class LinksTest {
         // The impostor's session reaches the real receiver (key check on the sender passes),
         // but the receiver remembers another key for "tx-id": declined (KeyChanged, spec §7.5).
         assertEquals(SendOutcome.Declined("declined"), out.getOrNull())
-        // Another key for that device id ends its links (spec §8.4).
-        assertNull(rx.links!!.forPeer(me.id))
+        // Another key never ends the link (spec §8.4): only its real peer, bye, silence, the user.
+        assertNotNull(rx.links!!.forPeer(me.id))
+        // Even without a remembered key, the link's key refuses plain files from that id, unasked.
+        rx.trust.forget(me.id)
+        rec.asked.clear()
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendToPeer(peer, impostor, listOf(file()), null))
+        assertTrue(rec.asked.isEmpty())
+        assertNotNull(rx.links!!.forPeer(me.id))
+        // Sender side: another device answering as "rx-id" with another key gets nothing; the link stays.
+        val fake = Local.ephemeral(rxDev, Links())
+        val fakePeer = peerAt(server(fake, Rec(acceptFiles = true)))
+        assertFailsWith<KeyChangedException> { TransferClient.sendToPeer(fakePeer, tx, listOf(file()), null) }
+        assertFailsWith<KeyChangedException> { TransferClient.sendMessage(fakePeer, tx, Message(Message.TEXT, "x"), null, link = link) }
+        assertNotNull(tx.links!!.forPeer(rxDev.id))
 
         // At the limit the receiver answers busy without asking.
         val full = Local.ephemeral(rxDev, Links())
@@ -493,8 +561,9 @@ class LinksTest {
         val port = server(rx, Rec())
         assertFailsWith<LinksUnsupportedException> { TransferClient.openLink(peerAt(port, links = null), tx, LinkDir.BOTH, LinkAi.OFF, null) }
         assertFailsWith<LinksUnsupportedException> { TransferClient.openLink(peerAt(port, crypto = 0), tx, LinkDir.BOTH, LinkAi.OFF, null) }
-        // A node without §8 answers invalid_offer (it would not have advertised `links`).
-        assertEquals(SendOutcome.Declined("invalid_offer"), TransferClient.openLink(peerAt(port), tx, LinkDir.BOTH, LinkAi.OFF, null))
+        // A node without §8 declines (spec §8.3; it would not have advertised `links`).
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.openLink(peerAt(port), tx, LinkDir.BOTH, LinkAi.OFF, null))
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peerAt(port), tx, Message(Message.TEXT, "hi"), null))
     }
 
     @Test
@@ -516,6 +585,29 @@ class LinksTest {
             assertEquals("invalid_offer", Protocol.readJson(s.getInputStream())["reason"])
         }
         assertTrue(rx.links!!.list().isEmpty())
+    }
+
+    @Test
+    fun callbackDatagramsKeepLinksAlive() {
+        val clock = Clock()
+        val links = Links { clock.now }
+        val node = DiscoveryNode(DeviceInfo("n1", "N1", "linux"), bindPort = 0, useMulticast = false)
+        node.links = links
+        node.start()
+        try {
+            links.add(links.newLink(key("peer"), LinkDir.BOTH, LinkAi.OFF, true))
+            clock.now += 50_000
+            val cb = DiscoveryMessage(
+                DiscoveryMessage.CALLBACK, DeviceInfo("peer", "P", "linux"), 40_000,
+                "00112233445566778899aabbccddeeff", "someone-else", crypto = 1, links = 1,
+            ).encode()
+            java.net.DatagramSocket().use { it.send(java.net.DatagramPacket(cb, cb.size, InetAddress.getLoopbackAddress(), node.localPort)) }
+            Thread.sleep(500)
+            clock.now += 20_000 // 70 s after the open, 20 s after the callback
+            assertEquals(listOf("peer"), links.list().map { it.peerId })
+        } finally {
+            node.stop()
+        }
     }
 
     @Test

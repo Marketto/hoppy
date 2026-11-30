@@ -26,7 +26,10 @@ Usage:
   hoppy_ref.py link-close HOST[:PORT] ID   close a link
   hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt]
                                            send a text message (spec §8)
-  hoppy_ref.py send ... --link ID          send files on a link (no question on the peer)
+  hoppy_ref.py send ... --link ID          send files on a link (no question on the peer); this
+                                           one-shot tool keeps no link table, so it does not
+                                           check that the peer still has the link's pinned key
+                                           (the receiver does: another key is declined)
 Common options: --v0 behaves exactly like a v0 (old) node: no encryption, no `crypto`
 field; --key FILE / --trust FILE keep the device key / trust store (default: in memory);
 --require-encryption refuses plaintext; --no-links behaves like a v1 node without links
@@ -783,7 +786,9 @@ def message_kind(message: dict) -> str:
 
 class LinkTable:
     """Spec §8.3: links in memory only, ≤ 8 and one per peer device; idle after 60 s without
-    a datagram from the peer (`heard`, fed by the announcer), ended by `bye`."""
+    a sign of life from the peer (`heard`: valid announce/query/callback datagrams from its
+    id, fed by the announcer; `touch`: an accepted session on the link), ended by `bye`. A
+    session with another key never ends a link (`judge` refuses it)."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -813,20 +818,37 @@ class LinkTable:
         with self.lock:
             return self.links.get(lid)
 
-    def has_room_for(self, peer_id: str) -> bool:
+    def _room(self, lid: str | None, peer_id: str) -> bool:
+        if lid is not None and lid in self.links and self.links[lid]["peer_id"] != peer_id:
+            return False  # an id held by another device is never replaced
+        return len(self.links) < MAX_LINKS or any(l["peer_id"] == peer_id for l in self.links.values())
+
+    def has_room_for(self, peer_id: str, lid: str | None = None) -> bool:
         self.prune()
         with self.lock:
-            return len(self.links) < MAX_LINKS or any(l["peer_id"] == peer_id for l in self.links.values())
+            return self._room(lid, peer_id)
+
+    def for_peer(self, peer_id: str) -> dict | None:
+        self.prune()
+        with self.lock:
+            return next((l for l in self.links.values() if l["peer_id"] == peer_id), None)
 
     def insert(self, link: dict) -> bool:
+        """Records `link`, replacing the older link with the same device. False (nothing
+        changes) at 8 links with other devices or when another device's link holds the id."""
         self.prune()
         with self.lock:
-            for lid in [i for i, l in self.links.items() if l["peer_id"] == link["peer_id"] or i == link["id"]]:
-                del self.links[lid]
-            if len(self.links) >= MAX_LINKS:
+            if not self._room(link["id"], link["peer_id"]):
                 return False
+            for lid in [i for i, l in self.links.items() if l["peer_id"] == link["peer_id"]]:
+                del self.links[lid]
             self.links[link["id"]] = {**link, "last_seen": time.monotonic()}
             return True
+
+    def touch(self, lid: str) -> None:
+        with self.lock:
+            if lid in self.links:
+                self.links[lid]["last_seen"] = time.monotonic()
 
     def close_from(self, lid: str, key: bytes) -> bool:
         with self.lock:
@@ -835,10 +857,64 @@ class LinkTable:
                 return True
             return False
 
-    def end_if_key_differs(self, peer_id: str, key: bytes) -> None:
-        with self.lock:
-            for lid in [i for i, l in self.links.items() if l["peer_id"] == peer_id and l["key"] != key]:
-                del self.links[lid]
+
+
+def judge(offer, info: dict, links: LinkTable | None) -> tuple[str, object]:
+    """The receiver's checks in the order of spec §8.3, before anyone is asked: shape (the
+    sender must be the handshake's id, `offer_shape`), KeyChanged (or a linked id with another
+    key), no link table → declined, `open` room → busy, link lookup → link_unknown, direction
+    → link_direction, file names → invalid_offer, then `ai` / asking. Same table as Rust
+    `links::judge` and Kotlin `LinkRules.judge`. `info`: {"encrypted": False} for v0, else
+    the session (peer, public, trust). Returns (verdict, data):
+    ("reject", reason) · ("blocked", None) · ("ask_files", names) · ("ask_link", (view, ai))
+    · ("ask_message", link or None) · ("close", None) · ("link_files", (link, names)) ·
+    ("deliver", link)."""
+    encrypted = info["encrypted"]
+    sender = offer.get("sender") if isinstance(offer, dict) and isinstance(offer.get("sender"), dict) else {}
+    if encrypted and sender.get("id") != info["peer"]["id"]:
+        return "reject", "invalid_offer"  # the offer must come from the handshake's id
+    reason = offer_shape(offer, encrypted)
+    if reason:
+        return "reject", reason
+    names = [sanitize(f["name"]) for f in offer["files"]]
+    named = ("reject", "invalid_offer") if None in names else None
+    if not encrypted:
+        return named or ("ask_files", names)  # v0: offer_shape refused any link or message
+    peer, key = info["peer"], info["public"]
+    linked = links.for_peer(peer["id"]) if links is not None else None
+    if info["trust"] == "key_changed" or (linked is not None and not hmac.compare_digest(linked["key"], key)):
+        return "blocked", None
+    link, message = offer.get("link"), offer.get("message")
+    if link is None and message is None:
+        return named or ("ask_files", names)
+    if links is None:
+        return "reject", "declined"  # this node does not take part in links
+    if link is None:
+        return "ask_message", None  # a message without a link always asks
+    if link["op"] == "open":
+        if not links.has_room_for(peer["id"], link["id"]):
+            return "reject", "busy"
+        return "ask_link", (DIR_VIEW[link["dir"]], link["ai"])
+    if link["op"] == "close":
+        return "close", None
+    found = links.get(link["id"])
+    if not found or found["peer_id"] != peer["id"] or not hmac.compare_digest(found["key"], key):
+        return "reject", "link_unknown"
+    if found["dir"] == "send":  # from this side: only sends, never receives
+        return "reject", "link_direction"
+    if message is not None:
+        return {"off": ("reject", "declined"), "ask": ("ask_message", found), "auto": ("deliver", found)}[found["ai"]]
+    return named or ("link_files", (found, names))
+
+
+def verdict_summary(verdict: tuple[str, object]) -> str:
+    """"accept", "ask" or the wire reason: the `expect` of the receiver_cases vectors."""
+    kind, data = verdict
+    if kind == "reject":
+        return str(data)
+    if kind == "blocked":
+        return "declined"
+    return "ask" if kind.startswith("ask_") else "accept"
 
 
 class Inbox:
@@ -1186,27 +1262,20 @@ def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
             write_json(stream, {"accept": False, "reason": "declined"})  # specific reason stays local
             log(f"refused plaintext offer from {sender.get('name')}: that device encrypts")
             return
-        if info["encrypted"] and sender.get("id") != info["peer"]["id"]:
-            write_json(stream, {"accept": False, "reason": "invalid_offer"})
+        kind, data = judge(first, info, ident.links if LINKS_MODE else None)  # spec §8.3 order
+        if kind == "reject":
+            if data == "link_unknown":
+                event(log, event="link_unknown", id=offer["link"]["id"], peer=info["peer"]["name"])
+            write_json(stream, {"accept": False, "reason": data})
             return
-        if info["encrypted"]:
-            ident.links.end_if_key_differs(info["peer"]["id"], info["public"])  # spec §8.4
-        if info["encrypted"] and info["trust"] == "key_changed":
+        if kind == "blocked":
             write_json(stream, {"accept": False, "reason": "declined"})  # specific reason stays local
             log(f"WARNING: the key of {info['peer']['name']} has changed: offer refused")
             return
-        reason = offer_shape(first, info["encrypted"])
-        if reason:
-            write_json(stream, {"accept": False, "reason": reason})
+        if kind != "ask_files":
+            handle_link_offer(stream, offer, kind, data, info, ident, out, log)
             return
-        files = offer["files"]
-        names = [sanitize(f["name"]) for f in files]
-        if offer.get("link") is not None or offer.get("message") is not None:
-            handle_link_offer(stream, offer, names, info, ident, out, log)
-            return
-        if None in names:
-            write_json(stream, {"accept": False, "reason": "invalid_offer"})
-            return
+        files, names = offer["files"], data
         log(f"offer from {sender.get('name')}: {describe(info)}")
         # This tool accepts automatically, so it never remembers keys on accept (TOFU needs a
         # person's yes, spec §7.5); keys are remembered when it sends or verifies.
@@ -1249,62 +1318,48 @@ def event(log, **fields) -> None:
     log(json.dumps(fields, ensure_ascii=False))
 
 
-def handle_link_offer(stream, offer: dict, names: list, info: dict, ident: Identity, out: Path, log) -> None:
-    """Spec §8.3 on a valid v1 offer with `link` and/or `message`. This tool "asks the user"
-    through --accept-links / --accept-messages (declined without them)."""
+def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: Identity, out: Path, log) -> None:
+    """Spec §8.3 after `judge` (a v1 offer with `link` and/or `message`). This tool "asks the
+    user" through --accept-links / --accept-messages (declined without them)."""
     peer, key = info["peer"], info["public"]
     link, message = offer.get("link"), offer.get("message")
     no = lambda reason: write_json(stream, {"accept": False, "reason": reason})  # noqa: E731
-    if not LINKS_MODE:
-        return no("declined")  # --no-links: this node does not take part in links
 
-    def deliver(link_id: str | None) -> None:
+    def deliver(found: dict | None) -> None:
+        link_id = found["id"] if found else None
+        if link_id:
+            ident.links.touch(link_id)  # an accepted session keeps the link alive (§8.4)
         write_json(stream, {"accept": True})
         e = ident.inbox.push(peer["id"], peer["name"], link_id, message_kind(message), message["text"])
         write_json(stream, {"ok": True})
         event(log, event="message", **e)
 
-    if link is None:
-        if not ident.accept_messages:
-            return no("declined")
-        return deliver(None)
+    if kind == "ask_message":
+        return deliver(data) if ident.accept_messages else no("declined")
+    if kind == "deliver":
+        return deliver(data)
     lid = link["id"]
-    if link["op"] == "open":
-        view = DIR_VIEW[link["dir"]]
-        if not ident.links.has_room_for(peer["id"]):
-            return no("busy")
+    if kind == "ask_link":
+        view, ai = data
         if not ident.accept_links:
             event(log, event="link_declined", id=lid, peer=peer["name"])
             return no("declined")
         if not ident.links.insert({"id": lid, "peer_id": peer["id"], "peer_name": peer["name"], "key": key,
-                                   "dir": view, "ai": link["ai"]}):
+                                   "dir": view, "ai": ai}):
             return no("busy")
         write_json(stream, {"accept": True})
         write_json(stream, {"ok": True})
-        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, ai=link["ai"])
+        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, ai=ai)
         return
-    if link["op"] == "close":
+    if kind == "close":
         if ident.links.close_from(lid, key):
             event(log, event="link_closed", id=lid, peer=peer["name"])
         write_json(stream, {"accept": True})
         write_json(stream, {"ok": True})
         return
-    found = ident.links.get(lid)
-    if not found or found["peer_id"] != peer["id"] or not hmac.compare_digest(found["key"], key):
-        event(log, event="link_unknown", id=lid, peer=peer["name"])
-        return no("link_unknown")
-    if found["dir"] == "send":  # from this side: only sends, never receives
-        return no("link_direction")
-    with ident.links.lock:
-        found["last_seen"] = time.monotonic()
-    if message is not None:
-        ai = found["ai"]
-        if ai == "off" or (ai == "ask" and not ident.accept_messages):
-            return no("declined")
-        return deliver(lid)
-    if None in names:
-        return no("invalid_offer")
-    write_json(stream, {"accept": True})  # files on a link: no question (spec §8.3)
+    found, names = data  # "link_files": no question (spec §8.3)
+    ident.links.touch(lid)
+    write_json(stream, {"accept": True})
     receive_files(stream, offer["files"], names, out, peer["name"], log, note=f" on link {lid}")
 
 
@@ -1394,7 +1449,7 @@ def announcer(ident: Identity, port: int, out: Path | None = None, udp_port: int
             continue
         if m["type"] == "bye":
             ident.links.bye(m["id"])  # spec §8.4
-        else:
+        else:  # a valid announce, query or callback (any `to`): a sign of life of its `id` (§8.4)
             ident.links.saw(m["id"])
         if m["type"] == "query":
             s.sendto(msg("announce", device, port), addr)
@@ -1885,15 +1940,23 @@ def links_vectors() -> dict:
         offer(link={"id": lid}),
         offer(),
     ]
+    # Lone surrogates are not UTF-8 (spec §8.2): the JSON escape is written by hand, since
+    # Python strings could carry them but no UTF-8 encoder can.
+    for surrogate in ("\\ud800", "\\udc00", "a\\ud83d"):
+        bad.append(offer(message=text("SURROGATE")).replace("SURROGATE", surrogate))
     code = "00112233445566778899aabbccddeeff"
     return {
         "_comment": "Spec §8 (links and messages). Generated by `python3 tools/hoppy_ref.py vectors --links`. "
                     "valid_offers / lenient_offers pass in a v1 session (valid_offers also re-serialize to the "
                     "same bytes); every invalid_offers entry is answered with its reason; invalid_in_v0 are "
                     "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` to the "
-                    "receiver's view.",
+                    "receiver's view; callback_json is a §6 callback datagram from a node with links; "
+                    "receiver_cases is the §8.3 decision table (link table, v1 session, offer -> accept / ask / "
+                    "reason), run by every implementation.",
         "announce_json": j({"hoppy": 0, "type": "announce", **dev_r, "port": 47471, "crypto": 1, "links": 1}),
         "callback_hello_json": j({"id": dev_r["id"], "token": code, "crypto": 1, "links": 1}),
+        "callback_json": j({"hoppy": 0, "type": "callback", **dev_i, "port": 50123, "token": code,
+                            "to": dev_r["id"], "crypto": 1, "links": 1}),
         "valid_offers": valid,
         "lenient_offers": lenient,
         "invalid_offers": [{"json": b, "reason": "invalid_offer"} for b in bad],
@@ -1901,7 +1964,85 @@ def links_vectors() -> dict:
         "lenient_links": [{"value": v, "links": lenient_links(v)}
                           for v in (True, False, -1, 1.5, "1", None, {"v": 2}, 300, 2, 0)],
         "dir_views": dict(DIR_VIEW),
+        "receiver_cases": receiver_cases(dev_i, lid, offer, op, text, a_txt),
     }
+
+
+def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
+    """Spec §8.3 decision table for `judge` (Rust `links::judge`, Kotlin `LinkRules.judge`):
+    a link table (null = no links on this node; `dir` from the receiver's view), the v1
+    session (handshake id, static key, trust state), the offer and the expected answer:
+    "accept" (without asking), "ask" or the Decision reason."""
+    k_tx, k_other, k_evil = "11" * 32, "22" * 32, "33" * 32
+    other = "00000000-0000-4000-8000-000000000009"
+
+    def lk(i=lid, peer=dev_i["id"], key=k_tx, d="both", ai="ask") -> dict:
+        return {"id": i, "peer_id": peer, "peer_key": key, "dir": d, "ai": ai}
+
+    full = [lk(f"{n + 1:032x}", f"00000000-0000-4000-8000-0000000001{n:02d}", k_other) for n in range(MAX_LINKS)]
+    bad_name = [{"name": "..", "size": 1}]
+    use_files, use_bad = offer(a_txt, link=op("use")), offer(bad_name, link=op("use"))
+    use_msg = offer(link=op("use"), message=text("hi"))
+    opening = offer(link=op("open", dir="send", ai="ask"))
+    cases = [
+        ("plain files ask", [], None, None, offer(a_txt), "ask"),
+        ("plain files with a bad name", [], None, None, offer(bad_name), "invalid_offer"),
+        ("no link table: plain files still ask", None, None, None, offer(a_txt), "ask"),
+        ("no link table: open", None, None, None, opening, "declined"),
+        ("no link table: use", None, None, None, use_files, "declined"),
+        ("no link table: message", None, None, None, offer(message=text("hi")), "declined"),
+        ("open asks", [], None, None, opening, "ask"),
+        ("open with the table full", full, None, None, opening, "busy"),
+        ("open replaces the same device's link when full", full[:-1] + [lk(f"{99:032x}")], None, None, opening, "ask"),
+        ("open with an id held by another device", [lk(peer=other, key=k_other)], None, None, opening, "busy"),
+        ("open with the id of this device's link", [lk()], None, None, opening, "ask"),
+        ("close of an unknown link", [], None, None, offer(link=op("close")), "accept"),
+        ("close of a known link", [lk()], None, None, offer(link=op("close")), "accept"),
+        ("close of another device's link", [lk(peer=other, key=k_other)], None, None, offer(link=op("close")), "accept"),
+        ("use of an unknown link", [], None, None, use_files, "link_unknown"),
+        ("use of another device's link", [lk(peer=other, key=k_other)], None, None, use_files, "link_unknown"),
+        ("use against the direction", [lk(d="send")], None, None, use_files, "link_direction"),
+        ("files on a link", [lk(d="recv")], None, None, use_files, "accept"),
+        ("files on a link with a bad name", [lk()], None, None, use_bad, "invalid_offer"),
+        ("link_unknown before bad names", [], None, None, use_bad, "link_unknown"),
+        ("link_direction before bad names", [lk(d="send")], None, None, use_bad, "link_direction"),
+        ("message on a link, ai off", [lk(ai="off")], None, None, use_msg, "declined"),
+        ("message on a link, ai ask", [lk(ai="ask")], None, None, use_msg, "ask"),
+        ("message on a link, ai auto", [lk(ai="auto")], None, None, use_msg, "accept"),
+        ("message against the direction", [lk(d="send", ai="auto")], None, None, use_msg, "link_direction"),
+        ("message without a link", [], None, None, offer(message=text("hi")), "ask"),
+        ("KeyChanged before the link rules", [lk(ai="auto")], None, "key_changed", use_msg, "declined"),
+        ("KeyChanged before link_unknown", [], None, "key_changed", use_files, "declined"),
+        ("shape before KeyChanged", [], None, "key_changed", offer(a_txt, link=op("open", dir="both", ai="ask")),
+         "invalid_offer"),
+        ("a linked id with another key: use", [lk(ai="auto")], k_evil, "new", use_msg, "declined"),
+        ("a linked id with another key: close", [lk()], k_evil, "new", offer(link=op("close")), "declined"),
+        ("a linked id with another key: plain files", [lk()], k_evil, "new", offer(a_txt), "declined"),
+        ("the sender is not the handshake's id", [lk()], None, None, use_files, "invalid_offer"),
+    ]
+    out = []
+    for name, table, key, trust, raw, want in cases:
+        sid = other if name.startswith("the sender is not") else dev_i["id"]
+        out.append({"name": name, "link_table": table, "session_id": sid, "session_key": key or k_tx,
+                    "session_trust": trust or "known", "offer_json": raw, "expect": want})
+    return out
+
+
+def run_receiver_case(case: dict) -> str:
+    """`judge` on one receiver_cases entry: "accept", "ask" or the reason."""
+    table = None
+    if case["link_table"] is not None:
+        table = LinkTable()
+        for l in case["link_table"]:
+            if not table.insert({**l, "peer_name": "P", "key": bytes.fromhex(l["peer_key"])}):
+                raise ValueError(f"cannot build the table of {case['name']}")
+    info = {"encrypted": True, "peer": {"id": case["session_id"], "name": "P"},
+            "public": bytes.fromhex(case["session_key"]), "trust": case["session_trust"]}
+    try:
+        offer = json.loads(case["offer_json"])
+    except ValueError:
+        return "invalid_offer"
+    return verdict_summary(judge(offer, info, table))
 
 
 def links_checks(want: dict) -> int:
@@ -1942,6 +2083,17 @@ def links_checks(want: dict) -> int:
     hello = callback_hello(h["id"], h["token"], crypto=True)
     if hello[9:].decode() != want["callback_hello_json"]:
         fail("callback hello encoding")
+    cb = decode(want["callback_json"].encode())
+    if cb is None or lenient_links(cb.get("links")) != LINKS_VERSION:
+        fail("callback datagram with links")
+    elif msg("callback", {k: cb[k] for k in ("id", "name", "platform")}, cb["port"], token=cb["token"],
+             to=cb["to"]).decode() != want["callback_json"]:
+        fail("callback datagram encoding")
+    if len(want["receiver_cases"]) < 30:
+        fail("receiver_cases is too short")
+    for c in want["receiver_cases"]:
+        if (got_case := run_receiver_case(c)) != c["expect"]:
+            fail(f"receiver case {c['name']!r}: {got_case}, expected {c['expect']}")
     # Link table: one per peer, 8 in total, 60 s idle, close needs the key, bye ends it.
     t = LinkTable()
     for i in range(MAX_LINKS):
@@ -1950,7 +2102,10 @@ def links_checks(want: dict) -> int:
               not t.insert({"id": "f" * 32, "peer_id": "new", "peer_name": "N", "key": b"k", "dir": "both", "ai": "off"}),
               t.insert({"id": "e" * 32, "peer_id": "p1", "peer_name": "P", "key": b"k", "dir": "send", "ai": "off"}),
               t.get(f"{1:032x}") is None, t.get("e" * 32)["dir"] == "send",
-              not t.close_from("e" * 32, b"x"), t.close_from("e" * 32, b"k"), not t.close_from("e" * 32, b"k")]
+              not t.close_from("e" * 32, b"x"), t.close_from("e" * 32, b"k"), not t.close_from("e" * 32, b"k"),
+              # an id held by another device is never replaced (busy)
+              not t.insert({"id": f"{4:032x}", "peer_id": "p5", "peer_name": "P", "key": b"k", "dir": "both", "ai": "ask"}),
+              t.get(f"{4:032x}")["peer_id"] == "p4"]
     t.bye("p2")
     checks += [t.get(f"{2:032x}") is None]
     now = time.monotonic()
@@ -2017,7 +2172,8 @@ def main() -> int:
                    help="accept messages that would ask a person (tests only)")
     s = sub.add_parser("send", parents=[common, target])
     s.add_argument("files", nargs="+", type=Path)
-    s.add_argument("--link", help="send on this link (spec §8: the receiver does not ask)")
+    s.add_argument("--link", help="send on this link (spec §8: the receiver does not ask; "
+                                  "the peer's pinned key is not checked here, the receiver checks it)")
     lo = sub.add_parser("link-open", parents=[common, target], help="open a link (spec §8)")
     lo.add_argument("--dir", choices=("send", "recv", "both"), default="both", help="seen from this side")
     lo.add_argument("--ai", choices=("off", "ask", "auto"), default="ask")

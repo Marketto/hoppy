@@ -24,10 +24,11 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
    allowed direction are accepted without asking. Everything about names, `.hoppy-part` and
    hashes is unchanged.
 2. **Bound to the device key, held in memory only.** A link pins the peer's static key; a
-   `use` from the same id with another key is `link_unknown`. Links are never written to disk,
-   so a restart, shutdown or app exit ends them; the peer drops them after 60 s without a
-   datagram, on `bye`, or on the next `link_unknown`. No keep-alive frame is needed: discovery
-   announces every 5 s already are one.
+   session from the same id with another key is refused like KeyChanged (and does not end the
+   link). Links are never written to disk, so a restart, shutdown or app exit ends them; the
+   peer drops them after 60 s without a sign of life (announce, query or callback datagram,
+   or an accepted session on the link), on `bye`, or on the next `link_unknown`. No
+   keep-alive frame is needed: discovery announces every 5 s already are one.
 3. **AI consent is a property of the link** (`ai`): `off` (files only), `ask` (each message is
    confirmed on the receiving device), `auto` (persistent, in the link's directions). The local
    user consents when the link is opened from the tray, or, if an AI asks to open it, through a
@@ -69,3 +70,7 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
 - The control token is as sensitive as the user account it lives in; it is regenerated at every
   start and never leaves the machine.
 - Older v1 nodes (no `links`) keep working; they are simply not offered links.
+- Link lifetime signals are unauthenticated: `bye` and the 60 s silence rule come from
+  plaintext discovery datagrams, so anyone on the LAN can end a link early (denial of service).
+  Nobody else can use one: every `use`/`close` needs a session with the pinned key, and a
+  session claiming the device's id with another key is refused without ending the link.

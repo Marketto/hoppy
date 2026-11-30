@@ -1735,6 +1735,21 @@ fn links_need_capability_encryption_and_v1() {
         let r = open_link(&peer, &me, None, LinkDir::Both, LinkAi::Ask, &mut |_| {});
         assert!(matches!(r, Err(Error::Input(_))), "{peer:?}: {r:?}");
     }
+    // close_link forgets the local link first, even when the peer cannot be told.
+    let stale_id = "b".repeat(32);
+    let stale = Link::new(
+        &stale_id,
+        "rx",
+        "Receiver",
+        [1u8; 32],
+        LinkDir::Both,
+        LinkAi::Ask,
+        true,
+    );
+    links_of(&me).table.insert(stale).unwrap();
+    let r = close_link(&stale_id, &peer_at(&r_local, addr), &me, None, &mut |_| {});
+    assert!(matches!(r, Err(Error::Input(_))), "{r:?}");
+    assert!(links_of(&me).table.get(&stale_id).is_none());
     let no_links = local("tx", "Sender");
     let r = open_link(
         &link_peer(&r_local, addr),
@@ -1781,17 +1796,17 @@ fn links_need_capability_encryption_and_v1() {
     assert!(rx.link_requests.lock().unwrap().is_empty());
 }
 
-/// Spec §8.4: a device that comes back with another key loses its link (and is blocked as
-/// KeyChanged), and the sender drops a link whose peer presents another key.
+/// Spec §8.4: a session that claims a linked device's id with another key is refused on
+/// both sides, and the link stays (only its real peer, bye, silence or the user end it).
 #[test]
-fn key_change_ends_the_link() {
+fn key_mismatch_is_refused_and_the_link_stays() {
     let (addr, _out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
     let me = local("tx", "Sender").with_links(Links::new());
     let peer = link_peer(&r_local, addr);
     let link = open(&peer, &me, LinkDir::Both, LinkAi::Auto);
     assert!(links_of(&r_local).table.get(&link.id).is_some());
 
-    // Same id "tx", new key, the old link id: KeyChanged, and the receiver's link is gone.
+    // Same id "tx", new key, the old link id: KeyChanged, refused; the link is still there.
     let impostor = local("tx", "Sender").with_links(Links::new());
     links_of(&impostor).table.insert(link.clone()).unwrap();
     let r = send_message(
@@ -1808,10 +1823,25 @@ fn key_change_ends_the_link() {
         LinkSendOutcome::Declined(Some("declined".into())),
         "KeyChanged is declined before any link rule"
     );
-    assert!(links_of(&r_local).table.get(&link.id).is_none());
+    assert!(links_of(&r_local).table.get(&link.id).is_some());
     assert!(rx.received.lock().unwrap().is_empty());
+    // Not even a plain file offer from that id + key gets through while the link exists
+    // (the trust store did not pin "tx" here: the link's key is enough).
+    let (addr_b, _ob, rx_b, r_b) = start_link_receiver_as(
+        LinkRx::new(true, true),
+        local("rxb", "RB").with_links(Links::new()),
+    );
+    let peer_b = link_peer(&r_b, addr_b);
+    let link_b = open(&peer_b, &me, LinkDir::Both, LinkAi::Auto);
+    r_b.trust.forget("tx").unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"x").unwrap();
+    let r = send_files(addr_b, &impostor, &[file.path().to_path_buf()], &mut |_| {});
+    assert_eq!(r.unwrap(), SendOutcome::Declined(Some("declined".into())));
+    assert_eq!(*rx_b.decide_calls.lock().unwrap(), 0, "never asked");
+    assert!(links_of(&r_b).table.get(&link_b.id).is_some());
 
-    // Sender side: the peer at that id answers with another key → the link ends, nothing sent.
+    // Sender side: the peer at that id answers with another key → nothing sent, link kept.
     let (addr2, _o2, _rx2, _r2) = start_link_receiver(LinkRx::new(true, true));
     let me2 = local("tx2", "S2").with_links(Links::new());
     let fake = Link::new(
@@ -1835,10 +1865,13 @@ fn key_change_ends_the_link() {
         &mut |_| {},
     );
     assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
-    assert!(links_of(&me2).table.list().is_empty());
+    assert_eq!(links_of(&me2).table.list().len(), 1);
+    // Plain files to that id are refused too while the link pins another key.
+    let r = send_files(addr2, &me2, &[file.path().to_path_buf()], &mut |_| {});
+    assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
 
     // The sender remembers the receiver's key; the receiver comes back with a new one: the
-    // handshake stops with KeyChanged and the link with it ends.
+    // handshake stops with KeyChanged; the link stays (it ends by the idle rule or the user).
     let rx3 = || local("rx3", "R3").with_links(Links::new());
     let (addr3, _o3, _x3, r3) = start_link_receiver_as(LinkRx::new(true, true), rx3());
     let link3 = open(&link_peer(&r3, addr3), &me, LinkDir::Both, LinkAi::Auto);
@@ -1853,7 +1886,7 @@ fn key_change_ends_the_link() {
         &mut |_| {},
     );
     assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
-    assert!(links_of(&me).table.get(&link3.id).is_none());
+    assert!(links_of(&me).table.get(&link3.id).is_some());
 }
 
 /// Spec §8.4 with discovery: `bye` ends a link at once; datagrams keep it alive

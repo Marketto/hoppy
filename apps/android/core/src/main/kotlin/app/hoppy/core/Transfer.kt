@@ -96,8 +96,9 @@ class Local(
     val sessionDeadlineMs: Long = TransferClient.SESSION_DEADLINE_MS,
     /**
      * Links and messages (spec §8): the process's link table and inbox (share one per
-     * process). Null: this node does not implement §8 (offers carrying `link` / `message`
-     * are invalid, nothing is advertised).
+     * process). Null: this node does not take part in §8: valid offers carrying `link` /
+     * `message` are `declined` in v1 sessions (`invalid_offer` only in v0, where they never
+     * belong), and nothing is advertised.
      */
     val links: Links? = null,
 ) {
@@ -203,7 +204,7 @@ object TransferClient {
         // On a link (spec §8.3 `use`): the receiver accepts without asking.
         requireLinks(peer, local)
         val offer = Offer(local.device, sources.map { FileEntry(it.name, it.size) }, LinkField(LinkOp.USE, link.id))
-        return onLink(local, link) { exchange(peer, local, offer, sources, node, listener, pinnedTo(local, link)) }
+        return onLink(local, link) { exchange(peer, local, offer, sources, node, listener, pinnedTo(link)) }
     }
 
     /** Callback only (spec §6); [sendToPeer] calls this when the direct connect fails. */
@@ -242,6 +243,10 @@ object TransferClient {
         val outcome = exchange(peer, local, offer, emptyList(), node, listener) { info -> key = info.peer }
         if (outcome == SendOutcome.Delivered) {
             val k = key ?: throw ProtocolException("no session key")
+            // The peer recorded the link before its accept. If ours cannot be recorded now
+            // (another `open` filled the table meanwhile), the peer holds a link we do not:
+            // it ends there by the idle rule or at our next `link_unknown`, and is harmless
+            // meanwhile (only this device could use it).
             if (!links.add(links.newLink(k, dir, ai, openedHere = true, id = id))) return SendOutcome.Declined("busy")
         }
         return outcome
@@ -275,7 +280,7 @@ object TransferClient {
         require(bytes in 1..LinkRules.MAX_TEXT_BYTES) { "message text must be 1–${LinkRules.MAX_TEXT_BYTES} bytes" }
         if (link == null) return exchange(peer, local, Offer(local.device, emptyList(), message = message), emptyList(), node, listener)
         val offer = Offer(local.device, emptyList(), LinkField(LinkOp.USE, link.id), message)
-        return onLink(local, link) { exchange(peer, local, offer, emptyList(), node, listener, pinnedTo(local, link)) }
+        return onLink(local, link) { exchange(peer, local, offer, emptyList(), node, listener, pinnedTo(link)) }
     }
 
     private fun requireLinks(peer: Peer, local: Local): Links {
@@ -284,18 +289,21 @@ object TransferClient {
         return links
     }
 
-    /** The session must reach the key the link is bound to (spec §8.3). */
-    private fun pinnedTo(local: Local, link: Link): (SessionInfo) -> Unit = { info ->
+    /** The session must reach the key the link is bound to (spec §8.3); the link stays either way (§8.4). */
+    private fun pinnedTo(link: Link): (SessionInfo) -> Unit = { info ->
         if (info.peer?.fingerprint != link.peerFingerprint) {
-            local.links?.remove(link.id)
             throw CryptoException("the device answering is not the one this link was opened with")
         }
     }
 
-    /** `link_unknown`: the peer no longer has the link (restarted, closed): forget it (spec §8.4). */
+    /**
+     * `link_unknown`: the peer no longer has the link (restarted, closed): forget it. An
+     * accepted session keeps it alive (spec §8.4).
+     */
     private fun onLink(local: Local, link: Link, run: () -> SendOutcome): SendOutcome {
         val outcome = run()
         if (outcome is SendOutcome.Declined && outcome.reason == "link_unknown") local.links?.remove(link.id)
+        if (outcome == SendOutcome.Delivered) local.links?.seen(link.peerId)
         return outcome
     }
 
@@ -429,10 +437,12 @@ object TransferClient {
         if (!expectedId.isNullOrEmpty() && peer.id != expectedId) {
             throw CryptoException("the device at this address is not the one chosen (${remote.device.name})")
         }
-        // Links are bound to the peer's key: another key ends them (spec §8.4).
-        local.links?.observeKey(peer.id, peer.fingerprint)
         val state = local.trust.state(peer.id, peer.fingerprint)
         if (state == TrustState.KEY_CHANGED) throw KeyChangedException(peer)
+        // A linked device answering with another key: nothing is sent, before message 3. The
+        // link stays: only its real peer (close, bye, silence) or this user ends it (spec §8.4).
+        val linked = local.links?.forPeer(peer.id)
+        if (linked != null && linked.peerFingerprint != peer.fingerprint) throw KeyChangedException(peer)
         Noise.writeFrame(out, init.writeMsg3(local.device))
         out.flush()
         val (tx, rx) = init.finish()
@@ -742,7 +752,8 @@ object TransferServer {
                     reportBlocked(local, handler, from, offer, SessionInfo.PLAINTEXT, "encryption_required")
                     return
                 }
-                receiveOffer(input, out, offer, SessionInfo.PLAINTEXT, from, sink, handler, local)
+                val verdict = LinkRules.judge(offer, null, null, local.links)
+                receiveOffer(input, out, offer, SessionInfo.PLAINTEXT, verdict, from, sink, handler, local)
             } catch (e: IOException) {
                 // Malformed or dropped connection before acceptance: nothing to report.
             } catch (e: RuntimeException) {
@@ -824,8 +835,6 @@ object TransferServer {
         timing.set(IO_TIMEOUT_MS, null)
 
         val peer = PeerKey.of(opened.remote)
-        // Links are bound to the peer's key: another key ends them (spec §8.4).
-        local.links?.observeKey(peer.id, peer.fingerprint)
         val state = local.trust.state(peer.id, peer.fingerprint)
         val session = SessionInfo(
             encrypted = true, peer = peer, trust = state, sas = opened.remote.sas,
@@ -839,44 +848,25 @@ object TransferServer {
             reject(out, "invalid_offer")
             return
         }
-        if (offer.sender.id != peer.id) {
-            reject(out, "invalid_offer") // the offer must come from the handshake's id
-            return
-        }
-        if (state == TrustState.KEY_CHANGED) {
-            reject(out, "declined") // the specific reason stays local (spec §7.4)
-            reportBlocked(local, handler, from, offer, session, "key_changed")
-            return
-        }
-        receiveOffer(opened.input, out, offer, session, from, sink, handler, local)
+        // Spec §8.3 order: shape (incl. the handshake's id), KeyChanged, then the link rules.
+        val verdict = LinkRules.judge(offer, peer, state, local.links)
+        receiveOffer(opened.input, out, offer, session, verdict, from, sink, handler, local)
     }
 
-    /** Common to v0 and v1 once the offer is read: validate, ask, receive, answer. */
+    /** Common to v0 and v1 once the offer is read and judged ([LinkRules.judge]): ask, receive, answer. */
     private fun receiveOffer(
         input: InputStream,
         out: OutputStream,
         offer: Offer,
         session: SessionInfo,
+        verdict: Verdict,
         from: InetAddress,
         sink: FileSink,
         handler: ReceiveHandler,
         local: Local,
     ) {
-        val reason = LinkRules.check(offer, session.encrypted)
-        val names = offer.files.map { FileNames.sanitize(it.name) }
-        if (reason != null || names.any { it == null }) {
-            reject(out, reason ?: "invalid_offer")
-            return
-        }
         val peer = session.peer
         val links = local.links
-        val link = offer.link
-        val message = offer.message
-        // §8 only inside an encrypted session, and only on nodes that implement it.
-        if ((link != null || message != null) && (links == null || peer == null)) {
-            reject(out, "invalid_offer")
-            return
-        }
         // TOFU: remembered once a person accepted (never on automatic accepts).
         fun pinIfAsked() {
             if (peer != null && !handler.autoAccepts()) {
@@ -887,62 +877,63 @@ object TransferServer {
                 }
             }
         }
-        if (links != null && peer != null) {
-            when (link?.op) {
-                LinkOp.OPEN -> {
-                    receiveOpen(out, offer, link, links, peer, session, from, handler, ::pinIfAsked)
-                    return
-                }
-                LinkOp.CLOSE -> {
-                    // No question; the same answer whether or not it existed (spec §8.3).
-                    links.close(link.id, peer.fingerprint)
-                    acceptEmpty(out)
-                    return
-                }
-                else -> {}
-            }
-        }
-        var onLink: Link? = null
-        if (link?.op == LinkOp.USE && links != null && peer != null) {
-            val l = links.find(link.id, peer.id, peer.fingerprint)
-            if (l == null) {
-                reject(out, "link_unknown")
-                return
-            }
-            if (!l.dir.allowsIn) {
-                reject(out, "link_direction")
-                return
-            }
-            onLink = l
-        }
-        if (message != null && links != null) {
-            val asks = onLink == null || onLink.ai == LinkAi.ASK
-            val ok = when {
-                onLink == null -> handler.decideMessage(offer, from, session, message, null)
-                onLink.ai == LinkAi.AUTO -> true
-                onLink.ai == LinkAi.ASK -> handler.decideMessage(offer, from, session, message, onLink)
-                else -> false
-            }
-            if (!ok) {
-                reject(out, "declined")
-                return
-            }
-            if (asks) pinIfAsked()
+        fun deliver(message: Message, link: Link?) {
+            // Sender identity from the handshake, never from the offer.
             Protocol.writeJson(out, mapOf("accept" to true))
-            val delivered = links.inbox.add(offer.sender, message, onLink?.id)
+            val delivered = links!!.inbox.add(peer!!.id, peer.name, message, link?.id)
             Protocol.writeJson(out, mapOf("ok" to true))
             out.flush()
             handler.onMessage(from, delivered)
-            return
         }
-        if (onLink != null) {
-            handler.onLinkFiles(offer, from, session, onLink) // accepted without asking (spec §8.3)
-        } else {
-            if (!handler.decide(offer, from, session)) {
-                reject(out, "declined")
+        val names: List<String>
+        when (verdict) {
+            is Verdict.Reject -> {
+                reject(out, verdict.reason)
                 return
             }
-            pinIfAsked()
+            Verdict.Blocked -> {
+                reject(out, "declined") // the specific reason stays local (spec §7.4)
+                reportBlocked(local, handler, from, offer, session, "key_changed")
+                return
+            }
+            is Verdict.AskLink -> {
+                receiveOpen(out, offer, offer.link!!, verdict, links!!, peer!!, session, from, handler, ::pinIfAsked)
+                return
+            }
+            Verdict.Close -> {
+                // No question; the same answer whether or not it existed (spec §8.3).
+                links!!.close(offer.link!!.id, peer!!.fingerprint)
+                acceptEmpty(out)
+                return
+            }
+            is Verdict.AskMessage -> {
+                if (!handler.decideMessage(offer, from, session, offer.message!!, verdict.link)) {
+                    reject(out, "declined")
+                    return
+                }
+                pinIfAsked()
+                verdict.link?.let { links!!.seen(it.peerId) }
+                deliver(offer.message, verdict.link)
+                return
+            }
+            is Verdict.DeliverMessage -> {
+                links!!.seen(verdict.link.peerId)
+                deliver(offer.message!!, verdict.link)
+                return
+            }
+            is Verdict.LinkFiles -> {
+                links!!.seen(verdict.link.peerId)
+                handler.onLinkFiles(offer, from, session, verdict.link) // accepted without asking (spec §8.3)
+                names = verdict.names
+            }
+            is Verdict.AskFiles -> {
+                if (!handler.decide(offer, from, session)) {
+                    reject(out, "declined")
+                    return
+                }
+                pinIfAsked()
+                names = verdict.names
+            }
         }
         Protocol.writeJson(out, mapOf("accept" to true))
         out.flush()
@@ -954,7 +945,7 @@ object TransferServer {
         val total = offer.totalSize
         var done = 0L
         try {
-            for ((entry, name) in offer.files.zip(names.map { it!! })) {
+            for ((entry, name) in offer.files.zip(names)) {
                 val pending = sink.create(name, entry.size)
                 try {
                     val digest = MessageDigest.getInstance("SHA-256")
@@ -996,11 +987,12 @@ object TransferServer {
         out.flush()
     }
 
-    /** `open` (spec §8.3): always asks; at most 8 links, one per peer (replaced). */
+    /** `open` (spec §8.3) after [LinkRules.judge]: always asks; at most 8 links, one per peer (replaced). */
     private fun receiveOpen(
         out: OutputStream,
         offer: Offer,
         link: LinkField,
+        ask: Verdict.AskLink,
         links: Links,
         peer: PeerKey,
         session: SessionInfo,
@@ -1008,19 +1000,13 @@ object TransferServer {
         handler: ReceiveHandler,
         pin: () -> Unit,
     ) {
-        val mine = link.dir!!.flipped()
-        val ai = link.ai!!
-        if (!links.canAdd(peer.id)) {
-            reject(out, "busy")
-            return
-        }
-        if (!handler.decideLink(offer, from, session, mine, ai)) {
+        if (!handler.decideLink(offer, from, session, ask.dir, ask.ai)) {
             reject(out, "declined")
             return
         }
-        val record = links.newLink(peer, mine, ai, openedHere = false, id = link.id)
+        val record = links.newLink(peer, ask.dir, ask.ai, openedHere = false, id = link.id)
         if (!links.add(record)) {
-            reject(out, "busy") // filled up while the user was deciding
+            reject(out, "busy") // filled up (or the id got taken) while the user was deciding
             return
         }
         pin()

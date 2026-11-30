@@ -137,7 +137,8 @@
   key fingerprint, direction stored **from this device's view**, 60 s idle end, listeners)
   and `Inbox` (≤ 256 messages, ≤ 4 MiB). `Local.links` enables §8 (null: nothing advertised,
   link/message offers are `invalid_offer`); `DiscoveryNode.links` adds `"links":1` to every
-  datagram, keeps links alive on announce/query, ends them on `bye` and after 60 s;
+  datagram, keeps links alive on announce/query/callback (and accepted sessions on the link),
+  ends them on `bye` and after 60 s;
   `CallbackReceiver` adds `"links":1` to the callback hello. Sender:
   `TransferClient.openLink` / `closeLink` / `sendMessage` / `sendToPeer(…, link)` (only to
   peers with `links ≥ 1` and `crypto ≥ 1`, else `LinksUnsupportedException`; `link_unknown`
@@ -146,8 +147,10 @@
   table, inbox, sessions over TCP). Interop: `InteropMain link …` / `msg …`; its `receive`
   accepts links and messages like `hoppy receive --yes`.
 - App: one `Links` per process in `Security.links` (memory only, never persisted: links end
-  when the process dies, like a restart). Every key change seen in a session ends that
-  device's links.
+  when the process dies, like a restart). A session from a linked device's id with another
+  key is refused (sender: `KeyChangedException`; receiver: declined, `onBlocked`
+  `key_changed`); the link stays until its peer closes it, says `bye`, goes silent for 60 s,
+  or the user closes it.
 - Receiving (`ReceiveService`, needs *Ready to receive*): a link request always asks (also
   with *Accept automatically*) with the usual notification: device, session line (code,
   *Verify*), direction from this phone's view, AI messages mode. Files on a link in our

@@ -789,6 +789,17 @@ mod tests {
         let hello: CallbackHello = serde_json::from_str(raw).unwrap();
         assert_eq!(hello.links, Some(LINKS_VERSION));
         assert_eq!(serde_json::to_string(&hello).unwrap(), raw);
+        let raw = v["callback_json"].as_str().unwrap();
+        let msg = DiscoveryMessage::decode(raw.as_bytes()).expect("callback with links");
+        assert_eq!((msg.crypto, msg.links), (Some(1), Some(LINKS_VERSION)));
+        let ours = DiscoveryMessage::callback(
+            &msg.device(),
+            msg.port,
+            msg.token.as_deref().unwrap(),
+            msg.to.as_deref().unwrap(),
+        )
+        .with_links(Some(LINKS_VERSION));
+        assert_eq!(String::from_utf8(ours.encode()).unwrap(), raw);
 
         let parse = |raw: &str, encrypted: bool| -> Result<Offer, &'static str> {
             let offer: Offer = serde_json::from_str(raw).map_err(|_| "invalid_offer")?;
