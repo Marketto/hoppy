@@ -1,0 +1,59 @@
+# 0012. Persistent links between two devices, messages, and an MCP server for AI sessions
+Status: Proposed (becomes Accepted after interop is green and a two-PC manual test passed)
+Date: 2026-11-30
+
+## Context
+The product owner moves work between two PCs with Hoppy, driving it from a Claude session on
+each machine, and must confirm every transfer and copy prompts from one session to the other
+by hand. Requests:
+
+- persistent links between two devices, one-way or two-way, until closed by hand or until one
+  of the two is switched off or restarted;
+- Claude (or other AIs) using them on request, also to exchange prompts with an AI session on
+  the other machine, behind an extra consent: per message or persistent (both ways).
+
+Constraints: invariant 3 (never auto-accept by default), invariant 7 (encrypt by default, never
+with a KeyChanged device), three implementations in lockstep (invariant 1).
+
+## Decision
+
+1. **Links are a v1 extension of the Offer** (spec §8): `link {op: open|close|use, id, dir,
+   ai}` and `message {kind, text}`. No new frame or version byte; only inside an encrypted
+   session, only toward peers that advertise `"links":1`. Opening asks the user on the
+   receiving side (the explicit opt-in that invariant 3 allows); after that, files in an
+   allowed direction are accepted without asking. Everything about names, `.hoppy-part` and
+   hashes is unchanged.
+2. **Bound to the device key, held in memory only.** A link pins the peer's static key; a
+   `use` from the same id with another key is `link_unknown`. Links are never written to disk,
+   so a restart, shutdown or app exit ends them; the peer drops them after 60 s without a
+   datagram, on `bye`, or on the next `link_unknown`. No keep-alive frame is needed: discovery
+   announces every 5 s already are one.
+3. **AI consent is a property of the link** (`ai`): `off` (files only), `ask` (each message is
+   confirmed on the receiving device), `auto` (persistent, in the link's directions). The local
+   user consents when the link is opened from the tray, or, if an AI asks to open it, through a
+   local confirmation before anything goes on the wire.
+4. **Desktop control channel.** The running receiver (`hoppyw` or `hoppy receive`) owns the
+   links and the inbox. It listens on `127.0.0.1` (ephemeral port) and writes
+   `control.json` `{port, token}` (128-bit random token, file mode 0600 / user-only ACL) next to
+   `device.json`; each request is one JSON line carrying the token, constant-time compared. The
+   CLI (`hoppy link …`, `hoppy msg …`) and the MCP server are clients of it. It is local
+   plumbing, not wire protocol.
+5. **MCP server** `hoppy mcp` (stdio, JSON-RPC 2.0, MCP tools only) so Claude Code and other
+   MCP clients can use Hoppy: `claude mcp add hoppy -- hoppy mcp`. Tools: `list_devices`,
+   `list_links`, `open_link`, `close_link`, `send_files`, `send_message`, `read_messages`
+   (optionally waiting). Tool results that carry received text mark it as untrusted data from
+   the named device.
+6. **Phones** accept, list and close links and show messages (copy to clipboard); they do not
+   run MCP. iOS advertises `links` once its FFI exposes them; until then it is simply a peer
+   without the capability.
+
+## Consequences
+- A transfer on an open link is silent: the tray still notifies, and the link is always visible
+  with a Close action. A stolen phone with an open link can push files until the link ends;
+  links end on restart and the receiving user chose to open them.
+- Prompts crossing machines are a prompt-injection channel. Hoppy only transports text: it never
+  executes it, the MCP tool output labels it as coming from another device, and the receiving
+  AI's own permission prompts still apply.
+- The control token is as sensitive as the user account it lives in; it is regenerated at every
+  start and never leaves the machine.
+- Older v1 nodes (no `links`) keep working; they are simply not offered links.

@@ -55,6 +55,7 @@ Every message is one UTF-8 JSON object in one datagram (≤ 1024 bytes).
 | `port` | int | TCP transfer port of the sender (`callback`: its callback listener) |
 | `token`, `to` | string | `callback` only, see §6 |
 | `crypto` | int | v1 nodes only: `1` = speaks encrypted sessions (§7.1). Absent on v0 nodes |
+| `links` | int | nodes implementing §8 only: `1` = links and messages. Absent otherwise |
 
 Rules:
 
@@ -530,7 +531,88 @@ squares); no similar faces; unique names in both languages.
 - Device names and ids are still broadcast in clear by discovery; file names, sizes and
   contents are encrypted.
 
-## 8. Planned (not in v1)
+## 8. Links and messages (v1 extension)
+
+Design and rationale: ADR 0012. Additive to v1: no new hello byte, no new frame type. Only
+inside an **encrypted** session (§7); a v0 session never carries these fields.
+
+### 8.1 Capability
+
+Nodes that implement §8 add `"links":1` to every discovery datagram and to the callback
+hello, next to `crypto`, parsed the same lenient way (§7.1: a non-negative integer counts,
+anything else is absent). A sender uses `link` or `message` only toward a peer that
+advertised `links ≥ 1` **and** `crypto ≥ 1`. Older v1 nodes never see these fields.
+
+### 8.2 Offer fields
+
+The Offer (§3) gains two optional members. Example of an opening request:
+
+```json
+{"sender":{"id":"5f0c…","name":"Marco-PC","platform":"windows"},"files":[],
+ "link":{"op":"open","id":"00112233445566778899aabbccddeeff","dir":"both","ai":"ask"}}
+```
+
+| Field | Values | Notes |
+| --- | --- | --- |
+| `link.op` | `open`, `close`, `use` | |
+| `link.id` | 32 lowercase hex chars | 128 bits from a CSPRNG, chosen by whoever opens the link |
+| `link.dir` | `send`, `recv`, `both` | `open` only. Seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only |
+| `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.4) on this link: refused / each one confirmed by the receiving user / delivered without asking |
+| `message.kind` | `text`, `prompt` | an unknown kind is read as `text` |
+| `message.text` | UTF-8 string | 1 – 65 536 bytes once decoded |
+
+Validity (else `{"accept":false,"reason":"invalid_offer"}`): `open` and `close` carry an
+empty `files` and no `message`; a `message` comes with an empty `files`; an offer with
+`files` empty and neither `message` nor `link` `open`/`close` is invalid as before; unknown
+`op`/`dir`/`ai` values, a malformed `id`, or `dir`/`ai` on `close`/`use` are invalid. Any
+`link` or `message` in a v0 session is invalid.
+
+### 8.3 Receiver
+
+A link is the tuple *(id, peer device id, peer static key, directions, ai)*. It lives **in
+memory only** and MUST NOT be written to disk.
+
+- **open**: always asks the user (invariant 3: opening a link is the explicit opt-in),
+  showing the device, its trust state (§7.5) and the directions from the receiver's view
+  (`send` → "only receive from it", `recv` → "only send to it"). Accept: record the link,
+  answer `{"accept":true}` then the Result `{"ok":true}` with no file loop. Decline:
+  `declined`. A node holds at most **8** links and **one per peer device id**: an accepted
+  `open` replaces the older link with that device. At the limit: `busy`.
+- **close**: no question. If a link with that `id` exists and its peer static key equals the
+  session's remote static key, remove it. Answer accept + `{"ok":true}` either way
+  (idempotent; reveals nothing).
+- **use**: the link with that `id` must exist with the same peer device id and peer static key,
+  else `{"accept":false,"reason":"link_unknown"}` without asking. If the link does not
+  allow the direction sender → receiver: `link_direction`, without asking. Otherwise:
+  - files: accepted **without asking**; everything else in §3/§4 is unchanged (sanitizing,
+    `.hoppy-part`, hash before publish);
+  - message: `ai` `auto` → delivered without asking; `ask` → ask the user, showing the text;
+    `off` → `declined` without asking.
+- **message without `link`**: asks the user, showing the text.
+- A delivered message goes to an in-memory inbox (≤ 256 messages, ≤ 4 MiB in total, oldest
+  dropped first), then Result `{"ok":true}`. The inbox is never written to disk by the core.
+- Messages are **data**: a receiver never executes them. An AI that reads a `prompt` treats it
+  as untrusted input from that device (ADR 0012).
+- KeyChanged devices are still declined before any of this (§7.5).
+
+### 8.4 Sender and lifetime
+
+- The opener records the link when the `open` Decision accepts; `link_unknown` drops it.
+- Each side ends a link, and forgets it, when: its user closes it (then it sends a `close`,
+  best effort); the peer sends `bye` or no datagram from the peer arrives for **60 s**; the
+  peer's static key changes; the process exits. A restarted device therefore has no links,
+  and its peer's stale entry is removed by the 60 s rule or the next `link_unknown`.
+- UIs list active links and offer to close them; opening one SHOULD suggest verifying the
+  device (§7.6) first when it is not Verified.
+
+| Constant | Value |
+| --- | --- |
+| Links per node / per peer device | 8 / 1 |
+| Link idle end (no datagram from the peer) | 60 s |
+| Message text | 1 – 65 536 bytes |
+| Inbox | 256 messages, 4 MiB |
+
+## 9. Planned (not in v1)
 
 Resume (per-chunk hashes), folders (relative paths), BLE discovery, Wi-Fi Direct/Aware,
 remote relay. See `docs/roadmap.md`.
