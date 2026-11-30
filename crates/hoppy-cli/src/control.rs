@@ -33,7 +33,8 @@
 //! ## Wiring it into a receiver (one call)
 //!
 //! `hoppy receive` does it in `main.rs`; `hoppyw` (gui.rs) does the same where it starts
-//! receiving, with its own [`ControlUi`] (a dialog instead of the console):
+//! receiving (`tray_mode`), with its own [`ControlUi`] (`GuiControlUi`: a themed dialog
+//! instead of the console, balloons for [`ControlUi::link_opened`] / `link_closed`):
 //!
 //! ```ignore
 //! let local = local.with_links(hoppy_core::Links::new());
@@ -92,6 +93,23 @@ pub trait ControlUi: Send + Sync {
     fn confirm_ai_link(&self, device: &Peer, dir: LinkDir, ai: LinkAi, requested_by: &str) -> bool;
     /// Something worth a notification (a link opened or closed through this channel).
     fn notify(&self, _text: &str) {}
+    /// A link opened through this channel (default: [`Self::notify`] with an English line;
+    /// the tray words it in its own language).
+    fn link_opened(&self, link: &Link) {
+        self.notify(&format!(
+            "🔗 Link {} opened with {} ({})",
+            link.id,
+            display_name(&link.peer_name),
+            describe_link(link.dir, link.ai)
+        ));
+    }
+    /// A link closed through this channel (default: [`Self::notify`]).
+    fn link_closed(&self, link: &Link) {
+        self.notify(&format!(
+            "🔗 Link with {} closed",
+            display_name(&link.peer_name)
+        ));
+    }
 }
 
 /// "an AI assistant" / "a command" for consent questions.
@@ -611,12 +629,7 @@ impl ControlState {
         .map_err(friendly)?;
         match outcome {
             LinkOpenOutcome::Opened(link) => {
-                self.ui.notify(&format!(
-                    "🔗 Link {} opened with {} ({})",
-                    link.id,
-                    display_name(&link.peer_name),
-                    describe_link(link.dir, link.ai)
-                ));
+                self.ui.link_opened(&link);
                 let mut v = json!({"link": link_json(&link)});
                 if let Some(code) = code {
                     v["code"] = Value::String(code);
@@ -660,10 +673,7 @@ impl ControlState {
         };
         // close_link forgets it first; make sure it is gone even if the peer is not around.
         table.remove(&link.id, LinkEnd::Closed);
-        self.ui.notify(&format!(
-            "🔗 Link with {} closed",
-            display_name(&link.peer_name)
-        ));
+        self.ui.link_closed(&link);
         Ok(json!({"closed": link.id, "device_name": link.peer_name, "peer_told": told}))
     }
 

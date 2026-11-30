@@ -22,10 +22,11 @@
   folder when clicked. `hoppy receive --yes` (CLI) skips the question (trusted networks
   only).
 - Tray menu (left or right click; it opens at the point Windows reports for the click):
-  *Send files…*, *Open received folder*, *♪ Sound when delivered* (check mark = on),
+  *Send files…*, *Link to a device…*, *Active links (N)…* and *Messages (N)…* (only while
+  there are some; see [Links and messages](#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check mark = on),
   *Theme* ▸ (the send window's look; check mark = in use), on
   Windows 11 *"Send with Hoppy" directly on right-click (classic menu)* (check mark = on),
-  *Trusted devices…* (themed list, *Forget…* per device), *About…* (themed window: mascot, version X.Y.Z (+ " · development" in dev builds), author Marco Ricupero, github.com/Marketto/hoppy, "Legal: Terms · Privacy · Licences"; buttons *Check for updates* (the main one; not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences), *Diagnostics* = the log, *Close*; the native fallback keeps *Close* as default), *Quit*. When an update
+  *Connect to Claude Code…*, *Trusted devices…* (themed list, *Forget…* per device), *About…* (themed window: mascot, version X.Y.Z (+ " · development" in dev builds), author Marco Ricupero, github.com/Marketto/hoppy, "Legal: Terms · Privacy · Licences"; buttons *Check for updates* (the main one; not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences), *Diagnostics* = the log, *Close*; the native fallback keeps *Close* as default), *Quit*. When an update
   is available, a bold
   *Update to X.Y.Z…* comes first.
 - The tray's UI thread never does file, registry or network I/O: `device.json` (roaming
@@ -249,8 +250,9 @@ reduced motion, WCAG AA, keyboard and Narrator. Each runs as a `hoppyw dialog` c
 tray (the dialog as JSON on its stdin, the answer as JSON lines on its stdout), so the tray's
 message loop never hosts WebView2. Converted: the accept question, the key-changed warning,
 "Forget X?", *Trusted devices…*, *About…*, "Restart File Explorer now?" (classic menu),
-"Too many files" and the error shown when `hoppyw` stops on an error. Prepared for links
-(ADR 0012, wired later): link request, open a link, message received, active links.
+"Too many files" and the error shown when `hoppyw` stops on an error, and the link pages
+(ADR 0012): link request, pick a device, open a link, message, active links, the local
+"an AI wants to link" confirmation and the Claude Code setup notice (with a Copy box).
 
 - **Without WebView2** (or the page not ready in 10 s, or `HOPPY_NATIVE_DIALOGS=1`) the
   native dialog below opens instead, with the same buttons, default and remaining timeout.
@@ -260,6 +262,36 @@ message loop never hosts WebView2. Converted: the accept question, the key-chang
   buttons are armed after 1.2 s. Windows opened from the menu come to the front.
 - The page gets only cleaned names, sizes and our strings: no paths, no IP address (the
   native accept dialog still shows the IP).
+
+## Links and messages
+
+ADR 0012, spec §8; same on Ubuntu and macOS (`gui.rs`). Everything is in memory: links and
+messages end when the tray quits (Quit sends a best-effort `close` to each linked device,
+then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
+[desktop-links-mcp.md](desktop-links-mcp.md).
+
+- **Another device asks to link**: the themed link request (on top, not activated, Decline
+  focused, accept buttons armed after 1.2 s, 110 s = declined; "They match, link" also marks
+  the device verified). One question at a time with offers. Then "Linked with X 🔗".
+- **Link to a device…**: devices nearby that support links (none → a notice with tips; one →
+  straight to the options; several → a themed list), then directions and AI messages
+  (defaults: both ways, AI asks), *Link*. While the other user decides, a New/Known device
+  shows the 4-emoji code here (*They match* marks it verified). Result as a notification
+  (linked / declined / can't reach / failed; a changed key gives the usual warning).
+- **Active links (N)…**: the list with *Unlink* per row (tells the other device). The tooltip
+  says "Hoppy · NAME · N links" while links are open. A link ended by the other side (closed
+  there, switched off, 60 s silent, restarted) gives a notification.
+- **Messages**: a message without a link, or on a link with "AI asks", is asked first
+  (themed page: the text, Copy, Decline focused). Delivered messages give "Message from X —
+  click to read it" (not for the one just accepted); *Messages (N)…* / *New messages (N)…*
+  shows the unread ones one after the other (else the latest), each with *Copy*. Files on a
+  link arrive without a question and give the normal "Received N files from X".
+- **Control channel**: the tray serves `hoppy link|msg` and `hoppy mcp` (`control.json` in
+  `%LOCALAPPDATA%\Hoppy`). A link asked by an AI or a command is confirmed here first with a
+  themed warning ("An AI wants to link with X…", *No* first and on timeout, not activated).
+- **Connect to Claude Code…**: runs `claude mcp add --scope user hoppy -- <hoppy.exe> mcp`
+  (`claude_setup.rs`; a worker, no console window). Done → a notice; `claude` not found or
+  failing → the command to paste, in a box with *Copy*.
 
 ## Device verification
 

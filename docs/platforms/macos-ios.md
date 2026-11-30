@@ -69,6 +69,11 @@ in Applications.
   alert with **Chiudi** (Return) and **Dimentica dispositivo**; *Dispositivi fidati…* in the
   menu lists remembered devices and forgets one. Dialogs can nest (a warning over an accept
   question); each closes only itself on timeout.
+- **Links and messages** (ADR 0012): the menu has *Collega a un dispositivo…*, *Collegamenti
+  attivi (N)…* / *Messaggi (N)…* (while there are some) and *Collega a Claude Code…* (looks
+  for `claude` also in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`: the menu-bar
+  app gets launchd's minimal `PATH`). Same behaviour as Windows:
+  [windows.md "Links and messages"](windows.md#links-and-messages).
 - **Send**: Finder → select files → right-click → **Services → Invia con Hoppy** (Finder
   menu → Services works too), or drop files on the Hoppy icon (Applications, Launchpad
   shortcut, Finder sidebar), or *Open With → Hoppy*, or the menu-bar icon → *Invia file…*.

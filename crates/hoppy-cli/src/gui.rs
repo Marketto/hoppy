@@ -36,6 +36,13 @@
 //!   `hoppyw dialog` child per dialog, ADR 0011 amendment), else by `ui::show_dialog` /
 //!   `ui::ask_offer`.
 //! - `hoppyw dialog`: one themed dialog for another hoppyw process (`sendui::host`).
+//! - Links and messages (spec §8, ADR 0012), in memory only (they end when the tray quits;
+//!   on Quit each peer gets a best-effort `close`): the tray announces `"links":1`, asks
+//!   about link requests and messages with the themed pages (`GuiReceiver`), runs the local
+//!   control channel for `hoppy link|msg` and `hoppy mcp` (`control.rs`, `GuiControlUi`:
+//!   every link asked by an AI or a command is confirmed here first), and offers "Link to a
+//!   device…", "Active links (N)…", "Messages (N)…" and "Connect to Claude Code…"
+//!   (`claude_setup.rs`) in its menu; the tooltip counts the open links.
 //! - Firewall (`firewall.rs`): the tray checks at start whether other devices can reach it;
 //!   if not, a balloon (once per version) and a menu item offer to add the rules (UAC →
 //!   `hoppyw firewall --apply`) or to set a Public network to Private.
@@ -59,32 +66,39 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
-use hoppy_core::protocol::TRANSFER_PORT;
+use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
-    Discovery, Error, Local, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
-    SessionInfo, Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks,
+    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome, Links, Local,
+    Message, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TextKind,
+    Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks, close_link, open_link,
     send_to_peer,
 };
 
+use crate::claude_setup::{self, Setup};
+use crate::control::{self, ControlUi};
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
 use crate::platform::{self, ElevationDeclined, HttpSink, MenuItem, TooManyFiles, TrayEvent};
-use crate::sendui::host;
+use crate::sendui::dialog::{
+    self as pages, ActiveLink, AiMode, DeviceRow, DialogPage, LinkOpen, LinkRequest, LinkWay,
+    MessageKind, MessagePage,
+};
+use crate::sendui::host::{self, LinkAnswer};
 use crate::sendui::{self, DeviceCard};
 use crate::theme::{self, SystemLook, Theme};
 use crate::verify::{CodeView, DialogKind, DialogLive, DialogView};
 use crate::{
     DialogGuard, SHOW_TEXT_MAX, bind_receiver, config, default_receive_dir, diag,
     display_file_name, display_name, display_platform, display_text, human, start_discovery,
-    update,
+    start_discovery_links, update,
 };
 
 /// Window titles double as identities: `signal_existing` looks for the tray one.
@@ -246,6 +260,41 @@ pub struct Strings {
     pub legal_back: &'static str,
     pub legal_window_title: &'static str,
     pub about_legal: &'static str,
+    // Links and messages (spec §8, ADR 0012) and the Claude Code setup.
+    pub menu_link: &'static str,
+    pub menu_links: &'static str,
+    pub menu_messages: &'static str,
+    pub menu_messages_new: &'static str,
+    pub menu_claude: &'static str,
+    pub tip_link_one: &'static str,
+    pub tip_link_many: &'static str,
+    pub link_opened_title: &'static str,
+    pub link_opened_text: &'static str,
+    pub link_declined: &'static str,
+    pub link_failed: &'static str,
+    pub link_code_text: &'static str,
+    pub link_ended_title: &'static str,
+    pub link_end_peer: &'static str,
+    pub link_end_gone: &'static str,
+    pub link_end_key: &'static str,
+    pub link_end_unknown: &'static str,
+    pub link_closed_title: &'static str,
+    pub link_none_title: &'static str,
+    pub link_none_text: &'static str,
+    pub msg_received_title: &'static str,
+    pub prompt_received_title: &'static str,
+    pub msg_received_text: &'static str,
+    pub ai_link_title: &'static str,
+    pub cli_link_title: &'static str,
+    pub ai_link_who_ai: &'static str,
+    pub ai_link_who_cli: &'static str,
+    pub ai_link_text: &'static str,
+    pub ai_link_no: &'static str,
+    pub ai_link_yes: &'static str,
+    pub claude_title: &'static str,
+    pub claude_added: &'static str,
+    pub claude_missing: &'static str,
+    pub claude_failed: &'static str,
 }
 
 pub const IT: Strings = Strings {
@@ -387,6 +436,40 @@ pub const IT: Strings = Strings {
     legal_back: "← Torna a Hoppy",
     legal_window_title: "Hoppy — benvenuto",
     about_legal: "Note legali…",
+    menu_link: "Collega a un dispositivo…",
+    menu_links: "Collegamenti attivi ({n})…",
+    menu_messages: "Messaggi ({n})…",
+    menu_messages_new: "Messaggi nuovi ({n})…",
+    menu_claude: "Collega a Claude Code…",
+    tip_link_one: "Hoppy · {name} · 1 collegamento",
+    tip_link_many: "Hoppy · {name} · {n} collegamenti",
+    link_opened_title: "Collegato a {name} 🔗",
+    link_opened_text: "{way}. Per chiuderlo: menu di Hoppy → «Collegamenti attivi».",
+    link_declined: "{name} ha rifiutato il collegamento",
+    link_failed: "Collegamento con {name} non riuscito",
+    link_code_text: "Collegamento con {name} ({state}) su connessione cifrata 🔒.\nControlla che sull'altro schermo ci siano le stesse 4 immagini, poi premi «Coincide».",
+    link_ended_title: "Collegamento con {name} terminato",
+    link_end_peer: "Chiuso dall'altro dispositivo.",
+    link_end_gone: "Il dispositivo si è spento o ha lasciato la rete.",
+    link_end_key: "La chiave di sicurezza del dispositivo è cambiata.",
+    link_end_unknown: "L'altro dispositivo si è riavviato.",
+    link_closed_title: "Collegamento con {name} chiuso",
+    link_none_title: "Nessun dispositivo da collegare",
+    link_none_text: "Apri Hoppy sull'altro dispositivo, sulla stessa rete. I collegamenti funzionano con le versioni di Hoppy che li supportano.",
+    msg_received_title: "Messaggio da {name}",
+    prompt_received_title: "Prompt da {name}",
+    msg_received_text: "Clicca per leggerlo.",
+    ai_link_title: "Un'IA vuole collegarsi a {name}",
+    cli_link_title: "Un comando vuole collegarsi a {name}",
+    ai_link_who_ai: "Claude Code (o un altro assistente IA, tramite «hoppy mcp»)",
+    ai_link_who_cli: "Un comando nel terminale («hoppy link open»)",
+    ai_link_text: "{who} chiede di aprire un collegamento con {name} ({platform}).\n\n{direction}: {way}\n{ai_label}: {ai}\n\nSe dici sì, verrà chiesto il permesso anche sull'altro dispositivo.",
+    ai_link_no: "No",
+    ai_link_yes: "Sì, collega",
+    claude_title: "Hoppy in Claude Code",
+    claude_added: "Fatto: Claude Code ora può usare Hoppy.\n\nApri una nuova sessione di Claude Code e chiedi, ad esempio, «collegati a PC-Ufficio» o «manda questo file all'altro PC». Ogni collegamento chiesto da Claude ti verrà confermato qui.",
+    claude_missing: "Non trovo Claude Code (il comando «claude»). Dopo averlo installato, scegli di nuovo «Collega a Claude Code» dal menu di Hoppy, oppure incolla questo comando in un terminale:",
+    claude_failed: "Claude Code non è riuscito ad aggiungere Hoppy. Incolla questo comando in un terminale:",
 };
 
 pub const EN: Strings = Strings {
@@ -528,6 +611,40 @@ pub const EN: Strings = Strings {
     legal_back: "← Back to Hoppy",
     legal_window_title: "Hoppy — welcome",
     about_legal: "Legal…",
+    menu_link: "Link to a device…",
+    menu_links: "Active links ({n})…",
+    menu_messages: "Messages ({n})…",
+    menu_messages_new: "New messages ({n})…",
+    menu_claude: "Connect to Claude Code…",
+    tip_link_one: "Hoppy · {name} · 1 link",
+    tip_link_many: "Hoppy · {name} · {n} links",
+    link_opened_title: "Linked with {name} 🔗",
+    link_opened_text: "{way}. To close it: Hoppy menu → “Active links”.",
+    link_declined: "{name} declined the link",
+    link_failed: "Could not link with {name}",
+    link_code_text: "Linking with {name} ({state}) over an encrypted connection 🔒.\nCheck that the other screen shows the same 4 pictures, then press “They match”.",
+    link_ended_title: "Link with {name} ended",
+    link_end_peer: "Closed on the other device.",
+    link_end_gone: "The device switched off or left the network.",
+    link_end_key: "The device's security key changed.",
+    link_end_unknown: "The other device restarted.",
+    link_closed_title: "Link with {name} closed",
+    link_none_title: "No device to link with",
+    link_none_text: "Open Hoppy on the other device, on the same network. Links work with Hoppy versions that support them.",
+    msg_received_title: "Message from {name}",
+    prompt_received_title: "Prompt from {name}",
+    msg_received_text: "Click to read it.",
+    ai_link_title: "An AI wants to link with {name}",
+    cli_link_title: "A command wants to link with {name}",
+    ai_link_who_ai: "Claude Code (or another AI assistant, through “hoppy mcp”)",
+    ai_link_who_cli: "A command in the terminal (“hoppy link open”)",
+    ai_link_text: "{who} asks to open a link with {name} ({platform}).\n\n{direction}: {way}\n{ai_label}: {ai}\n\nIf you say yes, the other device will be asked too.",
+    ai_link_no: "No",
+    ai_link_yes: "Yes, link",
+    claude_title: "Hoppy in Claude Code",
+    claude_added: "Done: Claude Code can now use Hoppy.\n\nStart a new Claude Code session and ask, for example, “link with Office-PC” or “send this file to the other PC”. You confirm here every link Claude asks for.",
+    claude_missing: "Claude Code (the “claude” command) was not found. After installing it, choose “Connect to Claude Code” again from Hoppy's menu, or paste this command in a terminal:",
+    claude_failed: "Claude Code could not add Hoppy. Paste this command in a terminal:",
 };
 
 pub fn strings() -> &'static Strings {
@@ -1157,10 +1274,16 @@ struct GuiReceiver {
     local: Local,
     /// Sender names by connection, remembered at accept time for the final balloon.
     names: Mutex<HashMap<SocketAddr, String>>,
-    /// One accept dialog at a time; offers arriving meanwhile are declined.
-    asking: AtomicBool,
+    /// One question at a time (offers, links, messages, and the control channel's
+    /// `GuiControlUi`); those arriving meanwhile are declined.
+    asking: Arc<AtomicBool>,
     /// Last "suspicious interrupted connections" balloon.
     last_aborts: Mutex<Option<Instant>>,
+    /// Links and messages (spec §8).
+    link: Arc<LinkCtx>,
+    /// The text of the message just accepted in `message_request` (already read: no
+    /// "click to read" balloon for it).
+    accepted_text: Mutex<Option<String>>,
 }
 
 /// One key-change warning dialog at a time (the core already limits them to one a minute
@@ -1171,13 +1294,49 @@ static ABOUT_OPEN: AtomicBool = AtomicBool::new(false);
 
 impl GuiReceiver {
     fn notice(&self, title: String, text: String, error: bool) {
-        lock(&self.notices).push_back(Notice {
+        self.push(Notice {
             title,
             text,
             error,
             action: BalloonAction::Nothing,
         });
+    }
+
+    fn push(&self, notice: Notice) {
+        lock(&self.notices).push_back(notice);
         self.waker.wake();
+    }
+
+    /// "They match" on an incoming question: the sender becomes verified (file I/O: we are
+    /// on the connection's thread).
+    fn mark_session_verified(&self, session: &SessionInfo) {
+        if let Some(peer) = &session.peer
+            && let Err(e) = self.local.trust.mark_verified(peer)
+        {
+            diag::log(format!(
+                "trust: marking verified failed: {}",
+                diag::error_kind(&e)
+            ));
+            self.notice(
+                fill(
+                    self.s.trust_problem,
+                    &[("error", &display_text(&e.to_string(), SHOW_TEXT_MAX))],
+                ),
+                String::new(),
+                true,
+            );
+        }
+    }
+
+    /// A discovered device's name for a connection without an accept question (files on a
+    /// link), else the address.
+    fn name_by_ip(&self, from: SocketAddr) -> String {
+        self.link
+            .discovery
+            .peers()
+            .into_iter()
+            .find(|p| p.addr.ip() == from.ip() && !p.device.name.is_empty())
+            .map_or_else(|| from.ip().to_string(), |p| display_name(&p.device.name))
     }
 }
 
@@ -1200,22 +1359,8 @@ impl ReceiveHandler for GuiReceiver {
             session.trust,
             answer == BTN_MATCH
         ));
-        if answer == BTN_MATCH
-            && let Some(peer) = &session.peer
-            && let Err(e) = self.local.trust.mark_verified(peer)
-        {
-            diag::log(format!(
-                "trust: marking verified failed: {}",
-                diag::error_kind(&e)
-            ));
-            self.notice(
-                fill(
-                    self.s.trust_problem,
-                    &[("error", &display_text(&e.to_string(), SHOW_TEXT_MAX))],
-                ),
-                String::new(),
-                true,
-            );
+        if answer == BTN_MATCH {
+            self.mark_session_verified(session);
         }
         if accepted {
             lock(&self.names).insert(from, display_name(&offer.sender.name));
@@ -1224,9 +1369,8 @@ impl ReceiveHandler for GuiReceiver {
     }
 
     fn finished(&self, from: SocketAddr, result: &Result<Vec<PathBuf>, Error>) {
-        let name = lock(&self.names)
-            .remove(&from)
-            .unwrap_or_else(|| from.ip().to_string());
+        let known = lock(&self.names).remove(&from);
+        let name = known.unwrap_or_else(|| self.name_by_ip(from));
         let notice = match result {
             Ok(paths) => Notice {
                 title: fill(
@@ -1320,6 +1464,107 @@ impl ReceiveHandler for GuiReceiver {
         };
         self.notice(title, text, true);
     }
+
+    fn link_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        dir: LinkDir,
+        ai: LinkAi,
+    ) -> bool {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log(format!("links: request from {} declined (busy)", from.ip()));
+            return false;
+        };
+        // `dir` is already seen from this device (the core flips the opener's view).
+        let req = LinkRequest::new(&offer.sender, way_of(dir), mode_of(ai), session);
+        let answer = host::ask_link_request(&req, &DialogLive::new());
+        diag::log(format!(
+            "links: request from {} ({}, ai {}): {answer:?} trust={:?}",
+            from.ip(),
+            dir.as_str(),
+            ai.as_str(),
+            session.trust
+        ));
+        if answer == LinkAnswer::AcceptVerified {
+            self.mark_session_verified(session);
+        }
+        answer != LinkAnswer::Decline
+    }
+
+    fn link_opened(&self, from: SocketAddr, link: &Link) {
+        diag::log(format!("links: opened by {}", from.ip()));
+        self.link.refresh();
+        self.push(link_opened_notice(self.s, link));
+    }
+
+    fn message_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        _session: &SessionInfo,
+        _link: Option<&Link>,
+        message: &Message,
+    ) -> bool {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log(format!("links: message from {} declined (busy)", from.ip()));
+            return false;
+        };
+        let page = MessagePage::new(
+            &offer.sender.name,
+            kind_of(message.kind),
+            &message.text,
+            true,
+        );
+        let accepted = host::ask_message(&page, &DialogLive::new());
+        diag::log(format!(
+            "links: {} from {}: accepted={accepted}",
+            message.kind.as_str(),
+            from.ip()
+        ));
+        if accepted {
+            *lock(&self.accepted_text) = Some(message.text.clone());
+        }
+        accepted
+    }
+
+    fn message_received(&self, from: SocketAddr, entry: &InboxEntry) {
+        diag::log(format!(
+            "links: {} #{} delivered from {}",
+            entry.kind.as_str(),
+            entry.seq,
+            from.ip()
+        ));
+        let just_read = {
+            let mut accepted = lock(&self.accepted_text);
+            if accepted.as_deref() == Some(entry.text.as_str()) {
+                *accepted = None;
+                true
+            } else {
+                false
+            }
+        };
+        if just_read {
+            self.link.mark_seen(entry.seq);
+        }
+        self.link.refresh();
+        if just_read {
+            self.waker.wake(); // menu counts
+            return;
+        }
+        let name = display_name(&entry.from_name);
+        let title = match entry.kind {
+            TextKind::Prompt => self.s.prompt_received_title,
+            _ => self.s.msg_received_title,
+        };
+        self.push(Notice {
+            title: fill(title, &[("name", &name)]),
+            text: self.s.msg_received_text.to_owned(),
+            error: false,
+            action: BalloonAction::Message(entry.seq),
+        });
+    }
 }
 
 /// The blocking key-change warning (worker thread). "Forget device" removes the remembered
@@ -1363,6 +1608,377 @@ fn forget_device(s: &Strings, trust: &Trust, id: &str, name: &str) -> Notice {
     }
 }
 
+// ---------------------------------------------------------------- links and messages
+
+/// Directions of a core link (always seen from this device) for the link pages.
+pub fn way_of(dir: LinkDir) -> LinkWay {
+    match dir {
+        LinkDir::Both => LinkWay::Both,
+        LinkDir::SendOnly => LinkWay::SendOnly,
+        LinkDir::RecvOnly => LinkWay::RecvOnly,
+    }
+}
+
+/// [`way_of`] backwards: what the user chose → the `open` we send.
+pub fn dir_of(way: LinkWay) -> LinkDir {
+    match way {
+        LinkWay::Both => LinkDir::Both,
+        LinkWay::SendOnly => LinkDir::SendOnly,
+        LinkWay::RecvOnly => LinkDir::RecvOnly,
+    }
+}
+
+pub fn mode_of(ai: LinkAi) -> AiMode {
+    match ai {
+        LinkAi::Off => AiMode::Off,
+        LinkAi::Ask => AiMode::Ask,
+        LinkAi::Auto => AiMode::Auto,
+    }
+}
+
+pub fn ai_of(mode: AiMode) -> LinkAi {
+    match mode {
+        AiMode::Off => LinkAi::Off,
+        AiMode::Ask => LinkAi::Ask,
+        AiMode::Auto => LinkAi::Auto,
+    }
+}
+
+fn kind_of(kind: TextKind) -> MessageKind {
+    match kind {
+        TextKind::Prompt => MessageKind::Prompt,
+        _ => MessageKind::Text,
+    }
+}
+
+/// "Hoppy · PC · 2 links" (the tray tooltip).
+pub fn tip_text(s: &Strings, name: &str, links: usize) -> String {
+    match links {
+        0 => fill(s.tip_ready, &[("name", name)]),
+        1 => fill(s.tip_link_one, &[("name", name)]),
+        n => fill(s.tip_link_many, &[("name", name), ("n", &n.to_string())]),
+    }
+}
+
+/// The local confirmation of `ControlUi::confirm_ai_link` (ADR 0012 point 3): an AI (`hoppy
+/// mcp`) or a command (`hoppy link open`) asks to open a link with `device`. "No" is the
+/// first button (the answer on close/timeout); shown without taking the keyboard.
+pub fn ai_link_dialog(
+    s: &Strings,
+    device: &Peer,
+    dir: LinkDir,
+    ai: LinkAi,
+    requested_by: &str,
+) -> DialogView {
+    let t = pages::texts(s.italian);
+    let name = display_name(&device.device.name);
+    let (title, who) = if requested_by == "ai" {
+        (s.ai_link_title, s.ai_link_who_ai)
+    } else {
+        (s.cli_link_title, s.ai_link_who_cli)
+    };
+    let mut note = String::new();
+    if ai == LinkAi::Auto {
+        note.push_str(t.ai_auto_warn);
+    }
+    DialogView {
+        title: fill(title, &[("name", &name)]),
+        text: fill(
+            s.ai_link_text,
+            &[
+                ("who", who),
+                ("name", &name),
+                ("platform", &pages::platform_label(&device.device.platform)),
+                ("direction", t.direction),
+                ("way", &pages::way_text(t, way_of(dir), &name)),
+                ("ai_label", t.ai_label),
+                ("ai", pages::ai_text(t, mode_of(ai))),
+            ],
+        ),
+        note,
+        buttons: vec![
+            (BTN_DECLINE, s.ai_link_no.to_owned()),
+            (BTN_ACCEPT, s.ai_link_yes.to_owned()),
+        ],
+        timeout: Some(ASK_TIMEOUT),
+        kind: DialogKind::Warning,
+        ..Default::default()
+    }
+}
+
+/// What "Connect to Claude Code…" shows: done, or the command to paste (with Copy).
+pub fn claude_setup_page(s: &Strings, setup: &Setup) -> DialogPage {
+    let (kind, text, note, copy) = match setup {
+        Setup::Added { .. } => (DialogKind::Info, s.claude_added, String::new(), None),
+        Setup::NoClaude { command } => (
+            DialogKind::Info,
+            s.claude_missing,
+            String::new(),
+            Some(command.clone()),
+        ),
+        Setup::Failed { detail, command } => (
+            DialogKind::Error,
+            s.claude_failed,
+            display_text(detail, SHOW_TEXT_MAX),
+            Some(command.clone()),
+        ),
+    };
+    DialogPage {
+        kind,
+        title: s.claude_title.to_owned(),
+        text: text.to_owned(),
+        note,
+        code: None,
+        buttons: vec![(BTN_CLOSE, s.close.to_owned())],
+        timeout_secs: None,
+        copy,
+    }
+}
+
+/// The balloon for a link that ended without this user closing it (`None`: no balloon).
+fn link_end_notice(s: &Strings, link: &Link, why: LinkEnd) -> Option<Notice> {
+    let text = match why {
+        // Closed here (menu, CLI, quit) or replaced by a new one: nothing to tell.
+        LinkEnd::Closed | LinkEnd::Replaced => return None,
+        LinkEnd::ClosedByPeer => s.link_end_peer,
+        LinkEnd::Idle | LinkEnd::Bye => s.link_end_gone,
+        LinkEnd::KeyChanged => s.link_end_key,
+        LinkEnd::Unknown => s.link_end_unknown,
+    };
+    Some(Notice {
+        title: fill(
+            s.link_ended_title,
+            &[("name", &display_name(&link.peer_name))],
+        ),
+        text: text.to_owned(),
+        error: false,
+        action: BalloonAction::Nothing,
+    })
+}
+
+/// "Linked with X 🔗" (a link this device opened, or accepted).
+fn link_opened_notice(s: &Strings, link: &Link) -> Notice {
+    let name = display_name(&link.peer_name);
+    let way = pages::way_text(pages::texts(s.italian), way_of(link.dir), &name);
+    Notice {
+        title: fill(s.link_opened_title, &[("name", &name)]),
+        text: fill(s.link_opened_text, &[("way", &way)]),
+        error: false,
+        action: BalloonAction::Links,
+    }
+}
+
+/// The tray's links and messages (in memory only: they end when the tray quits).
+struct LinkCtx {
+    /// This device, with links ([`Local::with_links`]).
+    local: Local,
+    discovery: Arc<Discovery>,
+    /// Counts for the menu and the tooltip, refreshed by workers ([`LinkCtx::refresh`]): the
+    /// UI thread never takes the link table's or the inbox's lock.
+    links: AtomicUsize,
+    messages: AtomicUsize,
+    unread: AtomicUsize,
+    /// Highest inbox `seq` the user has read.
+    seen: AtomicU64,
+    /// One "Link to a device…" flow, one message reader, one links window at a time.
+    opening: AtomicBool,
+    reading: AtomicBool,
+    listing: AtomicBool,
+}
+
+/// How often a worker re-reads the counts (also ends idle links: `LinkTable::list` prunes).
+const LINK_POLL: Duration = Duration::from_secs(2);
+/// On Quit, wait at most this long for the `close`s to reach the peers.
+const CLOSE_ON_EXIT: Duration = Duration::from_millis(1500);
+/// Unread messages shown one after the other per click, at most.
+const MESSAGES_PER_CLICK: usize = 10;
+
+impl LinkCtx {
+    fn new(local: Local, discovery: Arc<Discovery>) -> Self {
+        LinkCtx {
+            local,
+            discovery,
+            links: AtomicUsize::new(0),
+            messages: AtomicUsize::new(0),
+            unread: AtomicUsize::new(0),
+            seen: AtomicU64::new(0),
+            opening: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
+            listing: AtomicBool::new(false),
+        }
+    }
+
+    fn table(&self) -> &hoppy_core::LinkTable {
+        &self
+            .local
+            .links()
+            .expect("the tray's Local has links")
+            .table
+    }
+
+    fn inbox(&self) -> &hoppy_core::Inbox {
+        &self
+            .local
+            .links()
+            .expect("the tray's Local has links")
+            .inbox
+    }
+
+    /// Re-reads the counts (worker threads only); `true` if one changed.
+    fn refresh(&self) -> bool {
+        let links = self.table().list().len();
+        let inbox = self.inbox();
+        let messages = inbox.len();
+        let unread = inbox.since(self.seen.load(Ordering::SeqCst)).len();
+        let old = (
+            self.links.swap(links, Ordering::SeqCst),
+            self.messages.swap(messages, Ordering::SeqCst),
+            self.unread.swap(unread, Ordering::SeqCst),
+        );
+        old != (links, messages, unread)
+    }
+
+    fn mark_seen(&self, seq: u64) {
+        self.seen.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// The peer of a link, if it is still discovered (no waiting).
+    fn peer_of(&self, link: &Link) -> Option<Peer> {
+        self.discovery
+            .peers()
+            .into_iter()
+            .find(|p| p.device.id == link.peer_id)
+    }
+
+    /// Tells the peer (best effort) and forgets the link here. Worker threads only.
+    fn close(&self, link: &Link) {
+        let told = self.peer_of(link).is_some_and(|peer| {
+            close_link(
+                &link.id,
+                &peer,
+                &self.local,
+                Some(&self.discovery),
+                &mut |_| {},
+            )
+            .is_ok()
+        });
+        self.table().remove(&link.id, LinkEnd::Closed);
+        diag::log(format!("links: closed one (peer told: {told})"));
+    }
+
+    /// Devices nearby that can link (not this one), waiting up to `SEARCH_MAX` if none is
+    /// known yet.
+    fn linkable_peers(&self) -> Vec<Peer> {
+        let me = self.local.device.id.clone();
+        let usable = |peers: Vec<Peer>| -> Vec<Peer> {
+            peers
+                .into_iter()
+                .filter(|p| p.supports_links() && !p.device.id.is_empty() && p.device.id != me)
+                .collect()
+        };
+        let now = usable(self.discovery.peers());
+        if !now.is_empty() {
+            return now;
+        }
+        self.discovery.refresh();
+        let started = Instant::now();
+        loop {
+            thread::sleep(Duration::from_millis(100));
+            let found = usable(self.discovery.peers());
+            if !found.is_empty() || started.elapsed() >= SEARCH_MAX {
+                return found;
+            }
+        }
+    }
+}
+
+/// Quit: a best-effort `close` to every linked peer (in parallel, at most
+/// [`CLOSE_ON_EXIT`]), then `bye` (the discovery outlives this function in worker threads).
+fn end_links_on_exit(lc: &Arc<LinkCtx>) {
+    let links = lc.table().list();
+    if !links.is_empty() {
+        diag::log(format!("links: closing {} on exit", links.len()));
+        let (tx, rx) = mpsc::channel();
+        for link in &links {
+            let (lc, link, tx) = (Arc::clone(lc), link.clone(), tx.clone());
+            thread::spawn(move || {
+                lc.close(&link);
+                let _ = tx.send(());
+            });
+        }
+        drop(tx);
+        let deadline = Instant::now() + CLOSE_ON_EXIT;
+        for _ in &links {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+    }
+    // Other devices drop us (and any link left) at once.
+    lc.discovery.set_transfer_port(0);
+}
+
+/// The control channel's questions and notices, as themed dialogs and balloons.
+struct GuiControlUi {
+    s: &'static Strings,
+    waker: Waker,
+    notices: Arc<Mutex<VecDeque<Notice>>>,
+    link: Arc<LinkCtx>,
+    /// Shared with `GuiReceiver`: one question at a time.
+    asking: Arc<AtomicBool>,
+}
+
+impl GuiControlUi {
+    fn push(&self, notice: Notice) {
+        lock(&self.notices).push_back(notice);
+        self.link.refresh();
+        self.waker.wake();
+    }
+}
+
+impl ControlUi for GuiControlUi {
+    fn confirm_ai_link(&self, device: &Peer, dir: LinkDir, ai: LinkAi, requested_by: &str) -> bool {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log("control: link request refused (another question is open)");
+            return false;
+        };
+        let view = ai_link_dialog(self.s, device, dir, ai, requested_by);
+        let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
+        diag::log(format!(
+            "control: {requested_by} asked to link ({}, ai {}): allowed={yes}",
+            dir.as_str(),
+            ai.as_str()
+        ));
+        yes
+    }
+
+    fn notify(&self, text: &str) {
+        self.push(Notice {
+            title: "Hoppy".to_owned(),
+            text: display_text(text, SHOW_TEXT_MAX),
+            error: false,
+            action: BalloonAction::Nothing,
+        });
+    }
+
+    fn link_opened(&self, link: &Link) {
+        self.push(link_opened_notice(self.s, link));
+    }
+
+    fn link_closed(&self, link: &Link) {
+        self.push(Notice {
+            title: fill(
+                self.s.link_closed_title,
+                &[("name", &display_name(&link.peer_name))],
+            ),
+            text: String::new(),
+            error: false,
+            action: BalloonAction::Nothing,
+        });
+    }
+}
+
 const ID_SEND: u32 = 1;
 const ID_OPEN: u32 = 2;
 const ID_QUIT: u32 = 3;
@@ -1373,6 +1989,10 @@ const ID_CLASSIC: u32 = 7;
 const ID_ABOUT: u32 = 8;
 const ID_LOGIN: u32 = 9;
 const ID_TRUSTED: u32 = 10;
+const ID_LINK: u32 = 11;
+const ID_LINKS: u32 = 12;
+const ID_MESSAGES: u32 = 13;
+const ID_CLAUDE: u32 = 14;
 /// Entries of the "Theme" submenu: `ID_THEME_FIRST + index` in `Theme::ALL`.
 const ID_THEME_FIRST: u32 = 20;
 /// Entries of the trusted-devices menu: `ID_TRUSTED_FIRST + index`.
@@ -1383,6 +2003,10 @@ const ID_TRUSTED_FIRST: u32 = 1000;
 enum BalloonAction {
     Nothing,
     OpenDir,
+    /// Show the active links.
+    Links,
+    /// Show the inbox message with this `seq`.
+    Message(u64),
     Update,
     Portal,
     /// Add the firewall rules (UAC).
@@ -1421,6 +2045,8 @@ struct Ctx {
     trust: Trust,
     /// The trusted-devices list, read by a worker, waiting to be shown by the UI thread.
     trusted: Arc<Mutex<Option<Vec<TrustedDevice>>>>,
+    /// Links and messages (spec §8).
+    link: Arc<LinkCtx>,
 }
 
 impl Ctx {
@@ -1645,6 +2271,233 @@ impl Ctx {
             }
         });
     }
+
+    /// "Link to a device…" (worker): pick a device that can link (skipped when there is
+    /// only one), choose directions and AI messages (defaults: both ways, AI asks), open
+    /// the link; the 4-emoji code is shown while the other user decides (New/Known
+    /// devices), the result is a balloon.
+    fn link_to_device(&self) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            let lc = Arc::clone(&ctx.link);
+            let Some(_busy) = DialogGuard::try_take(&lc.opening) else {
+                return;
+            };
+            let peers = lc.linkable_peers();
+            if peers.is_empty() {
+                let view = DialogView {
+                    title: ctx.s.link_none_title.to_owned(),
+                    text: ctx.s.link_none_text.to_owned(),
+                    buttons: vec![(BTN_CLOSE, ctx.s.close.to_owned())],
+                    ..Default::default()
+                };
+                host::show_dialog(&view, &DialogLive::new());
+                return;
+            }
+            let store = ctx.trust.snapshot();
+            let linked: Vec<String> = lc.table().list().into_iter().map(|l| l.peer_id).collect();
+            let verified = |p: &Peer| store.peers.get(&p.device.id).is_some_and(|e| e.verified);
+            let peer = if peers.len() == 1 {
+                peers[0].clone()
+            } else {
+                let rows: Vec<DeviceRow> = peers
+                    .iter()
+                    .map(|p| DeviceRow::new(&p.device, verified(p), linked.contains(&p.device.id)))
+                    .collect();
+                match host::pick_device(&rows) {
+                    Some(i) => peers[i].clone(),
+                    None => return,
+                }
+            };
+            let trust = store.peers.get(&peer.device.id).map(|e| {
+                if e.verified {
+                    TrustState::Verified
+                } else {
+                    TrustState::Known
+                }
+            });
+            let Some(options) = host::choose_link_options(&LinkOpen::new(&peer.device, trust))
+            else {
+                return;
+            };
+            ctx.open_link_now(&peer, dir_of(options.way), ai_of(options.ai));
+        });
+    }
+
+    /// Opens the link (this worker blocks until the other user answers).
+    fn open_link_now(&self, peer: &Peer, dir: LinkDir, ai: LinkAi) {
+        let s = self.s;
+        let lc = &self.link;
+        let name = display_name(&peer.device.name);
+        let live = DialogLive::new();
+        let mut code_shown = false;
+        diag::log(format!(
+            "links: opening ({}, ai {})",
+            dir.as_str(),
+            ai.as_str()
+        ));
+        let result = open_link(peer, &lc.local, Some(&lc.discovery), dir, ai, &mut |p| {
+            let Progress::Session(session) = p else {
+                return;
+            };
+            if code_shown {
+                return;
+            }
+            let (Some(mut view), Some(key)) = (code_dialog(s, &name, &session), session.peer)
+            else {
+                return;
+            };
+            code_shown = true;
+            view.text = fill(
+                s.link_code_text,
+                &[("name", &name), ("state", state_word(s, session.trust))],
+            );
+            let (ctx, live) = (self.clone(), live.clone());
+            thread::spawn(move || {
+                if host::show_dialog(&view, &live) == Some(BTN_MATCH) {
+                    ctx.notify(mark_verified(ctx.s, &ctx.trust, &key));
+                }
+            });
+        });
+        live.close();
+        lc.refresh();
+        match result {
+            Ok(LinkOpenOutcome::Opened(link)) => {
+                diag::log("links: opened");
+                self.notify(link_opened_notice(s, &link));
+            }
+            Ok(LinkOpenOutcome::Declined(_)) => {
+                diag::log("links: declined");
+                self.notify(Notice {
+                    title: fill(s.link_declined, &[("name", &name)]),
+                    text: String::new(),
+                    error: false,
+                    action: BalloonAction::Nothing,
+                });
+            }
+            Err(Error::KeyChanged(_)) => {
+                diag::log("links: key changed");
+                if let Some(_open) = DialogGuard::try_take(&WARNING_OPEN) {
+                    warn_key_changed(
+                        s,
+                        &self.trust,
+                        &peer.device.id,
+                        &name,
+                        &self.notices,
+                        &self.waker,
+                    );
+                }
+            }
+            Err(Error::Unreachable(_)) => {
+                self.notify_error(
+                    &fill(s.unreachable_title, &[("name", &name)]),
+                    s.unreachable_text,
+                );
+            }
+            Err(e) => {
+                diag::log(format!("links: open failed: {}", diag::error_kind(&e)));
+                self.notify_error(&fill(s.link_failed, &[("name", &name)]), &e.to_string());
+            }
+        }
+    }
+
+    /// "Active links (N)…" (worker): the list with "Unlink" per row (each close on its own
+    /// worker, so the window stays responsive).
+    fn show_links(&self) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            let lc = Arc::clone(&ctx.link);
+            let Some(_open) = DialogGuard::try_take(&lc.listing) else {
+                return;
+            };
+            let list = lc.table().list();
+            if list.is_empty() {
+                lc.refresh();
+                ctx.waker.wake();
+                return;
+            }
+            let rows: Vec<ActiveLink> = list
+                .iter()
+                .map(|l| ActiveLink::new(&l.peer_name, way_of(l.dir), mode_of(l.ai)))
+                .collect();
+            host::show_links(&rows, |i| {
+                let (ctx, link) = (ctx.clone(), list[i].clone());
+                thread::spawn(move || {
+                    ctx.link.close(&link);
+                    ctx.link.refresh();
+                    ctx.waker.wake();
+                });
+            });
+        });
+    }
+
+    /// "Messages (N)…" / a message balloon (worker): the unread messages one after the
+    /// other (else the latest), or message `seq`; each with Copy.
+    fn show_messages(&self, seq: Option<u64>) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            let lc = Arc::clone(&ctx.link);
+            let Some(_open) = DialogGuard::try_take(&lc.reading) else {
+                return;
+            };
+            let inbox = lc.inbox();
+            let entries: Vec<InboxEntry> = match seq {
+                Some(seq) => inbox
+                    .since(seq.saturating_sub(1))
+                    .into_iter()
+                    .filter(|e| e.seq == seq)
+                    .collect(),
+                None => {
+                    let unread = inbox.since(lc.seen.load(Ordering::SeqCst));
+                    if unread.is_empty() {
+                        inbox.since(0).into_iter().last().into_iter().collect()
+                    } else {
+                        unread.into_iter().take(MESSAGES_PER_CLICK).collect()
+                    }
+                }
+            };
+            for e in entries {
+                lc.mark_seen(e.seq);
+                lc.refresh();
+                ctx.waker.wake();
+                host::show_message(&MessagePage::new(
+                    &e.from_name,
+                    kind_of(e.kind),
+                    &e.text,
+                    false,
+                ));
+            }
+        });
+    }
+
+    /// "Connect to Claude Code…" (worker): `claude mcp add` for this user, then a themed
+    /// notice (or the command to paste, with Copy).
+    fn connect_claude(&self) {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let s = self.s;
+        thread::spawn(move || {
+            let Some(_busy) = DialogGuard::try_take(&BUSY) else {
+                return;
+            };
+            match claude_setup::setup_claude_code() {
+                Ok(setup) => {
+                    diag::log(format!(
+                        "claude: {}",
+                        match &setup {
+                            Setup::Added { .. } => "registered",
+                            Setup::NoClaude { .. } => "claude not found",
+                            Setup::Failed { .. } => "claude mcp add failed",
+                        }
+                    ));
+                    host::show_page(&claude_setup_page(s, &setup));
+                }
+                Err(e) => {
+                    diag::log(format!("claude: {}", diag::error_chain(&e)));
+                    host::show_error(s.claude_title, &display_text(&format!("{e:#}"), 2000));
+                }
+            }
+        });
+    }
 }
 
 /// The program that shows the diagnostic log (the path is appended).
@@ -1702,6 +2555,28 @@ struct TrayMenu {
     login: Option<bool>,
     /// The "Theme" submenu, the theme in use checked.
     themes: Vec<MenuItem<'static>>,
+    /// "Active links (N)…" while links are open.
+    links: Option<String>,
+    /// "Messages (N)…" / "New messages (N)…" while the inbox has messages.
+    messages: Option<String>,
+}
+
+impl TrayMenu {
+    /// The link entries' texts from the counts (`LinkCtx`).
+    fn link_texts(
+        s: &Strings,
+        links: usize,
+        messages: usize,
+        unread: usize,
+    ) -> (Option<String>, Option<String>) {
+        let links = (links > 0).then(|| fill(s.menu_links, &[("n", &links.to_string())]));
+        let messages = match (messages, unread) {
+            (0, _) => None,
+            (_, 0) => Some(fill(s.menu_messages, &[("n", &messages.to_string())])),
+            (_, u) => Some(fill(s.menu_messages_new, &[("n", &u.to_string())])),
+        };
+        (links, messages)
+    }
 }
 
 /// The "Theme" submenu entries (`ID_THEME_FIRST + index`), `current` checked.
@@ -1733,6 +2608,15 @@ impl TrayMenu {
         items.extend([
             MenuItem::Label(header),
             MenuItem::Action(ID_SEND, s.menu_send),
+            MenuItem::Action(ID_LINK, s.menu_link),
+        ]);
+        if let Some(text) = &self.links {
+            items.push(MenuItem::Action(ID_LINKS, text));
+        }
+        if let Some(text) = &self.messages {
+            items.push(MenuItem::Action(ID_MESSAGES, text));
+        }
+        items.extend([
             MenuItem::Action(ID_OPEN, s.menu_open),
             MenuItem::Check(ID_MUSIC, s.menu_music, self.music),
             MenuItem::Sub(s.menu_theme, &self.themes),
@@ -1748,6 +2632,7 @@ impl TrayMenu {
         }
         items.extend([
             MenuItem::Separator,
+            MenuItem::Action(ID_CLAUDE, s.menu_claude),
             MenuItem::Action(ID_TRUSTED, s.menu_trusted),
             MenuItem::Action(ID_ABOUT, s.menu_about),
             MenuItem::Action(ID_QUIT, s.menu_quit),
@@ -1772,7 +2657,8 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
         }
         identity = config::load_or_create()?;
     }
-    let local = config::local(&identity)?;
+    // Links and messages (spec §8) live in this process only: they end when it exits.
+    let local = config::local(&identity)?.with_links(Links::new());
     let trust_warning = local.trust.take_warning();
     if let Some(w) = &trust_warning {
         diag::log(format!("trust: {w}"));
@@ -1780,10 +2666,41 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
     let me = local.device.clone();
     let dir = default_receive_dir()?;
     let listener = bind_receiver(TRANSFER_PORT)?;
-    let discovery = start_discovery(&me, listener.local_addr()?.port(), &[])?;
+    let discovery = Arc::new(start_discovery_links(
+        &me,
+        listener.local_addr()?.port(),
+        &[],
+        DISCOVERY_PORT,
+        true,
+    )?);
 
     let tray = Tray::new(TRAY_WINDOW, &fill(s.tip_ready, &[("name", &me.name)]))?;
     let notices = Arc::new(Mutex::new(VecDeque::new()));
+    let link = Arc::new(LinkCtx::new(local.clone(), Arc::clone(&discovery)));
+    {
+        let table = link.table();
+        table.watch(&discovery); // 60 s idle + bye end links (spec §8.4)
+        let (notices, waker) = (Arc::clone(&notices), tray.waker());
+        table.on_end(Arc::new(move |l: &Link, why| {
+            diag::log(format!("links: one ended ({why:?})"));
+            if let Some(n) = link_end_notice(s, l, why) {
+                lock(&notices).push_back(n);
+            }
+            waker.wake(); // the counts are re-read by the poller below
+        }));
+    }
+    {
+        // Counts for the menu/tooltip; `list()` also ends idle links.
+        let (link, waker) = (Arc::clone(&link), tray.waker());
+        thread::spawn(move || {
+            loop {
+                if link.refresh() {
+                    waker.wake();
+                }
+                thread::sleep(LINK_POLL);
+            }
+        });
+    }
     let ctx = Ctx {
         s,
         waker: tray.waker(),
@@ -1798,6 +2715,7 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
         notices: Arc::clone(&notices),
         trust: local.trust.clone(),
         trusted: Arc::new(Mutex::new(None)),
+        link: Arc::clone(&link),
     };
     ctx.refresh_prefs(); // classic-menu state
     if let Some(w) = trust_warning {
@@ -1810,15 +2728,30 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             "",
         );
     }
+    let asking = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(GuiReceiver {
         s,
         waker: tray.waker(),
         notices: Arc::clone(&notices),
         local: local.clone(),
         names: Mutex::new(HashMap::new()),
-        asking: AtomicBool::new(false),
+        asking: Arc::clone(&asking),
         last_aborts: Mutex::new(None),
+        link: Arc::clone(&link),
+        accepted_text: Mutex::new(None),
     });
+    // `hoppy link|msg` and `hoppy mcp` talk to this process (ADR 0012 §4); dropping the
+    // guard (at return) deletes control.json.
+    let control_ui = Arc::new(GuiControlUi {
+        s,
+        waker: tray.waker(),
+        notices: Arc::clone(&notices),
+        link: Arc::clone(&link),
+        asking,
+    });
+    let _control = control::start_for(Arc::clone(&discovery), local.clone(), control_ui)
+        .map_err(|e| diag::log(format!("control channel: {e}")))
+        .ok();
     // Same folder and handler for both paths, so `GuiReceiver::asking` covers callbacks too.
     accept_callbacks(&discovery, dir.clone(), local.clone(), handler.clone());
     let serve_dir = dir.clone();
@@ -1845,7 +2778,8 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
         ctx.config_job("desktop integration", platform::first_run_integration);
     }
 
-    let ready_tip = fill(s.tip_ready, &[("name", &me.name)]);
+    let mut tip_links = 0;
+    let mut ready_tip = tip_text(s, &me.name, tip_links);
     let header = fill(s.menu_header, &[("name", &me.name)]);
     // The tray menu as of now; on Windows built at each click, on Linux kept up to date
     // after every event (`Tray::set_menu`).
@@ -1855,6 +2789,12 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             let current = theme::effective(&p.identity.theme, p.look);
             (p.identity.music, p.classic, p.login, current)
         };
+        let (links, messages) = TrayMenu::link_texts(
+            s,
+            link.links.load(Ordering::SeqCst),
+            link.messages.load(Ordering::SeqCst),
+            link.unread.load(Ordering::SeqCst),
+        );
         TrayMenu {
             update: update_menu_text(s, &lock(&updates), mode),
             firewall: firewall_menu_text(s, &fw, &tray),
@@ -1862,6 +2802,8 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             classic,
             login,
             themes: theme_items(current),
+            links,
+            messages,
         }
     };
     // Runs a menu pick; false = quit. `shown`: the menu the user picked from (toggles flip
@@ -1886,6 +2828,10 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             ID_CLASSIC => ctx.set_classic(!shown.classic.unwrap_or(false)),
             ID_LOGIN => ctx.set_login(!shown.login.unwrap_or(false)),
             ID_TRUSTED => ctx.load_trusted(),
+            ID_LINK => ctx.link_to_device(),
+            ID_LINKS => ctx.show_links(),
+            ID_MESSAGES => ctx.show_messages(None),
+            ID_CLAUDE => ctx.connect_claude(),
             ID_ABOUT => ctx.show_about(mode, &updates),
             ID_QUIT => return false,
             id => {
@@ -1946,6 +2892,19 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
                 if let Some(action) = firewall_wake(&tray, &ctx, &fw) {
                     balloon_action = action;
                 }
+                // "Hoppy · PC · 1 link" (not while an update shows its progress there).
+                let links_now = link.links.load(Ordering::SeqCst);
+                if links_now != tip_links {
+                    tip_links = links_now;
+                    ready_tip = tip_text(s, &me.name, tip_links);
+                    let busy = {
+                        let u = lock(&updates);
+                        u.downloading.is_some() || u.installing.is_some()
+                    };
+                    if !busy {
+                        tray.set_tip(&ready_tip);
+                    }
+                }
                 let trusted = lock(&ctx.trusted).take();
                 match trusted {
                     Some(list) if list.is_empty() => {
@@ -1996,6 +2955,8 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             }
             TrayEvent::BalloonClick => match balloon_action {
                 BalloonAction::OpenDir => open_dir(&dir),
+                BalloonAction::Links => ctx.show_links(),
+                BalloonAction::Message(seq) => ctx.show_messages(Some(seq)),
                 BalloonAction::Update => start_update(s, &updates, mode, tray.waker()),
                 BalloonAction::Portal => open_url(update::PORTAL_URL),
                 BalloonAction::Firewall => start_firewall_fix(&ctx, &fw),
@@ -2010,7 +2971,10 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             tray.set_menu(&published.items(s, &header));
         }
     }
-    // Locals drop in reverse order: the tray icon goes first, then discovery says "bye".
+    // Links end with the app (never persisted): tell the peers, then "bye" (the discovery
+    // is shared with worker threads, so it is not dropped here). Then the locals drop in
+    // reverse order: control.json is deleted, the tray icon goes.
+    end_links_on_exit(&link);
     Ok(())
 }
 
@@ -3497,6 +4461,8 @@ mod tests {
             classic: None,
             login: None,
             themes: theme_items(Theme::Night),
+            links: None,
+            messages: None,
         };
         let items = menu.items(&EN, "Hoppy");
         let tail: Vec<String> = items
@@ -3517,6 +4483,8 @@ mod tests {
             classic: None,
             login: None,
             themes: theme_items(Theme::Yume),
+            links: None,
+            messages: None,
         };
         let items = menu.items(&IT, "Hoppy");
         let sub = items
@@ -3556,9 +4524,125 @@ mod tests {
             ID_ABOUT,
             ID_LOGIN,
             ID_TRUSTED,
+            ID_LINK,
+            ID_LINKS,
+            ID_MESSAGES,
+            ID_CLAUDE,
         ] {
             assert_eq!(theme_of_id(id), None);
         }
+    }
+
+    #[test]
+    fn link_menu_entries_and_tooltip() {
+        // Nothing open: only "Link to a device…" and "Connect to Claude Code…".
+        let (links, messages) = TrayMenu::link_texts(&IT, 0, 0, 0);
+        assert_eq!((links.as_deref(), messages.as_deref()), (None, None));
+        let mut menu = TrayMenu {
+            update: None,
+            firewall: None,
+            music: true,
+            classic: None,
+            login: None,
+            themes: theme_items(Theme::Yume),
+            links,
+            messages,
+        };
+        let ids = |m: &TrayMenu| -> Vec<u32> {
+            m.items(&IT, "Hoppy")
+                .iter()
+                .filter_map(|i| match *i {
+                    MenuItem::Action(id, _) => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let plain = ids(&menu);
+        assert!(plain.contains(&ID_LINK) && plain.contains(&ID_CLAUDE));
+        assert!(!plain.contains(&ID_LINKS) && !plain.contains(&ID_MESSAGES));
+        // Right after "Send files…".
+        assert_eq!(&plain[..2], [ID_SEND, ID_LINK]);
+        (menu.links, menu.messages) = TrayMenu::link_texts(&IT, 2, 3, 0);
+        assert_eq!(menu.links.as_deref(), Some("Collegamenti attivi (2)…"));
+        assert_eq!(menu.messages.as_deref(), Some("Messaggi (3)…"));
+        assert_eq!(&ids(&menu)[..4], [ID_SEND, ID_LINK, ID_LINKS, ID_MESSAGES]);
+        let (_, unread) = TrayMenu::link_texts(&EN, 0, 3, 2);
+        assert_eq!(unread.as_deref(), Some("New messages (2)…"));
+
+        assert_eq!(tip_text(&IT, "PC", 0), "Hoppy · PC");
+        assert_eq!(tip_text(&IT, "PC", 1), "Hoppy · PC · 1 collegamento");
+        assert_eq!(tip_text(&EN, "PC", 3), "Hoppy · PC · 3 links");
+    }
+
+    #[test]
+    fn link_vocabulary_round_trips() {
+        for dir in [LinkDir::Both, LinkDir::SendOnly, LinkDir::RecvOnly] {
+            assert_eq!(dir_of(way_of(dir)), dir);
+            // The page's wire name is the core's (both seen from this device).
+            assert_eq!(way_of(dir).wire(), dir.as_str());
+        }
+        for ai in [LinkAi::Off, LinkAi::Ask, LinkAi::Auto] {
+            assert_eq!(ai_of(mode_of(ai)), ai);
+            assert_eq!(mode_of(ai).wire(), ai.as_str());
+        }
+    }
+
+    #[test]
+    fn ai_link_question_defaults_to_no() {
+        let peer = Peer {
+            device: DeviceInfo {
+                id: "b".repeat(32),
+                name: "PC-Ufficio\u{202e}".into(),
+                platform: "windows".into(),
+            },
+            ..Peer::at("127.0.0.1:47471".parse().unwrap())
+        };
+        let v = ai_link_dialog(&IT, &peer, LinkDir::Both, LinkAi::Auto, "ai");
+        assert_eq!(v.default_id(), BTN_DECLINE);
+        assert_eq!(v.buttons.len(), 2);
+        assert_eq!(
+            v.kind,
+            DialogKind::Warning,
+            "unrequested: does not take the keyboard"
+        );
+        assert_eq!(v.timeout, Some(ASK_TIMEOUT));
+        assert_eq!(v.title, "Un'IA vuole collegarsi a PC-Ufficio");
+        assert!(v.text.starts_with("Claude Code"));
+        assert!(v.text.contains("In entrambe le direzioni") && v.text.contains("Automatici"));
+        assert!(!v.note.is_empty(), "auto messages are warned about");
+        let cli = ai_link_dialog(&EN, &peer, LinkDir::SendOnly, LinkAi::Off, "cli");
+        assert!(cli.title.starts_with("A command"));
+        assert!(cli.text.contains("Only from you to PC-Ufficio"));
+        assert!(cli.note.is_empty());
+    }
+
+    #[test]
+    fn claude_setup_pages() {
+        let done = claude_setup_page(
+            &EN,
+            &Setup::Added {
+                cli: "/usr/bin/hoppy".into(),
+            },
+        );
+        assert_eq!(done.copy, None);
+        assert_eq!(done.kind, DialogKind::Info);
+        let missing = claude_setup_page(
+            &IT,
+            &Setup::NoClaude {
+                command: "claude mcp add".into(),
+            },
+        );
+        assert_eq!(missing.copy.as_deref(), Some("claude mcp add"));
+        let failed = claude_setup_page(
+            &EN,
+            &Setup::Failed {
+                detail: "boom\u{202e}".into(),
+                command: "claude mcp add".into(),
+            },
+        );
+        assert_eq!(failed.kind, DialogKind::Error);
+        assert_eq!(failed.note, "boom");
+        assert_eq!(failed.buttons[0].0, BTN_CLOSE);
     }
 
     #[test]

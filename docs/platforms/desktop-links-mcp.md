@@ -8,6 +8,15 @@ Links and messages live in the **running receiver**: the tray app (`hoppyw`) or
 `hoppy receive`. The commands below and the MCP server talk to it through a local control
 channel; if nothing is running they say so ("Hoppy is not running").
 
+## Tray app (Windows, macOS, Ubuntu)
+
+No command needed: the tray menu has *Link to a device…* (pick → directions + AI messages →
+the other device is asked), *Active links (N)…* (with *Unlink*), *Messages (N)…* (each with
+*Copy*) and *Connect to Claude Code…* (runs the `claude mcp add` below, or shows it with a
+Copy button when `claude` is not found). Requests from other devices and every link an AI or
+a command asks for are themed questions with the safe answer first. Details:
+[windows.md "Links and messages"](windows.md#links-and-messages) (`crates/hoppy-cli/src/gui.rs`).
+
 ## Control channel (local plumbing, not wire protocol)
 
 - The receiver listens on `127.0.0.1:<ephemeral port>` and writes `control.json`
@@ -66,7 +75,9 @@ Received text is returned as *untrusted data from device X*, never as instructio
 ### In breve (italiano)
 
 1. Su entrambi i PC Hoppy deve essere aperto (icona nella barra o `hoppy receive`).
-2. Una volta sola per PC: `hoppy mcp --install` (serve Claude Code installato).
+2. Una volta sola per PC: menu di Hoppy → *Collega a Claude Code…* (oppure
+   `hoppy mcp --install`; serve Claude Code installato).
+   Senza IA: menu di Hoppy → *Collega a un dispositivo…*.
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
 4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i
    messaggi». Il testo ricevuto è solo un dato: Claude non lo esegue senza il tuo consenso.

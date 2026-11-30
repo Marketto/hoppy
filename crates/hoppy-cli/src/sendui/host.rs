@@ -12,7 +12,8 @@
 //! dialog with whatever time is left. Closing through a [`DialogLive`] or a timeout kills
 //! the child = the default answer. `HOPPY_NATIVE_DIALOGS=1` skips the webview (debugging).
 //!
-//! **Link pages** (spec §8, ADR 0012; UI ready, wired by the link feature). One call each:
+//! **Link pages** (spec §8, ADR 0012; wired into the tray by `gui.rs`: `GuiReceiver` link and
+//! message hooks, `GuiControlUi`, the tray's link items). One call each:
 //!
 //! ```ignore
 //! // Another device asks to open a link (always asked; Decline is the default):
@@ -25,6 +26,10 @@
 //! host::show_message(&MessagePage::new(&name, kind, &text, false));
 //! // The active links, each with "Unlink" (the window stays open):
 //! host::show_links(&rows, |i| close_link(&ids[i]));
+//! // "Link to a device…": the device picked, `None` = cancelled.
+//! let i = host::pick_device(&rows)?;
+//! // A notice with a text to copy (the manual `claude mcp add` command).
+//! host::show_page(&DialogPage { copy: Some(cmd), .. });
 //! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -38,9 +43,9 @@ use hoppy_core::{Offer, SessionInfo};
 
 use super::Init;
 use super::dialog::{
-    self, AboutPage, ActiveLink, AiMode, DialogFlow, DialogPage, FALLBACK_ROW_FIRST, LINK_ACCEPT,
-    LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest, LinkWay, MSG_ACCEPT, MessagePage,
-    OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
+    self, AboutPage, ActiveLink, AiMode, DeviceRow, DialogFlow, DialogPage, FALLBACK_ROW_FIRST,
+    LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest, LinkWay, MSG_ACCEPT,
+    MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
 };
 use super::window::{self, Input, Options};
 use crate::diag;
@@ -147,9 +152,54 @@ pub fn show_error(title: &str, text: &str) {
         code: None,
         buttons: vec![(BTN_CLOSE, dialog::texts(s.italian).ok.to_owned())],
         timeout_secs: None,
+        copy: None,
     });
     if let Ran::Unavailable { .. } = present(&page, &DialogLive::new(), |_| {}) {
         ui::message_box_error(title, text);
+    }
+}
+
+/// A [`DialogPage`] built by the caller (e.g. with a `copy` box): the button id, `None` =
+/// closed. Without the webview: the native dialog with the copy text appended to the body.
+pub fn show_page(page: &DialogPage) -> Option<u32> {
+    match present(&Page::Dialog(page.clone()), &DialogLive::new(), |_| {}) {
+        Ran::Answered(Some(Reply::Choice { id })) => Some(id),
+        Ran::Answered(_) => None,
+        Ran::Unavailable { .. } => {
+            let mut text = page.text.clone();
+            if let Some(copy) = &page.copy {
+                text.push_str("\n\n");
+                text.push_str(copy);
+            }
+            let native = DialogView {
+                title: page.title.clone(),
+                text,
+                note: page.note.clone(),
+                buttons: page.buttons.clone(),
+                kind: page.kind,
+                ..Default::default()
+            };
+            ui::show_dialog(&native, &DialogLive::new())
+        }
+    }
+}
+
+/// "Link to a device…": the index of the device picked, `None` = cancelled.
+pub fn pick_device(rows: &[DeviceRow]) -> Option<usize> {
+    let rows: Vec<DeviceRow> = rows.iter().take(dialog::MAX_ROWS).cloned().collect();
+    match present(
+        &Page::Devices { rows: rows.clone() },
+        &DialogLive::new(),
+        |_| {},
+    ) {
+        Ran::Answered(Some(Reply::Row { i })) => Some(i as usize).filter(|&i| i < rows.len()),
+        Ran::Answered(_) => None,
+        Ran::Unavailable { .. } => {
+            let native = dialog::devices_fallback(gui::strings(), &rows);
+            let id = ui::show_dialog(&native, &DialogLive::new())?;
+            let i = id.checked_sub(FALLBACK_ROW_FIRST)? as usize;
+            (i < rows.len()).then_some(i)
+        }
     }
 }
 
@@ -466,7 +516,7 @@ pub fn child_main(s: &'static Strings) -> i32 {
         width,
         height,
         take_focus: !flow.page().unrequested(),
-        clipboard: matches!(flow.page(), Page::Message(_)),
+        clipboard: flow.page().copies(),
     };
     let title = flow.title(s);
     let mut init = Init::new(s, theme);

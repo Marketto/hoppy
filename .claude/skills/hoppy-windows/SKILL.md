@@ -42,16 +42,27 @@ PoC UX (no console windows):
 - `crates/hoppy-cli/src/control.rs` — local control channel of the running receiver (ADR 0012
   §4): `127.0.0.1:0` + `control.json` (port, token, pid; 0600 / user-only folder) next to
   `device.json`; JSON lines; `start_for(discovery, local_with_links, Arc<dyn ControlUi>)` returns
-  the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` must do the same
-  with a dialog `ControlUi` (module docs show the code). `Client` is used by `hoppy link
+  the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` with
+  `gui::GuiControlUi` (themed "an AI wants to link" warning, No first; `link_opened`/
+  `link_closed` balloons). `Client` is used by `hoppy link
   open|list|close|devices`, `hoppy msg send|recv`, `hoppy send --link` (all handled before
   `config::load_or_create`). Link openings asked through it ALWAYS get a local question.
 - `crates/hoppy-cli/src/mcp.rs` — `hoppy mcp`: MCP server on stdio (JSON-RPC 2.0, tools
   only) over the control client (`requested_by: "ai"`); stdout is JSON-RPC only.
-  `claude_setup.rs` — `hoppy mcp --install` / `register_with_claude_code()` runs
+  `claude_setup.rs` — `hoppy mcp --install` / `register_with_claude_code()` (tray: the
+  structured `setup_claude_code()` → `gui::claude_setup_page`, Copy box) runs
   `claude mcp add --scope user hoppy -- <hoppy CLI next to this exe> mcp`. Hidden consent
   bypasses of `hoppy receive` (`--accept-links`, `--accept-messages`, `--accept-control-links`)
   need `HOPPY_TEST=1`. How-to: `docs/platforms/desktop-links-mcp.md`.
+- Tray links (spec §8, `gui.rs`): `tray_mode` builds `Local::with_links`, announces links
+  (`start_discovery_links(.., true)`), `table.watch` + `on_end` (balloon unless closed here),
+  `LinkCtx` (counts in atomics refreshed by a 2 s poller: the UI thread never takes the link
+  table/inbox locks), `GuiReceiver::{link_request, link_opened, message_request,
+  message_received}` (shared `asking` guard with offers and `GuiControlUi`), menu items
+  `ID_LINK`/`ID_LINKS`/`ID_MESSAGES`/`ID_CLAUDE`, tooltip `tip_text`, `end_links_on_exit`
+  (parallel `close`, 1.5 s, then `set_transfer_port(0)` = bye: the `Arc<Discovery>` is not
+  dropped). Pages: `host::pick_device` (`Page::Devices`), `host::show_page` (a `DialogPage`
+  with `copy`).
 - `crates/hoppy-cli/src/bin/hoppyw.rs` — GUI-subsystem binary; calls `hoppy::gui::run`
   (also on Linux: `.claude/skills/hoppy-linux/SKILL.md`, and macOS:
   `.claude/skills/hoppy-macos/SKILL.md`; elsewhere exits 1).
@@ -274,4 +285,7 @@ verification dialogs (receiver: emoji + names legible at 100/150/200 % scaling, 
 or QR code, Tab/Enter/Esc, Enter declines, Narrator reads the names, high-contrast theme;
 sender code window "Later"/"They match", closes when the send ends (fallback only; the send
 window shows it inline);
-key-change warning + "Forget device"; "Trusted devices…").
+key-change warning + "Forget device"; "Trusted devices…"); links (docs/platforms/windows.md
+"Links and messages": request from a phone/PC, *Link to a device…* with code, unlink,
+messages + Copy, tooltip count, AI confirmation via `hoppy link open`, *Connect to Claude
+Code…* with/without `claude`, Quit ends links on the other side).

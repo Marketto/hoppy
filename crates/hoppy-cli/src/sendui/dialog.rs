@@ -12,7 +12,9 @@
 //! accept" are disabled for [`ARM_DELAY`] after the window appears), [`DialogPage`] (any
 //! `verify::DialogView`: key changed, forget, restart Explorer, errors), [`AboutPage`],
 //! the trusted-devices list, and the link pages of spec §8 / ADR 0012: [`LinkRequest`],
-//! [`LinkOpen`], [`MessagePage`], the active-links list.
+//! [`LinkOpen`], [`MessagePage`], the active-links list, and the device list of "Link to a
+//! device…" ([`DeviceRow`]). A [`DialogPage`] may carry a `copy` text (shown in a box with a
+//! Copy button: the manual `claude mcp add` command).
 
 use std::time::Duration;
 
@@ -235,6 +237,10 @@ pub struct DialogPage {
     /// `(id, label)`; the first is the safe default (also the answer on close/timeout).
     pub buttons: Vec<(u32, String)>,
     pub timeout_secs: Option<u64>,
+    /// Text shown in a selectable box with a Copy button (our own text, e.g. a command to
+    /// paste in a terminal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
 }
 
 impl From<&DialogView> for DialogPage {
@@ -247,6 +253,7 @@ impl From<&DialogView> for DialogPage {
             code: v.code.as_ref().map(emoji_of),
             buttons: v.buttons.iter().take(MAX_BUTTONS).cloned().collect(),
             timeout_secs: v.timeout.map(|t| t.as_secs().max(1)),
+            copy: None,
         }
     }
 }
@@ -388,6 +395,27 @@ impl ActiveLink {
     }
 }
 
+/// A nearby device that can link, in the "Link to a device…" list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRow {
+    pub name: String,
+    pub platform: String,
+    pub verified: bool,
+    /// A link with it is open already (opening again replaces it).
+    pub linked: bool,
+}
+
+impl DeviceRow {
+    pub fn new(peer: &DeviceInfo, verified: bool, linked: bool) -> Self {
+        DeviceRow {
+            name: display_name(&peer.name),
+            platform: platform_label(&peer.platform),
+            verified,
+            linked,
+        }
+    }
+}
+
 /// A remembered device in the trusted-devices list (`gui::trusted_devices`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedRow {
@@ -404,11 +432,19 @@ pub enum Page {
     Offer(OfferPage),
     Dialog(DialogPage),
     About(AboutPage),
-    Trusted { rows: Vec<TrustedRow> },
+    Trusted {
+        rows: Vec<TrustedRow>,
+    },
     LinkRequest(LinkRequest),
     LinkOpen(LinkOpen),
     Message(MessagePage),
-    Links { rows: Vec<ActiveLink> },
+    Links {
+        rows: Vec<ActiveLink>,
+    },
+    /// "Link to a device…": pick one (the row's button), or Cancel.
+    Devices {
+        rows: Vec<DeviceRow>,
+    },
 }
 
 impl Page {
@@ -452,12 +488,25 @@ impl Page {
                 !p.buttons.is_empty()
                     && p.buttons.len() <= MAX_BUTTONS
                     && p.buttons.iter().all(|(id, _)| *id != 0)
+                    && p.copy
+                        .as_ref()
+                        .is_none_or(|c| c.chars().count() <= MESSAGE_SHOWN_MAX)
             }
             Page::Offer(p) => p.files.len() <= OFFER_FILES_SHOWN,
             Page::Trusted { rows } => rows.len() <= MAX_ROWS,
             Page::Links { rows } => rows.len() <= MAX_ROWS,
+            Page::Devices { rows } => rows.len() <= MAX_ROWS,
             Page::Message(p) => p.text.chars().count() <= MESSAGE_SHOWN_MAX,
             _ => true,
+        }
+    }
+
+    /// The window may write to the clipboard (a message, or a dialog with a Copy box).
+    pub fn copies(&self) -> bool {
+        match self {
+            Page::Message(_) => true,
+            Page::Dialog(p) => p.copy.is_some(),
+            _ => false,
         }
     }
 }
@@ -556,6 +605,7 @@ impl DialogFlow {
             Page::LinkRequest(_) | Page::LinkOpen(_) => format!("Hoppy — {}", t.link_window),
             Page::Message(_) => format!("Hoppy — {}", t.msg_window),
             Page::Links { .. } => format!("Hoppy — {}", t.links_title),
+            Page::Devices { .. } => format!("Hoppy — {}", t.pick_title),
         }
     }
 
@@ -617,6 +667,7 @@ impl DialogFlow {
                 (choose(MSG_ACCEPT, t.msg_accept, true), true),
             ],
             Page::Message(_) => vec![(choose(MSG_CLOSE, s.close, false), false)],
+            Page::Devices { .. } => vec![(choose(LINK_CANCEL, s.cancel, false), false)],
         }
     }
 
@@ -655,11 +706,14 @@ impl DialogFlow {
                     Page::Trusted { rows } if i < rows.len() => {
                         vec![Step::Finish(Some(Reply::Row { i: i as u32 }))]
                     }
+                    Page::Devices { rows } if i < rows.len() => {
+                        vec![Step::Finish(Some(Reply::Row { i: i as u32 }))]
+                    }
                     _ => Vec::new(),
                 }
             }
             Action::Copy => {
-                if matches!(self.page, Page::Message(_)) {
+                if self.page.copies() {
                     self.copied = true;
                 }
                 Vec::new()
@@ -674,7 +728,7 @@ impl DialogFlow {
                 way: self.way,
                 ai: self.ai,
             }),
-            (Page::LinkOpen(_), _) | (_, LIST_DONE) => None,
+            (Page::LinkOpen(_) | Page::Devices { .. }, _) | (_, LIST_DONE) => None,
             _ => Some(Reply::Choice { id }),
         }
     }
@@ -737,6 +791,14 @@ impl DialogFlow {
                 v.text = p.text.clone();
                 v.note = p.note.clone();
                 v.code = p.code.as_ref().map(|c| code_panel(s, c, ""));
+                v.message = p.copy.as_ref().map(|c| MessageView {
+                    label: v.title.clone(),
+                    text: c.clone(),
+                    copy_label: t.copy.to_owned(),
+                    copied_label: t.copied.to_owned(),
+                    copy_hint: t.copy_hint.to_owned(),
+                    copied: self.copied,
+                });
                 // The safe first button has the focus (Enter = it), as in the native dialog.
                 if let Some(first) = v.buttons.first() {
                     v.focus = first.key();
@@ -938,6 +1000,42 @@ impl DialogFlow {
                     v.focus = format!("row:{i}");
                 }
             }
+            Page::Devices { rows } => {
+                v.screen = Screen::List;
+                v.decor = "どれにする？";
+                v.title = t.pick_title.to_owned();
+                v.text = t.pick_text.to_owned();
+                v.rows_label = t.pick_title.to_owned();
+                v.rows = rows
+                    .iter()
+                    .map(|r| RowView {
+                        name: r.name.clone(),
+                        detail: if r.linked {
+                            format!("{} · {}", r.platform, t.linked_already)
+                        } else {
+                            r.platform.clone()
+                        },
+                        badge: Some(if r.verified {
+                            Badge::Verified
+                        } else {
+                            Badge::Encrypted
+                        }),
+                        badge_label: if r.verified {
+                            s.ui_badge_verified
+                        } else {
+                            s.ui_badge_encrypted
+                        }
+                        .to_owned(),
+                        button: t.link_open.to_owned(),
+                        aria: fill(t.pick_aria, &[("name", &r.name)]),
+                        done: false,
+                        done_label: String::new(),
+                    })
+                    .collect();
+                if !v.rows.is_empty() {
+                    v.focus = "row:0".to_owned();
+                }
+            }
         }
         v
     }
@@ -973,7 +1071,7 @@ fn code_panel(s: &Strings, code: &[Emoji], name: &str) -> CodePanelView {
     }
 }
 
-fn way_text(t: &Texts, way: LinkWay, name: &str) -> String {
+pub fn way_text(t: &Texts, way: LinkWay, name: &str) -> String {
     match way {
         LinkWay::Both => t.way_both.to_owned(),
         LinkWay::SendOnly => fill(t.way_send, &[("name", name)]),
@@ -981,7 +1079,7 @@ fn way_text(t: &Texts, way: LinkWay, name: &str) -> String {
     }
 }
 
-fn ai_text(t: &Texts, ai: AiMode) -> &'static str {
+pub fn ai_text(t: &Texts, ai: AiMode) -> &'static str {
     match ai {
         AiMode::Off => t.ai_off,
         AiMode::Ask => t.ai_ask,
@@ -1138,6 +1236,25 @@ pub fn links_fallback(s: &Strings, rows: &[ActiveLink], done: &[bool]) -> Dialog
     }
 }
 
+/// The native device list: Cancel (default) and the first five devices; ids `1000 + row`.
+pub fn devices_fallback(s: &Strings, rows: &[DeviceRow]) -> DialogView {
+    let t = texts(s.italian);
+    let mut buttons = vec![(LINK_CANCEL, s.cancel.to_owned())];
+    buttons.extend(rows.iter().take(MAX_BUTTONS - 1).enumerate().map(|(i, r)| {
+        (
+            FALLBACK_ROW_FIRST + i as u32,
+            format!("{} · {}", r.name, r.platform),
+        )
+    }));
+    DialogView {
+        title: format!("Hoppy — {}", t.pick_title),
+        text: t.pick_text.to_owned(),
+        buttons,
+        kind: DialogKind::Confirm,
+        ..Default::default()
+    }
+}
+
 /// Native fallback button ids of list rows: `FALLBACK_ROW_FIRST + index`.
 pub const FALLBACK_ROW_FIRST: u32 = 1000;
 
@@ -1207,6 +1324,10 @@ pub struct Texts {
     pub restart_now: &'static str,
     pub not_now: &'static str,
     pub ok: &'static str,
+    pub pick_title: &'static str,
+    pub pick_text: &'static str,
+    pub pick_aria: &'static str,
+    pub linked_already: &'static str,
 }
 
 pub const IT: Texts = Texts {
@@ -1272,6 +1393,10 @@ pub const IT: Texts = Texts {
     restart_now: "Riavvia ora",
     not_now: "Non ora",
     ok: "OK",
+    pick_title: "Collega a un dispositivo",
+    pick_text: "Scegli il dispositivo: poi decidi cosa può passare. Anche sull'altro dispositivo verrà chiesto il permesso.",
+    pick_aria: "Collega a {name}",
+    linked_already: "già collegato",
 };
 
 pub const EN: Texts = Texts {
@@ -1337,6 +1462,10 @@ pub const EN: Texts = Texts {
     restart_now: "Restart now",
     not_now: "Not now",
     ok: "OK",
+    pick_title: "Link to a device",
+    pick_text: "Choose the device, then what may pass. The other device will be asked too.",
+    pick_aria: "Link to {name}",
+    linked_already: "already linked",
 };
 
 pub fn texts(italian: bool) -> &'static Texts {
@@ -1404,6 +1533,7 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 code: None,
                 buttons: vec![(BTN_CLOSE, t.ok.into())],
                 timeout_secs: None,
+                copy: None,
             }),
         ),
         (
@@ -1470,6 +1600,34 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                     ActiveLink::new("Pixel di Marco", LinkWay::RecvOnly, AiMode::Off),
                 ],
             },
+        ),
+        (
+            "pick_device",
+            Page::Devices {
+                rows: vec![
+                    DeviceRow {
+                        name: "PC-Studio".into(),
+                        platform: "Windows".into(),
+                        verified: true,
+                        linked: true,
+                    },
+                    DeviceRow {
+                        name: "MacBook Air".into(),
+                        platform: "macOS".into(),
+                        verified: false,
+                        linked: false,
+                    },
+                ],
+            },
+        ),
+        (
+            "claude_manual",
+            Page::Dialog(gui::claude_setup_page(
+                s,
+                &crate::claude_setup::Setup::NoClaude {
+                    command: "claude mcp add --scope user hoppy -- \"C:\\Program Files\\Hoppy\\hoppy.exe\" mcp".into(),
+                },
+            )),
         ),
     ]
 }
@@ -1808,6 +1966,7 @@ mod tests {
                     Page::LinkOpen(p) => link_open_fallback(s, p),
                     Page::Message(p) => message_fallback(s, p),
                     Page::Links { rows } => links_fallback(s, rows, &[]),
+                    Page::Devices { rows } => devices_fallback(s, rows),
                     _ => continue,
                 };
                 assert!(
@@ -1824,5 +1983,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn device_list_picks_a_row_or_cancels() {
+        let s = &IT;
+        let rows = vec![
+            DeviceRow {
+                name: "PC".into(),
+                platform: "Windows".into(),
+                verified: false,
+                linked: false,
+            };
+            2
+        ];
+        let page = Page::Devices { rows: rows.clone() };
+        assert!(!page.unrequested() && page.timeout().is_none() && page.valid());
+        let mut f = DialogFlow::new(page.clone());
+        let v = f.view(s);
+        assert_eq!(v.rows.len(), 2);
+        assert_eq!(v.focus, "row:0");
+        assert_eq!(v.buttons.len(), 1, "Cancel only");
+        assert!(f.action(Action::Row { i: 5 }, s).is_empty());
+        assert_eq!(
+            f.action(Action::Row { i: 1 }, s),
+            [Step::Finish(Some(Reply::Row { i: 1 }))]
+        );
+        let mut f = DialogFlow::new(page);
+        let cancel = f.view(s).buttons[0].i.unwrap();
+        assert_eq!(
+            f.action(Action::Choose { i: cancel }, s),
+            [Step::Finish(None)]
+        );
+        let native = devices_fallback(s, &rows);
+        assert_eq!(native.default_id(), LINK_CANCEL);
+        assert_eq!(native.buttons[2].0, FALLBACK_ROW_FIRST + 1);
+    }
+
+    #[test]
+    fn dialog_copy_box() {
+        let s = &EN;
+        let page = Page::Dialog(DialogPage {
+            kind: DialogKind::Info,
+            title: "Hoppy".into(),
+            text: "Paste this".into(),
+            note: String::new(),
+            code: None,
+            buttons: vec![(BTN_CLOSE, "OK".into())],
+            timeout_secs: None,
+            copy: Some("claude mcp add".into()),
+        });
+        assert!(page.copies() && page.valid());
+        let mut f = DialogFlow::new(page);
+        assert_eq!(f.view(s).message.unwrap().text, "claude mcp add");
+        f.action(Action::Copy, s);
+        assert!(f.view(s).message.unwrap().copied);
+        // Old requests without the field still parse.
+        let old = r#"{"page":"dialog","kind":"info","title":"t","text":"x","note":"","code":null,"buttons":[[4,"OK"]],"timeout_secs":null}"#;
+        assert!(!serde_json::from_str::<Page>(old).unwrap().copies());
     }
 }
