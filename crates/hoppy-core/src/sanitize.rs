@@ -55,19 +55,22 @@ fn truncate(name: &str) -> String {
 }
 
 /// First path in `dir` named `name`, `name (1).ext`, `name (2).ext`, … that does not exist.
+/// Only a hint: another thread may take it before it is used. Code that creates or publishes
+/// a file walks [`candidate_paths`] with an exclusive operation instead.
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
+    candidate_paths(dir, name)
+        .find(|p| !p.exists())
+        .expect("an unused name always exists")
+}
+
+/// `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless.
+pub fn candidate_paths<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    (1u32..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("an unused name always exists")
+    std::iter::once(dir.join(name))
+        .chain((1u32..).map(move |n| dir.join(format!("{stem} ({n}){ext}"))))
 }
 
 /// Characters that must never reach a dialog: controls (Cc), line/paragraph separators,

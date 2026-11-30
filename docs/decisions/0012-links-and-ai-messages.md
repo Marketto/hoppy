@@ -57,7 +57,8 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   `link_open` through the channel always asks the local user first, whoever asked, showing the
   trust state (unless the user ticked "don't ask again until Hoppy closes" for that device's
   key with the same directions and AI mode; see the amendment below). An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use a link opened with
-  `ai: off` at all (files or messages), refused locally; on an `ask` link its file transfers
+  `ai: off` at all (files or messages), refused locally — nor send a plain offer to a device
+  whose only link is `ai: off` (e.g. receive-only); on an `ask` link its file transfers
   need the local user (`ControlUi::confirm_ai_files`); without a link it may send only to a
   trusted device (Known/Verified, or with an open link), which asks the other user as usual.
   Device names come from unauthenticated datagrams: a trusted device wins over an unknown

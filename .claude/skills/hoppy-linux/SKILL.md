@@ -20,7 +20,7 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 | Theme choice + OS signals (`gsettings`) | `crates/hoppy-cli/src/theme.rs`, `crates/hoppy-cli/src/linux/mod.rs` (`system_look`) |
 | Verification dialog model (shared) | `crates/hoppy-cli/src/verify.rs` |
 | Self-update (.deb via pkexec, Mac app swap, relaunch helper) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
-| Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`: 30 s, every 3 h, after wake-up, on menu open with a 10-min throttle) + `gui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
+| Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
 | Links, messages, control channel, *Connect to Claude Code…* in the tray (shared, all desktops; ADR 0012) | `crates/hoppy-cli/src/gui.rs` (`LinkCtx`, `GuiControlUi`, `GuiReceiver` link hooks), `control.rs`, `claude_setup.rs`; how-to `docs/platforms/windows.md` "Links and messages" |
 | Per-user right-click entries, launcher, autostart | `crates/hoppy-cli/src/linux/integration.rs` |
 | Jingle players / curl+wget | `crates/hoppy-cli/src/linux/sound.rs`, `crates/hoppy-cli/src/unix/http.rs` (shared with macOS) |

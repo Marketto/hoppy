@@ -95,7 +95,7 @@ Only a copy installed from the .deb (`/usr/bin/hoppyw`, `hoppy` package register
 dpkg) updates itself; others (built from source) get *Download Hoppy X…*, which opens the
 portal.
 
-The tray checks 30 s after the tray starts, then every 3 hours of wall-clock time (sleep included), a minute after waking from sleep (seen as a jump of the wall clock between the checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated calls per hour per IP). Opening the menu re-publishes it when a release turns up
+The tray checks on the shared cadence of [docs/release.md](../release.md#when-the-desktop-trays-check-for-updates). Opening the menu re-publishes it when a release turns up
 (`Tray::set_menu`). *About… → Check for updates* checks at once and answers with a notification
 ("up to date", "X is available — click …", or the error).
 

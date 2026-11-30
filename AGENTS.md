@@ -36,7 +36,8 @@ touches bytes on the wire or files written to disk.
 ## 2. Repository map
 
 ```
-crates/hoppy-core/     Rust library: protocol.rs, discovery.rs, transfer.rs, sanitize.rs, crypto.rs/session.rs (v1 Noise), trust.rs (TOFU)
+crates/hoppy-core/     Rust library: protocol.rs, discovery.rs, transfer.rs, sanitize.rs, crypto.rs/session.rs (v1 Noise), trust.rs (TOFU),
+                       guard.rs (receiver limits: aborted handshakes, open connections), links.rs (§8 links + inbox)
 crates/hoppy-cli/      `hoppy` CLI (send / receive / peers / install) + `hoppyw` tray/Send GUI (Windows + Linux + macOS; themed send window in src/sendui/, ADR 0011)
                        + links/messages control channel (src/control.rs; `hoppy link|msg`) and the MCP server `hoppy mcp` (src/mcp.rs, src/claude_setup.rs; ADR 0012)
 crates/hoppy-ffi/      C ABI over hoppy-core (staticlib → HoppyFFI.xcframework) for the iOS app

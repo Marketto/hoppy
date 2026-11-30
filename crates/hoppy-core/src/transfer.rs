@@ -24,7 +24,7 @@ use crate::discovery::{
     CALLBACK_CONNECT_TIMEOUT, CALLBACK_RESEND, CALLBACK_WINDOW, CallbackRequest, Discovery, Peer,
     same_ip,
 };
-use crate::guard::{Guard, MAX_ABORTS_PER_IP};
+use crate::guard::{ConnectionLimit, Guard, MAX_ABORTS_PER_IP};
 use crate::links::{
     InboxEntry, InboxKind, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id,
 };
@@ -33,7 +33,7 @@ use crate::protocol::{
     LinkAi, LinkDir, LinkField, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer, TextKind,
     TransferResult, VERSION_V1,
 };
-use crate::sanitize::unique_path;
+use crate::sanitize::candidate_paths;
 use crate::session::{
     Cipher, Initiator, MAX_HANDSHAKE_MESSAGE, NoiseReader, NoiseWriter, Responder, read_frame,
     write_frame,
@@ -1181,20 +1181,28 @@ pub trait ReceiveHandler: Send + Sync {
     fn link_opened(&self, _from: SocketAddr, _link: &Link) {}
 }
 
-/// Accepts connections forever, one thread each.
+/// Accepts connections forever, one thread each, at most [`crate::guard::MAX_CONNECTIONS`]
+/// at once ([`crate::guard::MAX_CONNECTIONS_PER_IP`] per source IP); a connection over a cap
+/// is closed unread.
 pub fn serve(
     listener: TcpListener,
     dir: PathBuf,
     local: Local,
     handler: Arc<dyn ReceiveHandler>,
 ) -> ! {
+    let limit = ConnectionLimit::new();
     loop {
         match listener.accept() {
             Ok((stream, from)) => {
+                let Some(permit) = limit.try_acquire(from.ip()) else {
+                    drop(stream);
+                    continue;
+                };
                 let dir = dir.clone();
                 let handler = Arc::clone(&handler);
                 let local = local.clone();
                 thread::spawn(move || {
+                    let _permit = permit;
                     let result = receive_one(stream, from, &dir, &local, handler.as_ref());
                     if let Some(result) = result {
                         handler.finished(from, &result);
@@ -1701,8 +1709,7 @@ fn receive_files(
                 size: entry.size,
             },
         );
-        let part = unique_path(dir, &format!("{name}.hoppy-part"));
-        let mut out = PartFile::create(&part)?;
+        let mut out = PartFile::create(dir, &format!("{name}.hoppy-part"))?;
         let mut hasher = Sha256::new();
         let mut remaining = entry.size;
         while remaining > 0 {
@@ -1725,8 +1732,7 @@ fn receive_files(
             handler.progress(from, Progress::FileDone { index, path: None });
             continue; // PartFile drop deletes the partial file; stream is still in sync.
         }
-        let final_path = unique_path(dir, name);
-        out.commit(&final_path)?;
+        let final_path = out.commit(dir, name)?;
         handler.progress(
             from,
             Progress::FileDone {
@@ -1756,13 +1762,23 @@ struct PartFile {
 }
 
 impl PartFile {
-    fn create(path: &Path) -> Result<Self, Error> {
-        let file = File::create_new(path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            file: Some(BufWriter::with_capacity(CHUNK, file)),
-            committed: false,
-        })
+    /// Creates the first free `name`, `name (1)`, … in `dir` (exclusive create, so two
+    /// parallel receives of the same name never share a part file).
+    fn create(dir: &Path, name: &str) -> Result<Self, Error> {
+        for path in candidate_paths(dir, name) {
+            match File::create_new(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(BufWriter::with_capacity(CHUNK, file)),
+                        committed: false,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("candidate_paths is endless")
     }
 
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -1773,15 +1789,56 @@ impl PartFile {
         Ok(())
     }
 
-    fn commit(mut self, to: &Path) -> Result<(), Error> {
+    /// Publishes the verified file as the first free `name`, `name (1)`, … in `dir`, never
+    /// replacing an existing file (spec §4), and returns where it went.
+    fn commit(mut self, dir: &Path, name: &str) -> Result<PathBuf, Error> {
         let mut writer = self.file.take().expect("open until commit");
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
-        fs::rename(&self.path, to)?;
+        let to = publish_no_replace(&self.path, dir, name)?;
         self.committed = true;
-        Ok(())
+        Ok(to)
     }
+}
+
+/// Serialises the fallback publish of [`publish_no_replace`] within this process.
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Moves `from` to the first free `name`, `name (1)`, … in `dir` without ever overwriting.
+/// A plain "exists? then rename" races: two receives of the same name pick the same target
+/// and the second rename replaces the first file (on every OS). A hard link fails with
+/// `AlreadyExists` instead, so each receive gets its own name; then the part name is removed.
+/// Filesystems without hard links (FAT/exFAT, some shares) fall back to check + rename under
+/// a process-wide lock (other processes writing the same folder are not covered there).
+fn publish_no_replace(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, Error> {
+    for to in candidate_paths(dir, name) {
+        match fs::hard_link(from, &to) {
+            Ok(()) => {
+                // Both names point at the data now; a leftover part name is only clutter.
+                let _ = fs::remove_file(from);
+                return Ok(to);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                if publish_locked(from, &to)? {
+                    return Ok(to);
+                }
+            }
+        }
+    }
+    unreachable!("candidate_paths is endless")
+}
+
+/// Fallback of [`publish_no_replace`]: renames `from` to `to` if nothing is there (not even a
+/// dangling symlink), under [`PUBLISH_LOCK`]. `Ok(false)` = taken, try the next name.
+fn publish_locked(from: &Path, to: &Path) -> Result<bool, Error> {
+    let _guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if fs::symlink_metadata(to).is_ok() {
+        return Ok(false);
+    }
+    fs::rename(from, to)?;
+    Ok(true)
 }
 
 impl Drop for PartFile {
@@ -1822,5 +1879,63 @@ mod tests {
         assert_eq!(plan(None, true, allow), enc(false));
         assert_eq!(plan(Some(0), false, strict), enc(false));
         assert_eq!(plan(None, false, strict), enc(false));
+    }
+
+    /// Many receives of the same name publishing at the same instant: each file keeps its
+    /// own name and content, nothing is overwritten, no part file is left behind.
+    fn concurrent_publish(publish: fn(&Path, &Path, &str) -> Result<PathBuf, Error>) {
+        const N: usize = 12;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"already here").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+        let threads: Vec<_> = (0..N)
+            .map(|i| {
+                let dir = dir.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let part = dir.join(format!("part{i}"));
+                    fs::write(&part, format!("content {i}")).unwrap();
+                    barrier.wait();
+                    publish(&part, &dir, "a.txt").unwrap()
+                })
+            })
+            .collect();
+        let mut paths: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), N, "every publish got its own name");
+        let mut contents: Vec<String> = paths
+            .iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
+        contents.sort();
+        let mut expected: Vec<String> = (0..N).map(|i| format!("content {i}")).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "no file was overwritten");
+        assert_eq!(
+            fs::read(dir.path().join("a.txt")).unwrap(),
+            b"already here",
+            "the existing file is untouched"
+        );
+        let left = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, N + 1, "part files are gone");
+    }
+
+    #[test]
+    fn concurrent_publish_never_overwrites() {
+        concurrent_publish(publish_no_replace);
+    }
+
+    #[test]
+    fn concurrent_publish_without_hard_links_never_overwrites() {
+        fn locked_only(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, Error> {
+            for to in candidate_paths(dir, name) {
+                if publish_locked(from, &to)? {
+                    return Ok(to);
+                }
+            }
+            unreachable!()
+        }
+        concurrent_publish(locked_only);
     }
 }

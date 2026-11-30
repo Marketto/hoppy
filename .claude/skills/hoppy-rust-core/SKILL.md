@@ -15,8 +15,10 @@ Design notes: `docs/architecture.md`. Wire rules: `docs/protocol.md`.
 - `protocol.rs` — constants, serde types, `write_json`/`read_json`, hello. Pure, unit-tested.
 - `sanitize.rs` — spec §4; tests read `docs/test-vectors.json` via `include_str!`.
 - `transfer.rs` — `send_files` (client) and `serve`/`receive_one` (server, one thread per
-  connection). `ReceiveHandler` is the UI hook (decide/progress/finished). `PartFile`
-  closes the handle **before** rename/delete because Windows forbids both on open files.
+  connection, capped by `guard::ConnectionLimit`). `ReceiveHandler` is the UI hook
+  (decide/progress/finished). `PartFile` closes the handle **before** rename/delete because
+  Windows forbids both on open files, and publishes with `publish_no_replace` (hard link,
+  never an overwriting rename).
 - `discovery.rs` — `Discovery::start(DiscoveryConfig)`; joins multicast on every IPv4
   interface and sends per interface (multi-adapter Windows PCs). `bind_port: 0` +
   `transfer_port: 0` = send-only node (spec §2 rule 6). Tests use `seeds` + `use_multicast: false`.

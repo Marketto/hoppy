@@ -98,7 +98,7 @@ in Applications.
 - **Single instance**: an exclusive lock on `tray.lock` next to `device.json`. A second
   launch asks the running one to show itself through Launch Services (`open -b
   app.hoppy.desktop` → `applicationShouldHandleReopen:` → "Hoppy is already running").
-- **Updates** (`crates/hoppy-cli/src/unix/selfupdate.rs`): the tray checks 30 s after the tray starts, then every 3 hours of wall-clock time (sleep included), a minute after waking from sleep (seen as a jump of the wall clock between the checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated calls per hour per IP);
+- **Updates** (`crates/hoppy-cli/src/unix/selfupdate.rs`): the tray checks on the shared cadence of [docs/release.md](../release.md#when-the-desktop-trays-check-for-updates);
   a release found while the menu is open shows at the next click. *Informazioni… →
   Controlla aggiornamenti* (release builds) checks at once and always answers
   with a notification. A release counts only once

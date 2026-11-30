@@ -154,7 +154,9 @@ test cases in `docs/test-vectors.json`):
    it is ≤ 20 characters.
 
 Content is written to a temporary `.hoppy-part` file and renamed only after the hash
-matches. Name clashes become `name (1).ext`, `name (2).ext`, ….
+matches. Name clashes become `name (1).ext`, `name (2).ext`, …. Publishing never replaces an
+existing file, even when two transfers of the same name finish at once (each takes its name
+with an exclusive operation, e.g. a hard link, not "exists? then rename").
 
 ## 5. Byte-level example
 

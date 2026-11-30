@@ -1003,16 +1003,85 @@ def sanitize(raw: str) -> str | None:
     return trimmed[:200]
 
 
-def unique_path(directory: Path, name: str) -> Path:
-    p = directory / name
-    if not p.exists():
-        return p
+def candidate_paths(directory: Path, name: str):
+    """`name`, `name (1).ext`, `name (2).ext`, … in `directory` (spec §4 clash rule), endless."""
+    yield directory / name
     dot = name.rfind(".")
     stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
     n = 1
-    while (directory / f"{stem} ({n}){ext}").exists():
+    while True:
+        yield directory / f"{stem} ({n}){ext}"
         n += 1
-    return directory / f"{stem} ({n}){ext}"
+
+
+def unique_path(directory: Path, name: str) -> Path:
+    """First free candidate. Only a hint: creating/publishing walks `candidate_paths` exclusively."""
+    return next(p for p in candidate_paths(directory, name) if not p.exists())
+
+
+def create_part(directory: Path, name: str):
+    """Exclusively creates the first free `name.hoppy-part`; returns (path, open file)."""
+    for p in candidate_paths(directory, name + ".hoppy-part"):
+        try:
+            return p, p.open("xb")
+        except FileExistsError:
+            continue
+
+
+_PUBLISH_LOCK = threading.Lock()
+
+
+def publish_no_replace(part: Path, directory: Path, name: str) -> Path:
+    """Moves `part` to the first free candidate, never overwriting (same rule as Rust
+    `publish_no_replace`): a hard link fails if the name is taken; without hard links,
+    check + rename under a process-wide lock."""
+    for target in candidate_paths(directory, name):
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            continue
+        except OSError:
+            with _PUBLISH_LOCK:
+                if os.path.lexists(target):
+                    continue
+                part.rename(target)
+                return target
+        part.unlink(missing_ok=True)
+        return target
+    raise AssertionError("candidate_paths is endless")
+
+
+MAX_CONNECTIONS = 32  # receiver connections open at once (same caps as Rust guard.rs)
+MAX_CONNECTIONS_PER_IP = 8
+
+
+class ConnectionLimit:
+    """Over a cap a new connection is closed unread (an idle flood cannot pin threads)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.total = 0
+        self.per_ip: dict[str, int] = {}
+
+    def acquire(self, ip: str) -> bool:
+        ip = ip.removeprefix("::ffff:")
+        with self._lock:
+            n = self.per_ip.get(ip, 0)
+            if self.total >= MAX_CONNECTIONS or n >= MAX_CONNECTIONS_PER_IP:
+                return False
+            self.total += 1
+            self.per_ip[ip] = n + 1
+            return True
+
+    def release(self, ip: str) -> None:
+        ip = ip.removeprefix("::ffff:")
+        with self._lock:
+            self.total -= 1
+            n = self.per_ip.get(ip, 1) - 1
+            if n <= 0:
+                self.per_ip.pop(ip, None)
+            else:
+                self.per_ip[ip] = n
 
 
 # ---------------------------------------------------------------- identity
@@ -1343,11 +1412,11 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
     out.mkdir(parents=True, exist_ok=True)
     failed, saved = [], []
     for f, name in zip(files, names):
-        part = unique_path(out, name + ".hoppy-part")
+        part, w = create_part(out, name)
         h = hashlib.sha256()
         remaining = int(f["size"])
         try:
-            with part.open("xb") as w:
+            with w:
                 while remaining:
                     chunk = stream.recv(min(CHUNK, remaining))
                     if not chunk:
@@ -1356,8 +1425,7 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
                     w.write(chunk)
                     remaining -= len(chunk)
             if read_exact(stream, 32) == h.digest():
-                final = unique_path(out, name)
-                part.rename(final)
+                final = publish_no_replace(part, out, name)
                 saved.append(final.name)
             else:
                 failed.append(name)
@@ -1439,9 +1507,20 @@ def receive(out: Path, port: int, ident: Identity, announce: bool = True, udp_po
     print(f"receiving as {ident.device['name']!r} on port {port} into {out}", flush=True)
     if not ident.v0:
         print(f"fingerprint {ident.fingerprint}", flush=True)
+    limit = ConnectionLimit()
     while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=_handle_logged, args=(conn, out, ident), daemon=True).start()
+        conn, (ip, *_) = srv.accept()
+        if not limit.acquire(ip):
+            conn.close()
+            continue
+
+        def run(conn=conn, ip=ip) -> None:
+            try:
+                _handle_logged(conn, out, ident)
+            finally:
+                limit.release(ip)
+
+        threading.Thread(target=run, daemon=True).start()
 
 
 # ---------------------------------------------------------------- discovery
@@ -1603,11 +1682,48 @@ def selftest() -> int:
     if not all(checks):
         bad += 1
         print(f"FAIL callback limits/addresses: {checks}")
+    if not receiver_limit_checks():
+        bad += 1
+        print("FAIL connection caps / no-overwrite publish")
     bad += rfc_checks()
     bad += v1_checks(vectors["v1"])
     bad += links_checks(vectors["links"])
     print("selftest:", "OK" if not bad else f"{bad} failure(s)")
     return 1 if bad else 0
+
+
+def receiver_limit_checks() -> bool:
+    """Connection caps and no-overwrite publish under parallel receives (Rust/Kotlin: same tests)."""
+    import tempfile
+    lim = ConnectionLimit()
+    checks = [all(lim.acquire("192.168.1.9") for _ in range(MAX_CONNECTIONS_PER_IP))]
+    checks += [not lim.acquire("192.168.1.9"), not lim.acquire("::ffff:192.168.1.9")]
+    checks += [all(lim.acquire(f"10.0.0.{i}") for i in range(MAX_CONNECTIONS - MAX_CONNECTIONS_PER_IP))]
+    checks += [not lim.acquire("10.9.9.9")]
+    lim.release("192.168.1.9")
+    checks += [lim.acquire("10.9.9.9")]
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "a.txt").write_text("already here")
+        n = 12
+        barrier = threading.Barrier(n)
+        got: list[Path] = []
+
+        def one(i: int) -> None:
+            part = d / f"part{i}"
+            part.write_text(f"content {i}")
+            barrier.wait()
+            got.append(publish_no_replace(part, d, "a.txt"))
+
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        checks += [len(set(got)) == n, (d / "a.txt").read_text() == "already here",
+                   sorted(p.read_text() for p in got) == sorted(f"content {i}" for i in range(n)),
+                   len(list(d.iterdir())) == n + 1]
+    return all(checks)
 
 
 def rfc_checks() -> int:

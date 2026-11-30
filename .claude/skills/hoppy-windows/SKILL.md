@@ -144,10 +144,9 @@ PoC UX (no console windows):
   `download_fresh` (new `%TEMP%\Hoppy-update-<uuid>` folder via `create_dir`; `*.part`,
   hashed while written, renamed only if the SHA-256 matches; stale folders >1 day removed
   at tray start by `remove_stale_update_dirs`) over an
-  `Http` trait (fake in tests). `gui.rs` runs it on worker threads (30 s, then every 3 h of
-  wall-clock time via `update::Cadence` one-minute ticks, once after a wake-up from sleep =
-  wall-clock jump, and on each menu open; wake/menu throttled to 10 min by
-  `update::check_due`, `Updates::claim_check` = one check at a time; menu *Check for
+  `Http` trait (fake in tests). `gui.rs` runs it on worker threads (timings: docs/release.md "When the
+  desktop trays check for updates", via `update::Cadence` one-minute ticks and
+  `update::check_due`; `Updates::claim_check` = one check at a time; menu *Check for
   updates* = `Trigger::Manual`, always answered by a balloon via `CheckAnswer`),
   shows the bold "Update to X…" item / balloon, runs the installer with `/UPDATE=1` and
   exits. Asset names are a contract with `release.yml` (docs/release.md).

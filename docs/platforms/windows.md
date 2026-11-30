@@ -35,7 +35,7 @@
   settings writes run on worker threads. See [Diagnostics](#diagnostics).
 - Updates (tray only, `crates/hoppy-cli/src/update.rs`): it asks
   `api.github.com/repos/Marketto/hoppy/releases/latest` (WinHTTP, system proxy, User-Agent
-  `Hoppy/<version>`) 30 s after the tray starts, then every 3 hours of wall-clock time (sleep included), a minute after waking from sleep (seen as a jump of the wall clock between the checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated calls per hour per IP). A release found while the menu is open shows at the
+  `Hoppy/<version>`) on the shared cadence of [docs/release.md](../release.md#when-the-desktop-trays-check-for-updates). A release found while the menu is open shows at the
   next click. Network errors are silent, except for *Check for updates* (button of the
   *About…* dialog; not in dev builds), which checks at once and always answers with a
   notification: "Hoppy is up to date (X.Y.Z)", "Hoppy X.Y.Z is available — click “Update
