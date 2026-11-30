@@ -29,6 +29,8 @@
 //! - `handshake_aborts`: `{"from":"<ip>","recent":n}` — repeated interrupted encrypted
 //!   handshakes: someone may be trying to guess codes (spec §7.3); warn, rate-limited.
 //! - `trust_not_saved`: `{"error"}` — the trust store could not be written.
+//! - `part_not_removed`: `{"path","error"}` — a received file was saved but its `.hoppy-part`
+//!   name stayed (clutter only; apps may ignore it).
 //! - `send_warning`: `{"transfer","kind":"trust_not_saved","error"}` (sender side).
 //! - `receive_progress`: `{"done","total"}` (throttled).
 //! - `received`: `{"ok":true,"from","files":[path…]}` or `{"ok":false,"from","error"}`.
@@ -368,6 +370,9 @@ impl ReceiveHandler for Handler {
                 "type": "handshake_aborts", "from": from.ip().to_string(), "recent": recent,
             }),
             Warning::TrustNotSaved(e) => json!({ "type": "trust_not_saved", "error": e }),
+            Warning::PartNotRemoved { path, error } => json!({
+                "type": "part_not_removed", "path": path.to_string_lossy(), "error": error,
+            }),
         });
     }
 

@@ -6,7 +6,7 @@ import java.io.File
 object FileNames {
     /** Windows device names (spec §4 step 7), compared ASCII case-insensitively with the stem. */
     private val RESERVED = setOf("CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$") +
-        listOf("COM", "LPT").flatMap { d -> ((1..9).map { "$it" } + listOf("\u00B9", "\u00B2", "\u00B3")).map { d + it } }
+        listOf("COM", "LPT").flatMap { d -> ((0..9).map { "$it" } + listOf("\u00B9", "\u00B2", "\u00B3")).map { d + it } }
 
     /** Longest sanitized name in UTF-8 bytes (spec §4); with `.hoppy-part` + ` (n)` it fits 255. */
     const val MAX_NAME_BYTES = 200
@@ -90,13 +90,10 @@ object FileNames {
     }
 
     /**
-     * `name`, `name (1).ext`, `name (2).ext`, … — first that does not exist in [dir]. Only a
-     * hint (another thread may take it first): code that creates or publishes a file walks
-     * [candidates] with an exclusive operation instead.
+     * `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless. Code
+     * that creates or publishes a file walks it with an exclusive operation (never "exists?
+     * then use", which races with a parallel transfer).
      */
-    fun uniqueFile(dir: File, name: String): File = candidates(dir, name).first { !it.exists() }
-
-    /** `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless. */
     fun candidates(dir: File, name: String): Sequence<File> {
         val dot = name.lastIndexOf('.')
         val (stem, ext) = if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""

@@ -229,7 +229,7 @@ fn parallel_receives_of_the_same_name_never_overwrite() {
 #[test]
 fn idle_connection_flood_is_capped_per_ip() {
     let (addr, _out, rec) = start_receiver(true);
-    // Idle connections that never send a hello each hold a slot (up to the 30 s timeout).
+    // Idle connections that never send a hello each hold a slot (up to the 10 s deadline).
     let idle: Vec<TcpStream> = (0..hoppy_core::guard::MAX_CONNECTIONS_PER_IP)
         .map(|_| TcpStream::connect(addr).unwrap())
         .collect();
@@ -257,6 +257,85 @@ fn idle_connection_flood_is_capped_per_ip() {
     .unwrap();
     assert_eq!(outcome, SendOutcome::Delivered);
     wait_finished(&rec).unwrap();
+}
+
+/// Slow-loris on v0: a client trickling its hello/offer one byte at a time (each read well
+/// within the 30 s per-read timeout) is cut at the receiver's whole deadline (10 s), so it
+/// cannot keep the capped slots forever.
+#[test]
+fn trickling_v0_clients_are_cut_at_the_deadline() {
+    let (addr, _out, rec) = start_receiver(true);
+    let started = std::time::Instant::now();
+    let tricklers: Vec<_> = (0..hoppy_core::guard::MAX_CONNECTIONS_PER_IP)
+        .map(|_| {
+            thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(b"HOPY\x00").unwrap();
+                // A length prefix promising a frame, then one byte every 500 ms.
+                let _ = s.write_all(&[0, 0, 0, 200]);
+                for _ in 0..60 {
+                    thread::sleep(Duration::from_millis(500));
+                    if s.write_all(b" ").is_err() {
+                        return started.elapsed();
+                    }
+                }
+                panic!("the trickling client was never cut");
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    // All per-IP slots are held now: an extra connection is closed unread.
+    let mut extra = TcpStream::connect(addr).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert!(matches!(extra.read(&mut byte), Ok(0) | Err(_)));
+    for t in tricklers {
+        let cut = t.join().unwrap();
+        assert!(
+            cut >= Duration::from_secs(9) && cut < Duration::from_secs(20),
+            "{cut:?}"
+        );
+    }
+    // The slots are free again: a real send goes through.
+    let (_src, path) = small_file("after.txt", b"ok");
+    let outcome = send_files(addr, &local("a", "A"), &[path], &mut |_| {}).unwrap();
+    assert_eq!(outcome, SendOutcome::Delivered);
+    wait_finished(&rec).unwrap();
+}
+
+/// With plaintext disabled a v0 hello is refused at once, before the offer is read, and the
+/// sender still reads the Decision.
+#[test]
+fn v0_refused_right_after_the_hello_when_plaintext_is_off() {
+    let mut me = local("rx", "Receiver");
+    me.policy.allow_plaintext = false;
+    let (addr, _out, rec, _) = start_receiver_as(true, me);
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    // The Decision comes without any offer being sent.
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("encryption_required"));
+    // A sender that writes its offer anyway is not reset before it reads the answer.
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let offer = Offer {
+        sender: device("tx", "S"),
+        files: vec![FileEntry {
+            name: "x.txt".into(),
+            size: 1,
+        }],
+        link: None,
+        channel: None,
+        message: None,
+    };
+    protocol::write_json(&mut s, &offer).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("encryption_required"));
+    assert!(rec.sessions.lock().unwrap().is_empty(), "nobody was asked");
 }
 
 #[test]

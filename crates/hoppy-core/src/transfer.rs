@@ -52,7 +52,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Sender: one wall-clock deadline for handshake + Decision (spec §7.3), so a man in the
 /// middle cannot keep the sender waiting while it grinds codes against the receiver.
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(130);
-/// Receiver: handshake messages 1 and 3 and the first encrypted frame within this.
+/// Receiver: from the accepted connection, the hello and then the first v0 Offer, or v1
+/// handshake messages 1 and 3 and the first encrypted frame, within this (spec §3, §7.2).
 pub const RECEIVER_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Transition period (ADR 0010): v1 nodes still talk to v0 peers (old apps) without
@@ -178,6 +179,9 @@ pub enum Warning {
     HandshakeAborts { recent: usize },
     /// The list of known devices could not be saved (the device will look new next time).
     TrustNotSaved(String),
+    /// A received file was published but its `.hoppy-part` name could not be removed, even
+    /// after a retry (e.g. an antivirus held it): leftover clutter the user may delete.
+    PartNotRemoved { path: PathBuf, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1258,28 +1262,35 @@ pub fn receive_one(
     local: &Local,
     handler: &dyn ReceiveHandler,
 ) -> Option<Result<Vec<PathBuf>, Error>> {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    // One deadline for the hello and the first frames (spec §3, §7.2): a peer trickling a
+    // byte every 29 s cannot hold one of the capped connection slots.
+    let timing = Timing::new(
+        IO_TIMEOUT,
+        Some(Instant::now() + RECEIVER_HANDSHAKE_DEADLINE),
+    );
+    let mut timed = TimedStream::new(&stream, &timing).ok()?;
     // Unbuffered: nothing past the hello may be consumed before we know the version.
-    let version = protocol::read_hello(&mut &stream).ok()?;
-    let reader = stream.try_clone().ok()?;
+    let version = protocol::read_hello(&mut timed).ok()?;
     if version == VERSION_V1 {
-        return receive_v1(stream, reader, from, dir, local, handler);
+        return receive_v1(stream, timed, timing, from, dir, local, handler);
     }
-    let mut reader: Box<dyn Read> = Box::new(BufReader::with_capacity(CHUNK, reader));
-    let mut writer: Box<dyn Write> = Box::new(stream);
+    // Without the transition allowance every v0 sender is refused, before its offer is read.
+    if !local.policy.allow_plaintext {
+        refuse_unread(&stream, timed, "encryption_required");
+        return None;
+    }
+    let mut reader: Box<dyn Read> = Box::new(BufReader::with_capacity(CHUNK, timed));
     let first: serde_json::Value = protocol::read_json(&mut reader).ok()?;
+    timing.set(IO_TIMEOUT, None);
+    let mut writer: Box<dyn Write> = Box::new(stream);
     let Ok(offer) = serde_json::from_value::<Offer>(first) else {
         reject(&mut writer, "invalid_offer");
         return None;
     };
     let session = SessionInfo::plaintext();
     // A device whose key we hold speaks v1: plaintext from its id is a downgrade (or an
-    // impersonation). Without the transition allowance, every v0 sender is refused.
-    if !local.policy.allow_plaintext {
-        reject(&mut writer, "encryption_required");
-        return None;
-    }
+    // impersonation).
     if local.trust.get(&offer.sender.id).is_some() {
         // The specific reason stays local: an impostor learns nothing (spec §7.4).
         reject(&mut writer, "declined");
@@ -1307,6 +1318,18 @@ pub fn receive_one(
 fn reject(writer: &mut dyn Write, reason: &str) {
     let _ = protocol::write_json(writer, &Decision::reject(reason));
     let _ = writer.flush();
+}
+
+/// Answers `reason` without reading the offer, then discards what the sender still writes
+/// (at most one JSON frame, within the deadline of `unread`): closing with unread bytes would
+/// reset the connection and could drop the Decision before the sender reads it.
+fn refuse_unread(stream: &TcpStream, unread: TimedStream, reason: &str) {
+    reject(&mut &*stream, reason);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(
+        &mut unread.take(u64::from(protocol::MAX_JSON_FRAME) + 4),
+        &mut std::io::sink(),
+    );
 }
 
 /// `handler.blocked`, at most once a minute per sender id and reason.
@@ -1337,7 +1360,8 @@ fn report_aborts(local: &Local, handler: &dyn ReceiveHandler, from: SocketAddr, 
 /// after message 2 without a first frame count as aborted handshakes ([`Guard`]).
 fn receive_v1(
     stream: TcpStream,
-    raw: TcpStream,
+    mut timed: TimedStream,
+    timing: Timing,
     from: SocketAddr,
     dir: &Path,
     local: &Local,
@@ -1345,8 +1369,6 @@ fn receive_v1(
 ) -> Option<Result<Vec<PathBuf>, Error>> {
     let ip = from.ip().to_canonical();
     let started = Instant::now();
-    let timing = Timing::new(IO_TIMEOUT, Some(started + RECEIVER_HANDSHAKE_DEADLINE));
-    let mut timed = TimedStream::new(&raw, &timing).ok()?;
     let admitted = local.guard().admit(ip, started);
     let msg1 = read_frame(&mut timed, MAX_HANDSHAKE_MESSAGE).ok()??;
     if let Err(refused) = admitted {
@@ -1732,7 +1754,19 @@ fn receive_files(
             handler.progress(from, Progress::FileDone { index, path: None });
             continue; // PartFile drop deletes the partial file; stream is still in sync.
         }
-        let final_path = out.commit(dir, name)?;
+        let Published {
+            path: final_path,
+            part_left,
+        } = out.commit(dir, name)?;
+        if let Some((part, e)) = part_left {
+            handler.warning(
+                from,
+                &Warning::PartNotRemoved {
+                    path: part,
+                    error: e.to_string(),
+                },
+            );
+        }
         handler.progress(
             from,
             Progress::FileDone {
@@ -1790,16 +1824,26 @@ impl PartFile {
     }
 
     /// Publishes the verified file as the first free `name`, `name (1)`, … in `dir`, never
-    /// replacing an existing file (spec §4), and returns where it went.
-    fn commit(mut self, dir: &Path, name: &str) -> Result<PathBuf, Error> {
+    /// replacing an existing file (spec §4), and returns where it went, with the error if the
+    /// `.hoppy-part` name could not be removed afterwards (the file itself is published).
+    fn commit(mut self, dir: &Path, name: &str) -> Result<Published, Error> {
         let mut writer = self.file.take().expect("open until commit");
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
-        let to = publish_no_replace(&self.path, dir, name)?;
+        let published = publish_no_replace(&self.path, dir, name)?;
         self.committed = true;
-        Ok(to)
+        Ok(published)
     }
+}
+
+/// Where [`publish_no_replace`] put a file.
+#[derive(Debug)]
+struct Published {
+    path: PathBuf,
+    /// The part name is still there (after a retry): e.g. an antivirus held it open on
+    /// Windows. Only clutter; the caller reports it ([`Warning::PartNotRemoved`]).
+    part_left: Option<(PathBuf, std::io::Error)>,
 }
 
 /// Serialises the fallback publish of [`publish_no_replace`] within this process.
@@ -1808,21 +1852,27 @@ static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 /// Moves `from` to the first free `name`, `name (1)`, … in `dir` without ever overwriting.
 /// A plain "exists? then rename" races: two receives of the same name pick the same target
 /// and the second rename replaces the first file (on every OS). A hard link fails with
-/// `AlreadyExists` instead, so each receive gets its own name; then the part name is removed.
-/// Filesystems without hard links (FAT/exFAT, some shares) fall back to check + rename under
-/// a process-wide lock (other processes writing the same folder are not covered there).
-fn publish_no_replace(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, Error> {
+/// `AlreadyExists` instead, so each receive gets its own name; then the part name is removed
+/// (retried once). Filesystems without hard links (FAT/exFAT, some shares) fall back to
+/// [`publish_locked`].
+fn publish_no_replace(from: &Path, dir: &Path, name: &str) -> Result<Published, Error> {
     for to in candidate_paths(dir, name) {
         match fs::hard_link(from, &to) {
             Ok(()) => {
                 // Both names point at the data now; a leftover part name is only clutter.
-                let _ = fs::remove_file(from);
-                return Ok(to);
+                let part_left = remove_part(from).err().map(|e| (from.to_path_buf(), e));
+                return Ok(Published {
+                    path: to,
+                    part_left,
+                });
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => {
                 if publish_locked(from, &to)? {
-                    return Ok(to);
+                    return Ok(Published {
+                        path: to,
+                        part_left: None,
+                    });
                 }
             }
         }
@@ -1830,15 +1880,77 @@ fn publish_no_replace(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, Er
     unreachable!("candidate_paths is endless")
 }
 
-/// Fallback of [`publish_no_replace`]: renames `from` to `to` if nothing is there (not even a
-/// dangling symlink), under [`PUBLISH_LOCK`]. `Ok(false)` = taken, try the next name.
+/// Removes the part name after a hard-link publish, once more after a short pause if the
+/// first try fails (Windows antivirus scanners briefly hold new files open).
+fn remove_part(part: &Path) -> std::io::Result<()> {
+    let attempt = || match fs::remove_file(part) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    attempt().or_else(|_| {
+        thread::sleep(Duration::from_millis(200));
+        attempt()
+    })
+}
+
+/// Fallback of [`publish_no_replace`]: renames `from` to `to` only if nothing is there (not
+/// even a dangling symlink). `Ok(false)` = taken, try the next name. Linux and Apple systems
+/// rename atomically without replacing (`renameat2(RENAME_NOREPLACE)`,
+/// `renamex_np(RENAME_EXCL)`), which also holds against other processes. Elsewhere (Windows,
+/// filesystems without that flag) it checks and renames under [`PUBLISH_LOCK`]: safe within
+/// this process, but another program creating the same name in between could be replaced.
 fn publish_locked(from: &Path, to: &Path) -> Result<bool, Error> {
+    if let Some(renamed) = rename_no_replace(from, to)? {
+        return Ok(renamed);
+    }
     let _guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if fs::symlink_metadata(to).is_ok() {
         return Ok(false);
     }
     fs::rename(from, to)?;
     Ok(true)
+}
+
+/// An atomic rename that fails if `to` exists: `Some(true)` renamed, `Some(false)` taken,
+/// `None` = not available on this system or filesystem.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<Option<bool>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both arguments are valid NUL-terminated paths that outlive the call.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_vendor = "apple")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(Some(true));
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EEXIST) => Ok(Some(false)),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => Ok(None),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> std::io::Result<Option<bool>> {
+    Ok(None)
 }
 
 impl Drop for PartFile {
@@ -1923,7 +2035,11 @@ mod tests {
 
     #[test]
     fn concurrent_publish_never_overwrites() {
-        concurrent_publish(publish_no_replace);
+        concurrent_publish(|from, dir, name| {
+            let p = publish_no_replace(from, dir, name)?;
+            assert!(p.part_left.is_none());
+            Ok(p.path)
+        });
     }
 
     #[test]
@@ -1937,5 +2053,27 @@ mod tests {
             unreachable!()
         }
         concurrent_publish(locked_only);
+    }
+
+    /// The fallback rename never replaces a file, even one another process created.
+    #[test]
+    fn fallback_rename_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, taken, free) = (
+            dir.path().join("p.hoppy-part"),
+            dir.path().join("a.txt"),
+            dir.path().join("a (1).txt"),
+        );
+        fs::write(&part, b"new").unwrap();
+        fs::write(&taken, b"old").unwrap();
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        assert_eq!(rename_no_replace(&part, &taken).unwrap(), Some(false));
+        assert!(!publish_locked(&part, &taken).unwrap());
+        assert_eq!(fs::read(&taken).unwrap(), b"old");
+        assert!(publish_locked(&part, &free).unwrap());
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert!(!part.exists());
+        // Removing a part name that is already gone is fine.
+        remove_part(&part).unwrap();
     }
 }

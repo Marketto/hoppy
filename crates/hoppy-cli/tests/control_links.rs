@@ -195,7 +195,11 @@ fn control_channel_end_to_end() {
     assert_eq!(b_links["links"][0]["id"], link_id.as_str());
     assert_eq!(b_links["links"][0]["opened_by_me"], false);
 
-    let src = tempfile::tempdir().unwrap();
+    // Not `tempdir()`: its `.tmp…` name is hidden, which never counts as a project folder.
+    let src = tempfile::Builder::new()
+        .prefix("hoppy-proj")
+        .tempdir()
+        .unwrap();
     let file = src.path().join("note.txt");
     std::fs::write(&file, b"over the link").unwrap();
     let send_files = json!({"cmd": "send_files", "to": "PC-B", "paths": [file.to_str().unwrap()]});

@@ -64,8 +64,9 @@ a command asks for are themed questions with the safe answer first. Details:
   inside the project folder (and the link rules above allow it). Any file outside it, on
   any link or none, is confirmed here first, listing the outside files (tray: "An AI wants
   to send files from outside its project…"; `hoppy receive`: the console question). No
-  `project_root` (older client), or one that is `/` or the home folder or above it = every
-  file is outside.
+  `project_root` (older client), or one that is `/`, the home folder or above it, or inside a
+  hidden folder (`.ssh`, `.config`, …) or `AppData`/`Keychains`/`Credentials` = every file is
+  outside. This stops a prompt-injected AI using MCP, not a client with a shell.
 - **"Don't ask again until Hoppy closes"** (unticked by default; native dialogs: an extra
   last button such as *Ricevi e non chiedere più*; `hoppy receive` console: answer `a`, on
   Windows a second Yes/No box): on the receiver's message question it turns that `ask` link

@@ -187,6 +187,14 @@ impl ReceiveHandler for GuiReceiver {
                     self.s.aborts_text.to_owned(),
                 )
             }
+            Warning::PartNotRemoved { path, error } => {
+                // Only clutter next to a saved file: logged, no balloon.
+                diag::log(format!(
+                    "receive: could not remove {} ({error})",
+                    path.display()
+                ));
+                return;
+            }
             Warning::TrustNotSaved(e) => {
                 diag::log("trust: the list of known devices could not be saved");
                 (

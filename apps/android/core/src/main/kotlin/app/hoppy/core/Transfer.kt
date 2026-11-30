@@ -260,7 +260,12 @@ object TransferClient {
             // (another `open` filled the table meanwhile), the peer holds a link we do not:
             // it ends there by the idle rule or at our next `link_unknown`, and is harmless
             // meanwhile (only this device could use it).
-            val record = links.newLink(k, field.dir!!, ai, openedHere = true, id = id, msgMine = field.msgDir!!)
+            // Toward links:1 with messages off, the field says ai off and no messages (as Rust).
+            val downgraded = field.msg == null && msg != null && msg != dir
+            val record = links.newLink(
+                k, field.dir!!, field.ai!!, openedHere = true, id = id,
+                msgMine = if (downgraded) LinkDir.NONE else field.msgDir!!,
+            )
             if (!links.add(record)) return SendOutcome.Declined("busy")
         }
         return outcome
@@ -269,23 +274,24 @@ object TransferClient {
     /**
      * The `open` field for [peer] (spec §8.6). Toward `links ≥ 2`: `dir` plus `msg` when it
      * differs. Toward `links:1` only a single `dir` is expressible: [msg] must equal [dir], or
-     * not matter because [ai] is `off` (no messages either way); `dir:"none"` or other split
-     * directions throw [LinksUnsupportedException]. A link allowing nothing:
-     * [IllegalArgumentException].
+     * messages must be off ([msg] `none` or [ai] `off`: sent as `ai:"off"` with [dir]);
+     * `dir:"none"` or other split directions throw [LinksUnsupportedException]. A link
+     * allowing nothing: [IllegalArgumentException].
      */
     fun openField(peer: Peer, id: String, dir: LinkDir, ai: LinkAi, msg: LinkDir?): LinkField {
         val split = msg != null && msg != dir
         val wireMsg = if (split || dir == LinkDir.NONE) msg else null
         LinkRules.openProblem(dir, ai, wireMsg)?.let { throw IllegalArgumentException("invalid link: $it") }
         if ((peer.links ?: 0) >= LinkRules.LINKS_SPLIT_MIN) return LinkField(LinkOp.OPEN, id, dir, ai, wireMsg)
-        if (dir == LinkDir.NONE || (split && ai != LinkAi.OFF)) {
+        if (dir == LinkDir.NONE || (split && ai != LinkAi.OFF && msg != LinkDir.NONE)) {
             throw LinksUnsupportedException(
                 peer.device.name,
                 "${peer.device.name} cannot take separate directions for files and messages (needs a newer Hoppy)",
             )
         }
-        // links:1: files and messages share `dir`; with ai off no message ever goes through.
-        return LinkField(LinkOp.OPEN, id, dir, ai)
+        // links:1: files and messages share `dir`; messages off (`msg` none or ai off) become
+        // ai off with the files direction, like Rust `link_open_field`.
+        return LinkField(LinkOp.OPEN, id, dir, if (split) LinkAi.OFF else ai)
     }
 
     /**
@@ -725,7 +731,7 @@ class DirectorySink(private val dir: File) : FileSink {
          * Moves [part] to the first free `name`, `name (1)`, … in [dir], never replacing a file.
          * "exists? then rename" races: two receives of the same name pick the same target and
          * the second rename replaces the first file. A hard link fails if the name is taken,
-         * so each receive gets its own; then the part name is removed. Filesystems without
+         * so each receive gets its own; then the part name is removed (retried once). Filesystems without
          * hard links fall back to check + move (no REPLACE_EXISTING) under a process-wide lock.
          * Same rule as Rust `publish_no_replace`.
          */
@@ -733,7 +739,7 @@ class DirectorySink(private val dir: File) : FileSink {
             for (target in FileNames.candidates(dir, name)) {
                 try {
                     Files.createLink(target.toPath(), part.toPath())
-                    part.delete() // both names hold the data; a leftover part is only clutter
+                    removePart(part) // both names hold the data; a leftover part is only clutter
                     return target
                 } catch (e: FileAlreadyExistsException) {
                     continue
@@ -744,6 +750,13 @@ class DirectorySink(private val dir: File) : FileSink {
                 }
             }
             error("candidates is endless")
+        }
+
+        /** Removes the part name after a hard-link publish, retried once (a scanner may hold it). */
+        internal fun removePart(part: File): Boolean {
+            if (part.delete() || !part.exists()) return true
+            Thread.sleep(200)
+            return part.delete() || !part.exists()
         }
 
         /** Fallback of [publish]: false = [target] is taken (even a dangling link), try the next. */
@@ -849,14 +862,19 @@ class ConnectionLimit {
 
 object TransferServer {
     private const val IO_TIMEOUT_MS = TransferClient.IO_TIMEOUT_MS
-    /** Receiver: messages 1 and 3 and the first encrypted frame within this (spec §7.2). */
+    /**
+     * Receiver: from the accepted connection, the hello and then the first v0 Offer, or v1
+     * messages 1 and 3 and the first encrypted frame, within this (spec §3, §7.2).
+     */
     const val HANDSHAKE_DEADLINE_MS = 10_000L
 
     /** Handles one connection (v0 or v1, chosen by the hello byte) to completion. Never throws. */
     fun handle(socket: Socket, sink: FileSink, handler: ReceiveHandler, local: Local) {
         socket.use { s ->
             try {
-                val timing = Timing(IO_TIMEOUT_MS, null)
+                // One deadline for the hello and the first frames (spec §3, §7.2): a peer
+                // trickling a byte every 29 s cannot hold one of the capped connection slots.
+                val timing = Timing(IO_TIMEOUT_MS, HandshakeGuard.nowMs() + HANDSHAKE_DEADLINE_MS)
                 val input = BufferedInputStream(TimedInputStream(s, timing), Protocol.CHUNK)
                 val from = s.inetAddress
                 if (Protocol.readHelloVersion(input) == Protocol.VERSION_V1) {
@@ -864,14 +882,17 @@ object TransferServer {
                     return
                 }
                 val out = BufferedOutputStream(s.getOutputStream())
-                val offer = try {
-                    Offer.from(Protocol.readJson(input))
-                } catch (e: InvalidOfferException) {
-                    reject(out, "invalid_offer") // a malformed link / message (spec §8.2)
+                // Without the transition allowance every v0 sender is refused, before its offer is read.
+                if (!local.allowPlaintext) {
+                    refuseUnread(s, out, input, "encryption_required")
                     return
                 }
-                if (!local.allowPlaintext) {
-                    reject(out, "encryption_required")
+                val first = Protocol.readJson(input)
+                timing.set(IO_TIMEOUT_MS, null)
+                val offer = try {
+                    Offer.from(first)
+                } catch (e: ProtocolException) {
+                    reject(out, "invalid_offer") // bad shape or size, malformed link / message (spec §3, §8.2)
                     return
                 }
                 // A device whose key we hold speaks v1: plaintext from its id is a downgrade
@@ -893,6 +914,25 @@ object TransferServer {
 
     private fun reject(out: OutputStream, reason: String) {
         runCatching { Protocol.writeJson(out, mapOf("accept" to false, "reason" to reason)); out.flush() }
+    }
+
+    /**
+     * Answers [reason] without reading the offer, then discards what the sender still writes
+     * (at most one JSON frame, within the deadline of [input]): closing with unread bytes
+     * would reset the connection and could drop the Decision before the sender reads it.
+     */
+    private fun refuseUnread(s: Socket, out: OutputStream, input: InputStream, reason: String) {
+        reject(out, reason)
+        runCatching {
+            s.shutdownOutput()
+            val buf = ByteArray(8192)
+            var left = Protocol.MAX_JSON_FRAME.toLong() + 4
+            while (left > 0) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                if (n < 0) break
+                left -= n
+            }
+        }
     }
 
     private fun ipKey(from: InetAddress) = from.hostAddress?.substringBefore('%') ?: "?"
@@ -926,8 +966,7 @@ object TransferServer {
         local: Local,
     ) {
         val ip = ipKey(from)
-        val started = HandshakeGuard.nowMs()
-        timing.set(IO_TIMEOUT_MS, started + HANDSHAKE_DEADLINE_MS)
+        val started = HandshakeGuard.nowMs() // the deadline of [timing] runs since the accept
         val refused = local.guard.admit(ip, started)
         val msg1 = Noise.readFrame(input, Noise.MAX_HANDSHAKE_MESSAGE) ?: return
         val raw = s.getOutputStream()

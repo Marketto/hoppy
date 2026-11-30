@@ -129,7 +129,7 @@ Implementation notes (channels):
 - Control channel: `send_files`/`send_message` take `channel`; `inbox {channel, consume: true}`
   takes. CLI: `hoppy msg send|recv --channel`, `hoppy send --to|--link … --channel`.
 - `hoppy mcp`: channel = `HOPPY_CHANNEL`, else the cleaned base name of its working folder,
-  else `default`; `read_messages` takes only that channel (no `after` any more); new tools
+  else the default channel `""`; `read_messages` takes only that channel (no `after` any more); new tools
   `get_channel`, `set_channel` (empty name = the default channel).
 - Tray: reads without taking; message balloons and windows add "· channel NAME" for a
   non-default channel; files notes are not shown as messages (the files balloon already is).
@@ -169,15 +169,18 @@ silently only from its own project.
   above: `ai: off`, `ask` links, trusted devices only) only when **every** file is inside the
   project folder. Otherwise `ControlUi::confirm_ai_files` asks the local user, listing the
   files outside the project (tray: a themed warning; `hoppy receive`: the console question),
-  on any link or none. No `project_root` (an older client), a missing folder, `/`, or the home
-  folder or above it count as no project: every file is outside.
+  on any link or none. No `project_root` (an older client), a missing folder, `/`, the home
+  folder or above it, or a folder with a hidden component (`.ssh`, `.gnupg`, `.aws`,
+  `.config`, `.kube`, …) or inside `AppData`, `Keychains` or `Credentials` count as no
+  project: every file is outside.
 - The "don't ask again until Hoppy closes" box is offered only for a device whose key is known
   and covers that device's key and the folders of the files listed (files directly in them,
   not subfolders); never global, memory only.
 
 Consequences: a hijacked AI session can still send project files (the project's `.env`
 included) on an `auto` link, which the user chose; anything else needs a click on this
-computer. As before, `requested_by` and `project_root` are a courtesy of the MCP client, not a
-security boundary against software that runs as the user (an AI with a shell can run
-`hoppy send` itself). Paths are checked when the request arrives; a local program that swaps
+computer. The project check guards against a prompt-injected AI that only uses the MCP
+tools, not against a client with a shell: `requested_by` and `project_root` are a courtesy of
+the MCP client, not a security boundary against software that runs as the user (an AI with a
+shell can run `hoppy send` itself). Paths are checked when the request arrives; a local program that swaps
 folders between the check and the read is outside this threat model.

@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 
 /// Windows device names (spec §4 step 7), compared ASCII case-insensitively with the stem.
-const RESERVED: [&str; 30] = [
+const RESERVED: [&str; 32] = [
     "CON",
     "PRN",
     "AUX",
     "NUL",
     "CONIN$",
     "CONOUT$",
+    "COM0",
     "COM1",
     "COM2",
     "COM3",
@@ -23,6 +24,7 @@ const RESERVED: [&str; 30] = [
     "COM\u{B9}",
     "COM\u{B2}",
     "COM\u{B3}",
+    "LPT0",
     "LPT1",
     "LPT2",
     "LPT3",
@@ -110,16 +112,9 @@ fn truncate(name: &str) -> String {
     prefix_bytes(name, MAX_NAME_BYTES).to_string()
 }
 
-/// First path in `dir` named `name`, `name (1).ext`, `name (2).ext`, … that does not exist.
-/// Only a hint: another thread may take it before it is used. Code that creates or publishes
-/// a file walks [`candidate_paths`] with an exclusive operation instead.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    candidate_paths(dir, name)
-        .find(|p| !p.exists())
-        .expect("an unused name always exists")
-}
-
 /// `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless.
+/// Code that creates or publishes a file walks it with an exclusive operation (never
+/// "exists? then use", which races with a parallel transfer).
 pub fn candidate_paths<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
@@ -246,14 +241,14 @@ mod tests {
     }
 
     #[test]
-    fn unique_path_adds_counter() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
-        std::fs::write(dir.path().join("a (1).txt"), b"x").unwrap();
+    fn candidate_paths_add_a_counter() {
+        let dir = Path::new("/d");
+        let got: Vec<PathBuf> = candidate_paths(dir, "a.txt").take(3).collect();
         assert_eq!(
-            unique_path(dir.path(), "a.txt"),
-            dir.path().join("a (2).txt")
+            got,
+            ["a.txt", "a (1).txt", "a (2).txt"].map(|n| dir.join(n))
         );
-        assert_eq!(unique_path(dir.path(), "b"), dir.path().join("b"));
+        let got: Vec<PathBuf> = candidate_paths(dir, ".env").take(2).collect();
+        assert_eq!(got, [".env", ".env (1)"].map(|n| dir.join(n)));
     }
 }

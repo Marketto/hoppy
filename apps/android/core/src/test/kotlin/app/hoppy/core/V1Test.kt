@@ -573,6 +573,53 @@ class V1Test {
         val seen = Seen()
         TransferClient.sendToPeer(peerAt(server(Local.ephemeral(rxDev), Rec()), crypto = 0), strictTx, listOf(file()), null, seen)
         assertTrue(seen.info!!.encrypted)
+        // The strict receiver answers right after the hello, before any offer is sent.
+        Socket(InetAddress.getLoopbackAddress(), sp).use { s ->
+            s.soTimeout = 5_000
+            Protocol.writeHello(s.getOutputStream())
+            assertEquals("encryption_required", Protocol.readJson(s.getInputStream())["reason"])
+        }
+    }
+
+    /** Spec §3: a v0 offer with a size that is not an integer is answered `invalid_offer`. */
+    @Test
+    fun v0BadSizesAreInvalidOffers() {
+        val port = server(Local.ephemeral(rxDev), Rec())
+        for (size in listOf<Any>(1.5, "1", -1L)) {
+            Socket(InetAddress.getLoopbackAddress(), port).use { s ->
+                s.soTimeout = 5_000
+                Protocol.writeHello(s.getOutputStream())
+                val offer = mapOf("sender" to me.toMap(), "files" to listOf(mapOf("name" to "a.txt", "size" to size)))
+                Protocol.writeJson(s.getOutputStream(), offer)
+                assertEquals("invalid_offer", Protocol.readJson(s.getInputStream())["reason"], "$size")
+            }
+        }
+    }
+
+    /** Slow-loris on v0: trickled bytes do not extend the receiver's 10 s deadline. */
+    @Test
+    fun tricklingV0ClientIsCutAtTheDeadline() {
+        val port = server(Local.ephemeral(rxDev), Rec())
+        val started = System.nanoTime()
+        Socket(InetAddress.getLoopbackAddress(), port).use { s ->
+            val out = s.getOutputStream()
+            Protocol.writeHello(out)
+            out.write(byteArrayOf(0, 0, 0, 100))
+            var cut = false
+            for (i in 0 until 60) {
+                Thread.sleep(500)
+                try {
+                    out.write(' '.code)
+                    out.flush()
+                } catch (e: java.io.IOException) {
+                    cut = true
+                    break
+                }
+            }
+            assertTrue(cut, "the trickling client was never cut")
+        }
+        val secs = (System.nanoTime() - started) / 1_000_000_000.0
+        assertTrue(secs >= 9.0 && secs < 20.0, "cut after $secs s")
     }
 
     /** A v0 node: reads the hello, closes on version 1, serves v0 (old Android/desktop app). */

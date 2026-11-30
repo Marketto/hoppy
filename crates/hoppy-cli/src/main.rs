@@ -789,6 +789,11 @@ fn warning_line(w: &Warning) -> String {
              (they are being slowed down)"
         ),
         Warning::TrustNotSaved(e) => format!("⚠ the list of known devices was not saved: {e}"),
+        Warning::PartNotRemoved { path, error } => format!(
+            "⚠ the file was saved, but its temporary copy {} could not be removed ({error}): \
+             you can delete it",
+            path.display()
+        ),
     }
 }
 

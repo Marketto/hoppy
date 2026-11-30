@@ -85,7 +85,7 @@ pub fn initial_channel(env: Option<&str>, cwd: Option<&Path>) -> String {
 /// The project folder of a new server: `env` (`HOPPY_PROJECT_ROOT`) when set and not empty,
 /// else `cwd`; canonical (symlinks resolved). `None` if it does not exist: every file then
 /// counts as outside the project. The receiver applies its own checks too
-/// ([`control::project_root_arg`]: never `/` or the home folder).
+/// ([`control::project_root_arg`]: never `/`, the home folder, or a hidden or secrets folder).
 pub fn project_root(env: Option<&str>, cwd: Option<&Path>) -> Option<PathBuf> {
     let dir = match env.filter(|e| !e.trim().is_empty()) {
         Some(e) => PathBuf::from(e),

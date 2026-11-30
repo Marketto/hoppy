@@ -18,6 +18,10 @@ thiserror = "2.0.21"
 uuid = { version = "1.28.0", features = ["v4"] }
 zeroize = "1"
 
+# No-replace rename for the publish fallback (already in the tree through socket2).
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+libc = "0.2.190"
+
 [dev-dependencies]
 sha2 = "0.11.1"
 tempfile = "3.27.0"

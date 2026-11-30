@@ -892,9 +892,11 @@ pub fn channel_arg(req: &Value) -> Result<Option<String>> {
 }
 
 /// The AI session's project folder from a request (`project_root`, sent by `hoppy mcp`),
-/// canonical. `None` when absent, not an existing folder, the root of a drive, or the user's
-/// home folder or one above it (such a "project" would cover keys and personal files), so
-/// every file then counts as outside the project.
+/// canonical. `None` when absent, not an existing folder, the root of a drive, the user's
+/// home folder or one above it, or inside a hidden or secrets folder ([`is_secret_dir`]):
+/// such a "project" would cover keys and personal files, so every file then counts as
+/// outside the project. This guards against a prompt-injected AI using MCP, not against a
+/// local client with a shell (ADR 0012).
 pub fn project_root_arg(req: &Value) -> Option<PathBuf> {
     let raw = req["project_root"]
         .as_str()
@@ -906,7 +908,24 @@ pub fn project_root_arg(req: &Value) -> Option<PathBuf> {
     {
         return None;
     }
+    if is_secret_dir(&root) {
+        return None;
+    }
     Some(root)
+}
+
+/// Folders a project root may not be in: any hidden component (`.ssh`, `.gnupg`, `.aws`,
+/// `.config`, `.kube`, …) or a well-known credentials folder (`AppData` with
+/// `%APPDATA%\Microsoft\Credentials`, macOS `Library/Keychains`), ASCII case-insensitive.
+fn is_secret_dir(path: &Path) -> bool {
+    const SECRET: [&str; 3] = ["AppData", "Keychains", "Credentials"];
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            name.starts_with('.') || SECRET.iter().any(|s| s.eq_ignore_ascii_case(&name))
+        }
+        _ => false,
+    })
 }
 
 /// Where a send goes: a peer, and the link to use (if any).
@@ -2051,6 +2070,50 @@ mod tests {
         );
     }
 
+    /// A temporary folder that can be a project root (`tempfile`'s default `.tmp…` name is
+    /// hidden, so it never counts as a project).
+    fn project_tmp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("hoppy-proj")
+            .tempdir()
+            .unwrap()
+    }
+
+    /// A prompt-injected AI cannot declare a hidden or secrets folder its "project".
+    #[test]
+    fn project_root_refuses_hidden_and_secret_folders() {
+        let tmp = project_tmp();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let ok = base.join("site");
+        fs::create_dir_all(&ok).unwrap();
+        assert_eq!(project_root_arg(&json!({"project_root": ok})), Some(ok));
+        for bad in [
+            ".ssh",
+            ".gnupg/private",
+            "work/.config/app",
+            ".aws",
+            ".kube",
+            "Library/Keychains",
+            "AppData/Roaming/Microsoft/Credentials",
+            "appdata/x",
+        ] {
+            let dir = base.join(bad);
+            fs::create_dir_all(&dir).unwrap();
+            assert_eq!(
+                project_root_arg(&json!({"project_root": dir})),
+                None,
+                "{bad}"
+            );
+        }
+        // The hidden folder's real path counts, not the name it was given.
+        #[cfg(unix)]
+        {
+            let alias = base.join("innocent");
+            std::os::unix::fs::symlink(base.join(".ssh"), &alias).unwrap();
+            assert_eq!(project_root_arg(&json!({"project_root": alias})), None);
+        }
+    }
+
     #[test]
     fn ai_files_on_an_ask_link_need_the_local_user() {
         let ui = Arc::new(FakeUi::default());
@@ -2067,7 +2130,7 @@ mod tests {
             true,
         );
         st.links().table.insert(link).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = project_tmp();
         let f = dir.path().join("a.txt");
         fs::write(&f, b"x").unwrap();
         // Inside the project folder: asked only because the link is `ask`.
@@ -2092,7 +2155,7 @@ mod tests {
             device: device(id, "Peer"),
             ..Peer::at("127.0.0.1:1".parse().unwrap())
         };
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = project_tmp();
         let base = fs::canonicalize(tmp.path()).unwrap();
         let (proj, out) = (base.join("proj"), base.join("secrets"));
         fs::create_dir_all(proj.join("src")).unwrap();

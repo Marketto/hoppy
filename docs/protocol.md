@@ -39,6 +39,8 @@ encrypted, during the transition (§7.1).
 | Callback window / re-send / connect timeout (§6) | 20 s / 2 s / 3 s |
 | Callback hello: whole-read deadline / max JSON frame (§6) | 3 s / 1 KiB (1 024 bytes) |
 | Callbacks per receiver | ≤ 10 per minute per source IP, ≤ 30 per minute in total, 1 outstanding per source IP |
+| Receiver connections open at once (§3) | 32 / 8 per source IP (a connection over a cap is closed unread) |
+| Receiver deadline from the accepted connection (§3, §7.2) | 10 s for the hello and the first v0 Offer (v1: the handshake and the first encrypted frame) |
 
 ## 2. Discovery (UDP)
 
@@ -80,8 +82,10 @@ Rules:
    a desktop sender shares its `id` with the tray receiver, which a `bye` would remove).
 7. A node lists at most **256 peers**. When a datagram from an id that is not listed
    arrives with the table full, expired peers are dropped first, then the peer heard least
-   recently, so a flood of made-up ids can neither grow memory nor push out a device that
-   keeps announcing for long (it is heard again within 5 s).
+   recently, so a flood of made-up ids cannot grow memory. It **can** push out a real device:
+   more than 256 new ids within one 5 s announce interval evict it until its next datagram
+   (a LAN attacker sending that flood continuously hides every device; discovery is
+   unauthenticated, §7.7).
 
 ### 2.1 Unicast sweep (nodes without multicast)
 
@@ -149,6 +153,11 @@ Reasons: `declined`, `busy`, `invalid_offer`, `too_many_files`.
 
 **Result**: `{"ok":true}` or `{"ok":false,"error":"hash mismatch: foto.jpg"}`.
 
+Timeouts: every read waits at most **30 s**. The receiver also gives the hello and the
+first Offer frame together one wall-clock deadline of **10 s** from the accepted
+connection (trickled bytes cannot extend it), then closes. A receiver that refuses plaintext
+(§7.1) answers `encryption_required` right after the v0 hello, without reading the Offer.
+
 The receiver closes the connection after the Result. Either side may close at any
 time; a partial file MUST then be deleted.
 
@@ -170,8 +179,9 @@ test cases in `docs/test-vectors.json`):
    whole code points ≤ 200 bytes. A code point is never split. Then trim spaces and dots at
    both ends again (a cut can leave them at the end).
 7. If the stem (the text before the first `.`, trailing spaces ignored) is a Windows
-   reserved name — `CON PRN AUX NUL CONIN$ CONOUT$ COM1`–`COM9 COM¹ COM² COM³ LPT1`–`LPT9
-   LPT¹ LPT² LPT³`, compared case-insensitively for ASCII letters only — prefix `_` and apply
+   reserved name — `CON PRN AUX NUL CONIN$ CONOUT$ COM0`–`COM9 COM¹ COM² COM³ LPT0`–`LPT9
+   LPT¹ LPT² LPT³` (`COM0`/`LPT0` are harmless on current Windows, reserved anyway for older
+   versions and tools), compared case-insensitively for ASCII letters only — prefix `_` and apply
    step 6 again (the prefix may add the 201st byte; the stem then starts with `_`, so this
    step never repeats). Checked after step 6 because a cut can expose a reserved stem
    (`CON` + 300 spaces + `x` → `_CON`).
@@ -185,7 +195,13 @@ Content is written to a temporary `name.hoppy-part` file and renamed only after 
 matches. Name clashes become `name (1).ext`, `name (2).ext`, … (for the part file
 `name (1).hoppy-part`, …). Publishing never replaces an existing file, even when two
 transfers of the same name finish at once (each takes its name with an exclusive operation,
-e.g. a hard link, not "exists? then rename").
+e.g. a hard link, not "exists? then rename"). After a hard link the part name is removed,
+retried once (a scanner may hold the new file); if it stays, the receiver reports it and keeps
+the published file. Filesystems without hard links fall back to a rename that refuses to
+replace (Linux `renameat2(RENAME_NOREPLACE)`, Apple `renamex_np(RENAME_EXCL)`); where that is
+missing too (Windows FAT/exFAT; the Kotlin and Python fallbacks) a check + rename under a
+process-wide lock is used, which another program creating the same name in that instant
+could still defeat.
 
 ## 5. Byte-level example
 
@@ -320,7 +336,9 @@ oversized/empty/short frames).
   transition (the UI says "not encrypted") **unless** a key is remembered for
   `offer.sender.id` (that device speaks v1: plaintext would be a downgrade or an
   impersonation) — then it answers `{"accept":false,"reason":"declined"}` without asking and
-  warns its own user — or plaintext is disabled (`"reason":"encryption_required"`).
+  warns its own user — or plaintext is disabled (`"reason":"encryption_required"`, sent right
+  after the v0 hello, before the Offer is read; the receiver then discards up to one frame
+  so the sender is not reset before it reads the answer).
 - Transition switch: `ALLOW_PLAINTEXT_DEFAULT` (Rust `transfer.rs`, `CryptoPolicy`; Python
   `--require-encryption`). A later release turns it off: v1 nodes then refuse v0 peers in both
   directions (ADR 0010). UIs MUST show plaintext sessions as "non cifrato" / "not encrypted".
@@ -350,8 +368,8 @@ sender → receiver   u16 len + Noise message 3  (-> s, se)           payload: s
   apply inside).
 - Timeouts: 30 s per read as in §3. **Sender**: one wall-clock deadline of **130 s** from the
   hello to the Decision (handshake + the receiver's user deciding); trickled bytes cannot
-  extend it. **Receiver**: messages 1 and 3 and the first encrypted frame within **10 s** of
-  the hello.
+  extend it. **Receiver**: the hello, messages 1 and 3 and the first encrypted frame within
+  **10 s** of the accepted connection (the same deadline as the v0 Offer, §3).
 
 ### 7.3 Handshake
 
@@ -591,7 +609,7 @@ The Offer (§3) gains optional members, serialized in this order: `sender`, `fil
 | `link.op` | `open`, `close`, `use` | |
 | `link.id` | 32 lowercase hex chars | 128 bits from a CSPRNG, chosen by whoever opens the link |
 | `link.dir` | `send`, `recv`, `both`, `none` | `open` only. Direction of **files**, seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only; `none` (§8.6) only with `msg` |
-| `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.4) on this link: refused / each one confirmed by the receiving user / delivered without asking |
+| `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.3) on this link: refused / each one confirmed by the receiving user / delivered without asking |
 | `link.msg` | `send`, `recv`, `both`, `none` | `open` only, optional (§8.6). Direction of **messages**, seen from the opener; absent = same as `dir` |
 | `message.kind` | `text`, `prompt` | an unknown kind is read as `text` |
 | `message.text` | UTF-8 string | 1 – 65 536 bytes once decoded |
@@ -671,6 +689,32 @@ memory only** and MUST NOT be written to disk.
 8. Messages: `ai` `off` → `declined`, `ask` → ask, `auto` → deliver; files on a link →
    accept; a message without a link and plain files → ask.
 
+### 8.4 Sender and lifetime
+
+- The opener records the link when the `open` Decision accepts; `link_unknown` drops it.
+- A sender sends nothing to a device id it holds a link with when the session's static key
+  is not the link's key (like KeyChanged, §7.5); the link stays.
+- **Sign of life** of the peer: any valid `announce`, `query` or `callback` datagram whose
+  `id` is the peer's device id (a callback addressed to someone else counts too: its `id` is
+  the sender's), or an accepted session on the link (both ends).
+- Each side ends a link, and forgets it, when: its user closes it (then it sends a `close`,
+  best effort); the peer sends a `close`; the peer sends `bye` or no sign of life of the peer
+  arrives for **60 s**; the process exits. A restarted device therefore has no links, and its
+  peer's stale entry is removed by the 60 s rule or the next `link_unknown`. A session with
+  another key never ends a link by itself.
+- `bye` and the 60 s rule are **unauthenticated** (discovery datagrams are plaintext): a LAN
+  attacker can end a link early (denial of service) by spoofing `bye`, but can never use it,
+  since every `use` and `close` must come from a session with the pinned key.
+- UIs list active links and offer to close them; opening one SHOULD suggest verifying the
+  device (§7.6) first when it is not Verified.
+
+| Constant | Value |
+| --- | --- |
+| Links per node / per peer device | 8 / 1 |
+| Link idle end (no sign of life from the peer) | 60 s |
+| Message text | 1 – 65 536 bytes |
+| Inbox | 256 messages, 4 MiB |
+
 ### 8.5 Channels
 
 Several AI sessions can run on each device; each must talk only to its counterpart on the
@@ -705,32 +749,6 @@ other device. The Offer gains an optional top-level `channel`:
   `channel_invalid_offers` (`{json, reason}`), `channel_invalid_in_v0`,
   `channel_receiver_cases` (format of `receiver_cases`), and the `channel: null` case of
   `lenient_offers`.
-
-### 8.4 Sender and lifetime
-
-- The opener records the link when the `open` Decision accepts; `link_unknown` drops it.
-- A sender sends nothing to a device id it holds a link with when the session's static key
-  is not the link's key (like KeyChanged, §7.5); the link stays.
-- **Sign of life** of the peer: any valid `announce`, `query` or `callback` datagram whose
-  `id` is the peer's device id (a callback addressed to someone else counts too: its `id` is
-  the sender's), or an accepted session on the link (both ends).
-- Each side ends a link, and forgets it, when: its user closes it (then it sends a `close`,
-  best effort); the peer sends a `close`; the peer sends `bye` or no sign of life of the peer
-  arrives for **60 s**; the process exits. A restarted device therefore has no links, and its
-  peer's stale entry is removed by the 60 s rule or the next `link_unknown`. A session with
-  another key never ends a link by itself.
-- `bye` and the 60 s rule are **unauthenticated** (discovery datagrams are plaintext): a LAN
-  attacker can end a link early (denial of service) by spoofing `bye`, but can never use it,
-  since every `use` and `close` must come from a session with the pinned key.
-- UIs list active links and offer to close them; opening one SHOULD suggest verifying the
-  device (§7.6) first when it is not Verified.
-
-| Constant | Value |
-| --- | --- |
-| Links per node / per peer device | 8 / 1 |
-| Link idle end (no sign of life from the peer) | 60 s |
-| Message text | 1 – 65 536 bytes |
-| Inbox | 256 messages, 4 MiB |
 
 ### 8.6 Separate directions for files and messages
 

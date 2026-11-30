@@ -771,7 +771,10 @@ class LinksTest {
         // ai off: no messages either way, so a links:1 peer gets the files direction alone.
         assertEquals("""{"op":"open","id":"$id","dir":"both","ai":"off"}""", wire(v1, LinkDir.BOTH, LinkAi.OFF, LinkDir.NONE))
         assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.BOTH) }
-        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.BOTH, LinkAi.AUTO, LinkDir.NONE) }
+        // Messages none with ai on: still "messages off", so ai off with the files direction (as Rust).
+        assertEquals("""{"op":"open","id":"$id","dir":"both","ai":"off"}""", wire(v1, LinkDir.BOTH, LinkAi.AUTO, LinkDir.NONE))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"off"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.NONE))
+        assertFailsWith<IllegalArgumentException> { wire(v1, LinkDir.NONE, LinkAi.OFF, LinkDir.NONE) }
         assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.NONE, LinkAi.ASK, LinkDir.BOTH) }
         assertFailsWith<IllegalArgumentException> { wire(v2, LinkDir.NONE, LinkAi.ASK, null) }
     }

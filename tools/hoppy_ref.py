@@ -90,7 +90,7 @@ TOKEN_MEMORY = 120.0
 ROOT = Path(__file__).resolve().parent.parent
 # Spec §4 step 7: Windows device names (superscript ¹ ² ³ too), compared ASCII case-insensitively.
 RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-            *(f"{d}{i}" for d in ("COM", "LPT") for i in (*"123456789", "\u00b9", "\u00b2", "\u00b3"))}
+            *(f"{d}{i}" for d in ("COM", "LPT") for i in (*"0123456789", "\u00b9", "\u00b2", "\u00b3"))}
 MAX_NAME_BYTES = 200  # spec §4: sanitized names, in UTF-8 bytes
 MAX_EXT_BYTES = 20
 MAX_OFFER_BYTES = (1 << 53) - 1  # spec §3: largest file size and offer total
@@ -247,7 +247,7 @@ MAX_PLAINTEXT = MAX_NOISE_MESSAGE - 16
 MAX_HANDSHAKE_MESSAGE = 2048
 PROLOGUE = MAGIC + bytes([VERSION_V1])
 SESSION_DEADLINE = 130.0  # sender: handshake + Decision, one wall-clock deadline (§7.3)
-RECEIVER_HANDSHAKE_DEADLINE = 10.0  # receiver: messages 1, 3 and the first frame
+RECEIVER_HANDSHAKE_DEADLINE = 10.0  # receiver: hello + first v0 Offer, or v1 messages 1, 3 + first frame
 MAX_ABORTS_PER_IP = 5  # aborted handshakes per source IP in any 60 s (§7.3)
 MAX_ABORTS_TOTAL = 20  # ... from all sources together
 MAX_NAME_CHARS, MAX_PLATFORM_CHARS, MAX_ID_BYTES = 64, 16, 128
@@ -688,12 +688,13 @@ class Refused(Exception):
     """The aborted-handshake limit refused this connection (spec §7.3)."""
 
 
-def respond(sock: socket.socket, ident: Identity) -> tuple[NoiseSocket, dict, dict]:
+def respond(sock: socket.socket, ident: Identity, deadline: float | None = None) -> tuple[NoiseSocket, dict, dict]:
     """Responder side of spec §7.3, after the `HOPY 0x01` hello was read, up to and including
-    the first encrypted frame (returned too). Sessions that end after message 2 without a
-    first frame are recorded as aborted handshakes."""
+    the first encrypted frame (returned too), by `deadline` (default: 10 s from now). Sessions
+    that end after message 2 without a first frame are recorded as aborted handshakes."""
     ip = sock.getpeername()[0]
-    deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
+    if deadline is None:
+        deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
     admitted = ident.guard.admit(ip)
     hs = NoiseXX(False, ident.private)
     nonce = os.urandom(32)
@@ -1033,7 +1034,8 @@ def sanitize(raw: str) -> str | None:
 
 
 def candidate_paths(directory: Path, name: str):
-    """`name`, `name (1).ext`, `name (2).ext`, … in `directory` (spec §4 clash rule), endless."""
+    """`name`, `name (1).ext`, `name (2).ext`, … in `directory` (spec §4 clash rule), endless.
+    Creating/publishing walks it with an exclusive operation (never "exists? then use")."""
     yield directory / name
     dot = name.rfind(".")
     stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
@@ -1041,11 +1043,6 @@ def candidate_paths(directory: Path, name: str):
     while True:
         yield directory / f"{stem} ({n}){ext}"
         n += 1
-
-
-def unique_path(directory: Path, name: str) -> Path:
-    """First free candidate. Only a hint: creating/publishing walks `candidate_paths` exclusively."""
-    return next(p for p in candidate_paths(directory, name) if not p.exists())
 
 
 def create_part(directory: Path, name: str):
@@ -1062,8 +1059,8 @@ _PUBLISH_LOCK = threading.Lock()
 
 def publish_no_replace(part: Path, directory: Path, name: str) -> Path:
     """Moves `part` to the first free candidate, never overwriting (same rule as Rust
-    `publish_no_replace`): a hard link fails if the name is taken; without hard links,
-    check + rename under a process-wide lock."""
+    `publish_no_replace`): a hard link fails if the name is taken (then the part name is
+    removed, retried once); without hard links, check + rename under a process-wide lock."""
     for target in candidate_paths(directory, name):
         try:
             os.link(part, target)
@@ -1075,9 +1072,23 @@ def publish_no_replace(part: Path, directory: Path, name: str) -> Path:
                     continue
                 part.rename(target)
                 return target
-        part.unlink(missing_ok=True)
+        remove_part(part)
         return target
     raise AssertionError("candidate_paths is endless")
+
+
+def remove_part(part: Path) -> None:
+    """Removes the part name after a hard-link publish, retried once (Windows scanners may
+    hold new files); a leftover is only clutter, so it is reported, never raised."""
+    for attempt in range(2):
+        try:
+            part.unlink(missing_ok=True)
+            return
+        except OSError as e:
+            if attempt:
+                print(f"warning: could not remove {part.name}: {e}", file=sys.stderr)
+            else:
+                time.sleep(0.2)
 
 
 MAX_CONNECTIONS = 32  # receiver connections open at once (same caps as Rust guard.rs)
@@ -1377,26 +1388,29 @@ class callback_connect:
 # ---------------------------------------------------------------- receive
 def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
     with conn:
-        conn.settimeout(30)
-        hello = read_exact(conn, 5)
+        # One deadline for the hello and the first frames (spec §3, §7.2): a peer trickling a
+        # byte every 29 s cannot hold one of the capped connection slots.
+        deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
+        hello = read_exact(conn, 5, deadline)
         if hello[:4] != MAGIC:
             return
         if hello[4] == VERSION_V1 and not ident.v0:
             try:
-                stream, info, first = respond(conn, ident)
+                stream, info, first = respond(conn, ident, deadline)
             except Refused as e:
                 log(f"WARNING: {e}")
                 return
         elif hello[4] == VERSION:
+            if ident.require_encryption:  # refused before the offer is read
+                refuse_unread(conn, "encryption_required", deadline)
+                return
             stream, info = conn, {"encrypted": False}
-            first = read_json(stream)
+            first = read_json(stream, deadline=deadline)
         else:
             return  # a v0 node closes on any other version (the sender then falls back)
+        conn.settimeout(30)
         offer = first if isinstance(first, dict) else {}
         sender = offer.get("sender") if isinstance(offer.get("sender"), dict) else {}
-        if not info["encrypted"] and ident.require_encryption:
-            write_json(stream, {"accept": False, "reason": "encryption_required"})
-            return
         if not info["encrypted"] and sender.get("id") in ident.peers:
             write_json(stream, {"accept": False, "reason": "declined"})  # specific reason stays local
             log(f"refused plaintext offer from {sender.get('name')}: that device encrypts")
@@ -1422,6 +1436,27 @@ def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
         saved = receive_files(stream, files, names, out, sender.get("name"), log)
         if info["encrypted"]:
             note_channel_files(offer, saved, None, ident, log)
+
+
+def refuse_unread(conn: socket.socket, reason: str, deadline: float) -> None:
+    """Answers `reason` without reading the offer, then discards what the sender still writes
+    (at most one JSON frame, by `deadline`): closing with unread bytes would reset the
+    connection and could drop the Decision before the sender reads it."""
+    write_json(conn, {"accept": False, "reason": reason})
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        left = MAX_FRAME + 4
+        while left > 0:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                break
+            conn.settimeout(wait)
+            chunk = conn.recv(min(CHUNK, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+    except OSError:
+        pass
 
 
 def note_channel_files(offer: dict, saved: list, link_id: str | None, ident: Identity, log) -> None:
@@ -1792,6 +1827,16 @@ def receiver_limit_checks() -> bool:
         checks += [len(set(got)) == n, (d / "a.txt").read_text() == "already here",
                    sorted(p.read_text() for p in got) == sorted(f"content {i}" for i in range(n)),
                    len(list(d.iterdir())) == n + 1]
+        # Plaintext disabled: refused right after the v0 hello, before any offer is sent.
+        a, b = socket.socketpair()
+        strict = Identity(me("selftest-rx"), require_encryption=True)
+        t = threading.Thread(target=handle, args=(b, d, strict, lambda *_: None), daemon=True)
+        t.start()
+        a.settimeout(5)
+        a.sendall(MAGIC + bytes([VERSION]))
+        checks += [read_json(a).get("reason") == "encryption_required"]
+        a.close()
+        t.join(5)
     return all(checks)
 
 
