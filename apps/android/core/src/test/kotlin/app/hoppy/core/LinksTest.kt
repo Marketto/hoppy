@@ -627,4 +627,97 @@ class LinksTest {
             node.stop()
         }
     }
+
+    // ------------------------------------------------------------------ "don't ask again until Hoppy closes"
+
+    @Test
+    fun setAiAndMessageAllowlistInMemory() {
+        val links = Links()
+        var changes = 0
+        links.addListener { changes++ }
+        val l = links.newLink(key("peer"), LinkDir.BOTH, LinkAi.ASK, false)
+        links.add(l)
+        assertEquals(LinkAi.AUTO, links.setAi(l.id, LinkAi.AUTO)?.ai)
+        assertEquals(LinkAi.AUTO, links.get(l.id)?.ai)
+        assertEquals(l.copy(ai = LinkAi.AUTO), links.forPeer("peer"), "only ai changes")
+        assertEquals(2, changes)
+        assertEquals(LinkAi.AUTO, links.setAi(l.id, LinkAi.AUTO)?.ai)
+        assertEquals(2, changes, "no change, no notification")
+        assertNull(links.setAi("00112233445566778899aabbccddeeff", LinkAi.AUTO))
+
+        val allow = links.messageAllow
+        var allowChanges = 0
+        allow.addListener { allowChanges++ }
+        assertFalse(allow.allows("peer", "fp-peer"))
+        allow.allow(key("peer"))
+        assertTrue(allow.allows("peer", "fp-peer"))
+        assertFalse(allow.allows("peer", "fp-other"), "another key never matches")
+        assertFalse(allow.allows("other", "fp-peer"), "another id never matches")
+        allow.allow(key("peer", "fp-new"))
+        assertFalse(allow.allows("peer", "fp-peer"), "re-allowing replaces the key")
+        assertEquals(listOf("peer"), allow.list().map { it.peerId })
+        assertTrue(allow.revoke("peer"))
+        assertFalse(allow.revoke("peer"))
+        assertFalse(allow.allows("peer", "fp-new"))
+        allow.allow(key("peer"))
+        links.clear()
+        assertTrue(allow.list().isEmpty(), "process exit forgets it")
+        assertTrue(links.list().isEmpty())
+        assertEquals(5, allowChanges)
+    }
+
+    @Test
+    fun allowlistedMessagesSkipTheQuestionOnlyWithoutALinkAndSameKey() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val peer = peerAt(server(rx, rec))
+
+        // First message: asked (the person's Accept pins the key).
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "one"), null))
+        assertEquals(listOf("message"), rec.asked.toList())
+
+        // "Always accept until Hoppy closes": the next ones are not asked.
+        rx.links!!.messageAllow.allow(PeerKey(me.id, me.name, me.platform, tx.fingerprint))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "two"), null))
+        assertEquals(listOf("message"), rec.asked.toList())
+        assertEquals(listOf("one", "two"), rx.links!!.inbox.messages().map { it.text })
+        assertNull(rec.messages.last().linkId)
+
+        // Files are still asked.
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendToPeer(peer, tx, listOf(file()), null))
+        assertEquals(listOf("message", "files"), rec.asked.toList())
+
+        // Opening a link is still asked; a message on an ai=ask link too, until its ai is raised.
+        rec.asked.clear()
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.ASK, null))
+        assertEquals(listOf("link"), rec.asked.toList())
+        val mine = tx.links!!.forPeer(rxDev.id)!!
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "on link"), null, link = mine))
+        assertEquals(listOf("link", "message"), rec.asked.toList())
+        assertNotNull(rx.links!!.setAi(mine.id, LinkAi.AUTO))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "auto"), null, link = mine))
+        assertEquals(listOf("link", "message"), rec.asked.toList())
+        // Raised on the receiver only: the sender's copy is unchanged (no wire change).
+        assertEquals(LinkAi.ASK, tx.links!!.forPeer(rxDev.id)!!.ai)
+        assertTrue(TransferClient.closeLink(peer, tx, mine, null))
+
+        // Same id, another key: KeyChanged declines unasked, nothing delivered.
+        val impostor = Local.ephemeral(me, Links())
+        rec.asked.clear()
+        val before = rx.links!!.inbox.messages().size
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peer, impostor, Message(Message.TEXT, "evil"), null))
+        // Even once the remembered key is forgotten, the allowlist does not match another key: asked.
+        rx.trust.forget(me.id)
+        rec.acceptMessages = false
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peer, impostor, Message(Message.TEXT, "evil"), null))
+        assertEquals(listOf("message"), rec.asked.toList())
+        assertEquals(before, rx.links!!.inbox.messages().size)
+
+        // Revoked: asked again.
+        rx.links!!.messageAllow.revoke(me.id)
+        rec.asked.clear()
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "three"), null))
+        assertEquals(listOf("message"), rec.asked.toList())
+    }
 }

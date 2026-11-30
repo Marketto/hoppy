@@ -76,13 +76,13 @@ use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
     Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome, Links, Local,
-    Message, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TextKind,
-    Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks, close_link, open_link,
-    send_to_peer,
+    Message, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
+    SessionInfo, TextKind, Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks,
+    close_link, open_link, send_to_peer,
 };
 
 use crate::claude_setup::{self, Setup};
-use crate::control::{self, ControlUi};
+use crate::control::{self, Consent, ControlUi};
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
@@ -796,6 +796,9 @@ pub const BTN_LEGAL: u32 = 9;
 pub const BTN_LEGAL_QUIT: u32 = 10;
 pub const BTN_LEGAL_ACCEPT: u32 = 11;
 pub const BTN_LEGAL_READ: u32 = 12;
+/// An AI confirmation answered "yes" with "don't ask again until Hoppy closes" ticked (the
+/// native dialogs: its own last button).
+pub const BTN_ACCEPT_ALWAYS: u32 = 13;
 
 /// The project page, shown and opened by the About dialog.
 pub const REPO_URL: &str = "https://github.com/Marketto/hoppy";
@@ -903,6 +906,7 @@ pub fn offer_dialog(
         buttons,
         timeout: Some(ASK_TIMEOUT),
         kind: DialogKind::Confirm,
+        remember: None,
     }
 }
 
@@ -1522,29 +1526,35 @@ impl ReceiveHandler for GuiReceiver {
         from: SocketAddr,
         offer: &Offer,
         _session: &SessionInfo,
-        _link: Option<&Link>,
+        link: Option<&Link>,
         message: &Message,
-    ) -> bool {
+    ) -> MessageAnswer {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log(format!("links: message from {} declined (busy)", from.ip()));
-            return false;
+            return MessageAnswer::Decline;
         };
+        // "Don't ask again until Hoppy closes" (spec §8.3): for this link, or for this device
+        // without a link; the core keeps it in memory ([`Links::stop_asking`]).
         let page = MessagePage::new(
             &offer.sender.name,
             kind_of(message.kind),
             &message.text,
             true,
-        );
-        let accepted = host::ask_message(&page, &DialogLive::new());
+        )
+        .remembering(self.s, link.is_some());
+        let answer = host::ask_message(&page, &DialogLive::new());
         diag::log(format!(
-            "links: {} from {}: accepted={accepted}",
+            "links: {} from {}: {answer:?}",
             message.kind.as_str(),
             from.ip()
         ));
-        if accepted {
+        if answer == MessageAnswer::AcceptUntilExit {
+            self.link.note_until_exit(&offer.sender.id, link);
+        }
+        if answer.accepted() {
             *lock(&self.accepted_text) = Some(message.text.clone());
         }
-        accepted
+        answer
     }
 
     fn message_received(&self, from: SocketAddr, entry: &InboxEntry) {
@@ -1734,6 +1744,16 @@ pub fn ai_link_dialog(
     if ai == LinkAi::Auto {
         notes.push(t.ai_auto_warn.to_owned());
     }
+    // A never-seen device has no key to bind the answer to: no checkbox.
+    let remember = (!fingerprint.is_empty()).then(|| {
+        pages::remember(
+            s,
+            fill(t.remember_link, &[("name", &name)]),
+            t.remember_yes_button,
+            BTN_ACCEPT,
+            BTN_ACCEPT_ALWAYS,
+        )
+    });
     DialogView {
         title: fill(title, &[("name", &name)]),
         text,
@@ -1744,7 +1764,17 @@ pub fn ai_link_dialog(
         ],
         timeout: Some(ASK_TIMEOUT),
         kind: DialogKind::Warning,
+        remember,
         ..Default::default()
+    }
+}
+
+/// The answer of [`ai_link_dialog`] / [`ai_files_dialog`] (`None` = closed: no).
+pub fn consent_of(answer: Option<u32>) -> Consent {
+    match answer {
+        Some(BTN_ACCEPT) => Consent::Yes,
+        Some(BTN_ACCEPT_ALWAYS) => Consent::YesUntilExit,
+        _ => Consent::No,
     }
 }
 
@@ -1818,6 +1848,13 @@ pub fn ai_files_dialog(
         ],
         timeout: Some(ASK_TIMEOUT),
         kind: DialogKind::Warning,
+        remember: Some(pages::remember(
+            s,
+            fill(t.remember_files, &[("name", &name)]),
+            t.remember_yes_button,
+            BTN_ACCEPT,
+            BTN_ACCEPT_ALWAYS,
+        )),
         ..Default::default()
     }
 }
@@ -1848,6 +1885,7 @@ pub fn claude_setup_page(s: &Strings, setup: &Setup) -> DialogPage {
         buttons: vec![(BTN_CLOSE, s.close.to_owned())],
         timeout_secs: None,
         copy,
+        remember: None,
     }
 }
 
@@ -1900,6 +1938,11 @@ struct LinkCtx {
     opening: AtomicBool,
     reading: AtomicBool,
     listing: AtomicBool,
+    /// Devices whose messages without a link arrive without asking (the user's "don't ask
+    /// again until Hoppy closes"; `Links::message_trust`), for the menu.
+    auto_devices: AtomicUsize,
+    /// Links whose `ai` the user's tick turned from `ask` into `auto` here.
+    until_exit: Mutex<Vec<String>>,
 }
 
 /// How often a worker re-reads the counts (also ends idle links: `LinkTable::list` prunes).
@@ -1921,7 +1964,71 @@ impl LinkCtx {
             opening: AtomicBool::new(false),
             reading: AtomicBool::new(false),
             listing: AtomicBool::new(false),
+            auto_devices: AtomicUsize::new(0),
+            until_exit: Mutex::new(Vec::new()),
         }
+    }
+
+    fn links_state(&self) -> &Links {
+        self.local.links().expect("the tray's Local has links")
+    }
+
+    /// Remembers which link the core is about to turn `ask` → `auto` after a "don't ask
+    /// again" (the message's link, or without one the device's `ask` link), so the links
+    /// window can say "automatic until Hoppy closes".
+    fn note_until_exit(&self, peer_id: &str, link: Option<&Link>) {
+        let id = match link {
+            Some(l) => Some(l.id.clone()),
+            None => self
+                .table()
+                .for_peer(peer_id)
+                .filter(|l| l.ai == LinkAi::Ask)
+                .map(|l| l.id),
+        };
+        if let Some(id) = id {
+            let mut ids = lock(&self.until_exit);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+
+    /// The links window's rows: the open links, then the devices whose messages without a
+    /// link arrive without asking. Worker threads only.
+    fn active_rows(&self) -> (Vec<Link>, Vec<(String, String)>, Vec<ActiveLink>) {
+        let list = self.table().list();
+        let upgraded = lock(&self.until_exit).clone();
+        let mut rows: Vec<ActiveLink> = list
+            .iter()
+            .map(|l| {
+                ActiveLink::new(&l.peer_name, way_of(l.dir), mode_of(l.ai))
+                    .until_exit(l.ai == LinkAi::Auto && upgraded.contains(&l.id))
+            })
+            .collect();
+        let devices: Vec<(String, String)> = self
+            .links_state()
+            .message_trust
+            .ids()
+            .into_iter()
+            .map(|id| {
+                let name = self
+                    .local
+                    .trust
+                    .get(&id)
+                    .map(|e| e.name)
+                    .or_else(|| {
+                        self.discovery
+                            .peers()
+                            .into_iter()
+                            .find(|p| p.device.id == id)
+                            .map(|p| p.device.name)
+                    })
+                    .unwrap_or_else(|| id.clone());
+                (id, name)
+            })
+            .collect();
+        rows.extend(devices.iter().map(|(_, n)| ActiveLink::trusted_device(n)));
+        (list, devices, rows)
     }
 
     fn table(&self) -> &hoppy_core::LinkTable {
@@ -1942,6 +2049,8 @@ impl LinkCtx {
 
     /// Re-reads the counts (worker threads only); `true` if one changed.
     fn refresh(&self) -> bool {
+        let auto = self.links_state().message_trust.ids().len();
+        let auto_changed = self.auto_devices.swap(auto, Ordering::SeqCst) != auto;
         let links = self.table().list().len();
         let inbox = self.inbox();
         let messages = inbox.len();
@@ -1951,7 +2060,7 @@ impl LinkCtx {
             self.messages.swap(messages, Ordering::SeqCst),
             self.unread.swap(unread, Ordering::SeqCst),
         );
-        old != (links, messages, unread)
+        auto_changed || old != (links, messages, unread)
     }
 
     fn mark_seen(&self, seq: u64) {
@@ -2062,34 +2171,34 @@ impl ControlUi for GuiControlUi {
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
-    ) -> bool {
+    ) -> Consent {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log("control: link request refused (another question is open)");
-            return false;
+            return Consent::No;
         };
         let view = ai_link_dialog(self.s, device, dir, ai, requested_by, trust, fingerprint);
-        let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
+        let answer = consent_of(host::show_dialog(&view, &DialogLive::new()));
         diag::log(format!(
-            "control: {requested_by} asked to link ({}, ai {}): allowed={yes}",
+            "control: {requested_by} asked to link ({}, ai {}): {answer:?}",
             dir.as_str(),
             ai.as_str()
         ));
-        yes
+        answer
     }
 
-    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> bool {
+    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log("control: AI file send refused (another question is open)");
-            return false;
+            return Consent::No;
         };
         let view = ai_files_dialog(self.s, device, ai, paths);
-        let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
+        let answer = consent_of(host::show_dialog(&view, &DialogLive::new()));
         diag::log(format!(
-            "control: ai asked to send {} file(s) on a link (ai {}): allowed={yes}",
+            "control: ai asked to send {} file(s) on a link (ai {}): {answer:?}",
             paths.len(),
             ai.as_str()
         ));
-        yes
+        answer
     }
 
     fn notify(&self, text: &str) {
@@ -2349,6 +2458,9 @@ impl Ctx {
         thread::spawn(move || {
             let answer = host::show_dialog(&forget_dialog(ctx.s, &device.name), &DialogLive::new());
             if answer == Some(BTN_FORGET) {
+                // A forgotten device is asked again for its messages too.
+                ctx.link.links_state().message_trust.revoke(&device.id);
+                ctx.link.refresh();
                 ctx.notify(forget_device(ctx.s, &ctx.trust, &device.id, &device.name));
             }
         });
@@ -2549,23 +2661,27 @@ impl Ctx {
             let Some(_open) = DialogGuard::try_take(&lc.listing) else {
                 return;
             };
-            let list = lc.table().list();
-            if list.is_empty() {
+            let (list, devices, rows) = lc.active_rows();
+            if rows.is_empty() {
                 lc.refresh();
                 ctx.waker.wake();
                 return;
             }
-            let rows: Vec<ActiveLink> = list
-                .iter()
-                .map(|l| ActiveLink::new(&l.peer_name, way_of(l.dir), mode_of(l.ai)))
-                .collect();
             host::show_links(&rows, |i| {
-                let (ctx, link) = (ctx.clone(), list[i].clone());
-                thread::spawn(move || {
-                    ctx.link.close(&link);
-                    ctx.link.refresh();
+                if let Some(link) = list.get(i).cloned() {
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        ctx.link.close(&link);
+                        ctx.link.refresh();
+                        ctx.waker.wake();
+                    });
+                } else if let Some((id, _)) = devices.get(i - list.len()) {
+                    // "Ask again": messages from it ask again (memory only, nothing sent).
+                    lc.links_state().message_trust.revoke(id);
+                    diag::log("links: messages from a device ask again");
+                    lc.refresh();
                     ctx.waker.wake();
-                });
+                }
             });
         });
     }
@@ -2928,9 +3044,10 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             let current = theme::effective(&p.identity.theme, p.look);
             (p.identity.music, p.classic, p.login, current)
         };
+        // The links window also lists the devices whose messages arrive without asking.
         let (links, messages) = TrayMenu::link_texts(
             s,
-            link.links.load(Ordering::SeqCst),
+            link.links.load(Ordering::SeqCst) + link.auto_devices.load(Ordering::SeqCst),
             link.messages.load(Ordering::SeqCst),
             link.unread.load(Ordering::SeqCst),
         );
@@ -4811,6 +4928,51 @@ mod tests {
         assert!(v.text.contains("file7.txt") && !v.text.contains("file8.txt"));
         assert!(v.text.contains("… e altri 2"));
         assert!(v.text.ends_with("Messaggi IA: Chiedi ogni volta"));
+        // "Non chiedermelo più finché Hoppy resta aperto": with Accept, never the default.
+        let r = v.remember.as_ref().unwrap();
+        assert_eq!((r.accept, r.always), (BTN_ACCEPT, BTN_ACCEPT_ALWAYS));
+        assert_eq!(r.label, "Non chiedermelo più finché Hoppy resta aperto");
+        assert!(r.hint.contains("PC"));
+        let native = v.native();
+        assert_eq!(native.default_id(), BTN_DECLINE);
+        assert_eq!(native.buttons.last().unwrap().0, BTN_ACCEPT_ALWAYS);
+    }
+
+    #[test]
+    fn ai_confirmations_map_to_consent() {
+        assert_eq!(consent_of(None), Consent::No);
+        assert_eq!(consent_of(Some(BTN_DECLINE)), Consent::No);
+        assert_eq!(consent_of(Some(BTN_ACCEPT)), Consent::Yes);
+        assert_eq!(consent_of(Some(BTN_ACCEPT_ALWAYS)), Consent::YesUntilExit);
+        let peer = Peer::at("127.0.0.1:47471".parse().unwrap());
+        // A device with a known key gets the box; a never-seen one does not.
+        let known = ai_link_dialog(
+            &EN,
+            &peer,
+            LinkDir::Both,
+            LinkAi::Ask,
+            "ai",
+            Some(TrustState::Known),
+            "ABCD",
+        );
+        assert_eq!(
+            known.remember.as_ref().map(|r| (r.accept, r.always)),
+            Some((BTN_ACCEPT, BTN_ACCEPT_ALWAYS))
+        );
+        assert!(known.remember.unwrap().hint.contains("same options"));
+        let new = ai_link_dialog(&EN, &peer, LinkDir::Both, LinkAi::Ask, "ai", None, "");
+        assert!(new.remember.is_none());
+        assert_eq!(new.native().buttons.len(), 2);
+        // The message question maps its buttons the same way.
+        assert_eq!(
+            host::message_answer(Some(pages::MSG_ACCEPT_ALWAYS)),
+            MessageAnswer::AcceptUntilExit
+        );
+        assert_eq!(
+            host::message_answer(Some(pages::MSG_ACCEPT)),
+            MessageAnswer::Accept
+        );
+        assert_eq!(host::message_answer(None), MessageAnswer::Decline);
     }
 
     #[test]

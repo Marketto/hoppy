@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hoppy::control::{self, Client, ControlGuard, ControlState, ControlUi};
+use hoppy::control::{self, Client, Consent, ControlGuard, ControlState, ControlUi};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
-    DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message, Offer,
-    Peer, ReceiveHandler, SessionInfo, TrustState,
+    DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message,
+    MessageAnswer, Offer, Peer, ReceiveHandler, SessionInfo, TrustState,
 };
 use serde_json::{Value, json};
 
@@ -39,8 +39,8 @@ impl ReceiveHandler for Yes {
         _: &SessionInfo,
         _: Option<&Link>,
         _: &Message,
-    ) -> bool {
-        true
+    ) -> MessageAnswer {
+        MessageAnswer::Accept
     }
 }
 
@@ -59,14 +59,14 @@ impl ControlUi for LocalUser {
         by: &str,
         trust: Option<TrustState>,
         _: &str,
-    ) -> bool {
+    ) -> Consent {
         self.asked.lock().unwrap().push(format!(
             "{}/{}/{}/{by}/{trust:?}",
             d.device.name,
             dir.as_str(),
             ai.as_str()
         ));
-        *self.answer.lock().unwrap()
+        (*self.answer.lock().unwrap()).into()
     }
 }
 

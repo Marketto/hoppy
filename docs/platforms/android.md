@@ -155,12 +155,18 @@
   with *Accept automatically*) with the usual notification: device, session line (code,
   *Verify*), direction from this phone's view, AI messages mode. Files on a link in our
   direction arrive without a question but still get the *Received files* notification.
-  A message without a link, or on a link with AI *ask*, asks with the text; delivered
+  A message without a link, or on a link with AI *ask*, asks with the text and a third
+  button *Accetta sempre (fino alla chiusura)* / *Always accept (until closed)* (memory only,
+  spec §8.3): on an *ask* link it turns that link's AI mode into *auto* on this phone; without
+  a link the device (id + key) goes on `Links.messageAllow` for messages without a link and
+  its *ask* link, if any, becomes *auto*. Never for link openings or files, never for another
+  key, gone when the process ends or the device is forgotten. Delivered
   messages get a notification on the *Messages* channel (`messages`) with *Copy*
   (`service/MessageReceiver.kt`, not exported: the intent carries only the inbox number;
   the clip is marked sensitive on Android 13+); tap opens the list on home.
 - Home: a *Links* card (hidden when empty) lists active links with *Close* (removes it and
-  sends `close`, best effort) and an *N messages* button (newest first, tap copies, *Clear*);
+  sends `close`, best effort), and the devices allowed by *Always accept* with *Close* (= ask
+  again; nothing is sent) and an *N messages* button (newest first, tap copies, *Clear*);
   linked devices show `· 🔗`. Long press on a device, or the menu *Link a device*, opens
   `SendActivity.linkIntent` (link mode; the device is only preselected).
 - Sending screen: *🔗 Link a device instead* (or long press) → `LinkUi.askOptions` (files:

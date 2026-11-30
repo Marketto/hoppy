@@ -72,6 +72,7 @@ class VerifyActivity : ThemedActivity() {
         b.forget.setOnClickListener {
             val app = applicationContext
             thread(name = "hoppy-forget") {
+                Security.links.messageAllow.revoke(id) // "always accept" ends with the device
                 val result = runCatching { Security.trust(app).forget(id) }
                 runOnUiThread {
                     val error = result.exceptionOrNull()

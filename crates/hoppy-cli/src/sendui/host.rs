@@ -21,8 +21,9 @@
 //! match host::ask_link_request(&req, &DialogLive::new()) { LinkAnswer::Decline => …, LinkAnswer::Accept => …, LinkAnswer::AcceptVerified => … }
 //! // Opening a link from the tray (defaults: both ways, AI asks):
 //! if let Some(LinkOptions { way, ai }) = host::choose_link_options(&LinkOpen::new(&peer.device, trust)) { /* way.wire(), ai.wire() */ }
-//! // A message: ask first (link `ai: ask`, or no link), or just show it with Copy:
-//! let deliver = host::ask_message(&MessagePage::new(&name, kind, &text, true), &DialogLive::new());
+//! // A message: ask first (link `ai: ask`, or no link; optional "don't ask again until Hoppy
+//! // closes" box), or just show it with Copy:
+//! let answer: MessageAnswer = host::ask_message(&MessagePage::new(&name, kind, &text, true).remembering(s, on_link), &DialogLive::new());
 //! host::show_message(&MessagePage::new(&name, kind, &text, false));
 //! // The active links, each with "Unlink" (the window stays open):
 //! host::show_links(&rows, |i| close_link(&ids[i]));
@@ -39,13 +40,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hoppy_core::{Offer, SessionInfo};
+use hoppy_core::{MessageAnswer, Offer, SessionInfo};
 
 use super::Init;
 use super::dialog::{
     self, AboutPage, ActiveLink, AiMode, DeviceRow, DialogFlow, DialogPage, FALLBACK_ROW_FIRST,
     LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest, LinkWay, MSG_ACCEPT,
-    MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
+    MSG_ACCEPT_ALWAYS, MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
 };
 use super::window::{self, Input, Options};
 use crate::diag;
@@ -88,7 +89,8 @@ pub fn show_dialog(view: &DialogView, live: &DialogLive) -> Option<u32> {
         Ran::Answered(Some(Reply::Choice { id })) => Some(id),
         Ran::Answered(_) => None,
         Ran::Unavailable { left } => {
-            let mut native = view.clone();
+            // No checkbox there: "don't ask again" is an extra last button.
+            let mut native = view.native();
             if native.timeout.is_some() {
                 native.timeout = left;
             }
@@ -153,6 +155,7 @@ pub fn show_error(title: &str, text: &str) {
         buttons: vec![(BTN_CLOSE, dialog::texts(s.italian).ok.to_owned())],
         timeout_secs: None,
         copy: None,
+        remember: None,
     });
     if let Ran::Unavailable { .. } = present(&page, &DialogLive::new(), |_| {}) {
         ui::message_box_error(title, text);
@@ -264,8 +267,10 @@ pub fn choose_link_options(target: &LinkOpen) -> Option<LinkOptions> {
     }
 }
 
-/// Asks before delivering a message: `true` = receive it. Decline is the default.
-pub fn ask_message(msg: &MessagePage, live: &DialogLive) -> bool {
+/// Asks before delivering a message. Decline is the default; with
+/// [`MessagePage::remembering`], "Receive" with the box ticked (native: its own button) is
+/// [`MessageAnswer::AcceptUntilExit`].
+pub fn ask_message(msg: &MessagePage, live: &DialogLive) -> MessageAnswer {
     let msg = MessagePage {
         ask: true,
         timeout_secs: msg.timeout_secs.or(Some(gui::ASK_TIMEOUT.as_secs())),
@@ -284,7 +289,16 @@ pub fn ask_message(msg: &MessagePage, live: &DialogLive) -> bool {
             }
         }
     };
-    id == Some(MSG_ACCEPT)
+    message_answer(id)
+}
+
+/// The button id that closed a message question → the answer.
+pub fn message_answer(id: Option<u32>) -> MessageAnswer {
+    match id {
+        Some(MSG_ACCEPT) => MessageAnswer::Accept,
+        Some(MSG_ACCEPT_ALWAYS) => MessageAnswer::AcceptUntilExit,
+        _ => MessageAnswer::Decline,
+    }
 }
 
 /// Shows a received message (untrusted text, Copy, Close). Returns when it is closed.

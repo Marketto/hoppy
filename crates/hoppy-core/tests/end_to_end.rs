@@ -20,9 +20,9 @@ use hoppy_core::session::{
 use hoppy_core::transfer::{receive_one, serve};
 use hoppy_core::{
     DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, LinkOpenOutcome, LinkSendOutcome,
-    Local, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, Sweep,
-    TrustState, Warning, accept_callbacks, close_link, open_link, send_files, send_files_on_link,
-    send_message, send_to_peer,
+    Local, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo,
+    Sweep, TrustState, Warning, accept_callbacks, close_link, open_link, send_files,
+    send_files_on_link, send_message, send_to_peer,
 };
 
 fn device(id: &str, name: &str) -> DeviceInfo {
@@ -1378,6 +1378,8 @@ fn name_collision_auto_accept_and_address_memory() {
 struct LinkRx {
     accept_link: bool,
     accept_message: bool,
+    /// Accepted messages also tick "don't ask again until Hoppy closes".
+    until_exit: bool,
     decide_calls: Mutex<usize>,
     link_requests: Mutex<Vec<(LinkDir, LinkAi)>>,
     message_requests: Mutex<Vec<String>>,
@@ -1390,6 +1392,7 @@ impl LinkRx {
         Self {
             accept_link,
             accept_message,
+            until_exit: false,
             decide_calls: Mutex::new(0),
             link_requests: Mutex::new(Vec::new()),
             message_requests: Mutex::new(Vec::new()),
@@ -1427,12 +1430,16 @@ impl ReceiveHandler for LinkRx {
         _session: &SessionInfo,
         _link: Option<&Link>,
         message: &Message,
-    ) -> bool {
+    ) -> MessageAnswer {
         self.message_requests
             .lock()
             .unwrap()
             .push(message.text.clone());
-        self.accept_message
+        match (self.accept_message, self.until_exit) {
+            (false, _) => MessageAnswer::Decline,
+            (true, false) => MessageAnswer::Accept,
+            (true, true) => MessageAnswer::AcceptUntilExit,
+        }
     }
     fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {
         self.received.lock().unwrap().push(entry.clone());
@@ -1794,6 +1801,88 @@ fn links_need_capability_encryption_and_v1() {
     let d: Decision = protocol::read_json(&mut s).unwrap();
     assert_eq!(d, Decision::reject("invalid_offer"));
     assert!(rx.link_requests.lock().unwrap().is_empty());
+}
+
+/// Spec §8.3: "don't ask again until Hoppy closes" on a message. On a link: that link's
+/// `ai` becomes `auto` on the receiver only. Without a link: the device (id + key) is not
+/// asked again, its `ask` link is upgraded, and another key with the same id never benefits.
+#[test]
+fn stop_asking_for_messages_until_exit() {
+    let rx = LinkRx {
+        until_exit: true,
+        ..LinkRx::new(true, true)
+    };
+    let (addr, _out, rx, r_local) = start_link_receiver(rx);
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let send_msg = |from: &Local, link: Option<&str>, text: &str| {
+        send_message(&peer, from, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+    };
+    let asked = || rx.message_requests.lock().unwrap().len();
+
+    // On a link with ai=ask: asked once, then the link is `auto` on the receiver only.
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Ask);
+    assert_eq!(
+        send_msg(&me, Some(&link.id), "one"),
+        LinkSendOutcome::Delivered
+    );
+    assert_eq!(asked(), 1);
+    assert_eq!(
+        links_of(&r_local).table.get(&link.id).unwrap().ai,
+        LinkAi::Auto
+    );
+    assert_eq!(links_of(&me).table.get(&link.id).unwrap().ai, LinkAi::Ask);
+    assert!(!links_of(&r_local).messages_trusted("tx", &me.key.public()));
+    assert_eq!(
+        send_msg(&me, Some(&link.id), "two"),
+        LinkSendOutcome::Delivered
+    );
+    assert_eq!(asked(), 1, "not asked again on that link");
+    // Without a link the device is still asked (the tick was for the link only).
+    let _ = close_link(&link.id, &peer, &me, None, &mut |_| {});
+    assert_eq!(send_msg(&me, None, "three"), LinkSendOutcome::Delivered);
+    assert_eq!(asked(), 2);
+    // That answer remembered the device (id + key) for messages without a link.
+    assert!(links_of(&r_local).messages_trusted("tx", &me.key.public()));
+    assert_eq!(send_msg(&me, None, "four"), LinkSendOutcome::Delivered);
+    assert_eq!(asked(), 2);
+    // A new `ask` link follows its own `ai`: asked (and this tick upgrades that link).
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Ask);
+    assert_eq!(
+        send_msg(&me, Some(&link.id), "five"),
+        LinkSendOutcome::Delivered
+    );
+    assert_eq!(asked(), 3);
+    // `ai: off` is still refused: the tick never widens what a link allows.
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Off);
+    assert_eq!(
+        send_msg(&me, Some(&link.id), "six"),
+        LinkSendOutcome::Declined(Some("declined".into()))
+    );
+    let _ = close_link(&link.id, &peer, &me, None, &mut |_| {});
+    // Same id, another key: KeyChanged, refused before any question or allowlist.
+    let impostor = local("tx", "Sender").with_links(Links::new());
+    assert_eq!(
+        send_msg(&impostor, None, "evil"),
+        LinkSendOutcome::Declined(Some("declined".into()))
+    );
+    assert_eq!(asked(), 3);
+    let texts: Vec<String> = links_of(&r_local)
+        .inbox
+        .since(0)
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(texts, ["one", "two", "three", "four", "five"]);
+    // Memory only: another receiver process (new `Links`) asks again.
+    let (addr2, _out2, rx2, r2) = start_link_receiver_as(
+        LinkRx::new(true, true),
+        local("rx-again", "R2").with_links(Links::new()),
+    );
+    let peer2 = link_peer(&r2, addr2);
+    let out = send_message(&peer2, &me, None, None, TextKind::Text, "x", &mut |_| {});
+    assert_eq!(out.unwrap(), LinkSendOutcome::Delivered);
+    assert_eq!(rx2.message_requests.lock().unwrap().len(), 1);
 }
 
 /// Spec §8.4: a session that claims a linked device's id with another key is refused on

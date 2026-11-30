@@ -9,8 +9,8 @@ Playwright Chromium at the window's size, feeds it every sample view produced by
 (`hoppyw --dump-views`, built with cargo), in every theme, and runs axe-core (WCAG 2.2 AA +
 best practice) on each; with reduced motion so nothing moves. The screens include the legal
 (terms acceptance) screen and every `hoppyw dialog` page (`sendui::dialog::sample_views`); the
-keyboard checks cover the device list, the legal boxes, Enter = Decline on the accept question
-and the radio groups of "open a link"; the six legal pages are audited too, as the window serves them
+keyboard checks cover the device list, the legal boxes, Enter = Decline on the accept question,
+the radio groups of "open a link" and the "don't ask again until Hoppy closes" checkbox; the six legal pages are audited too, as the window serves them
 (with the "back" link and their own CSP), in light and dark. `--shots DIR` also saves
 `send-ui-chromium-<lang>-<theme>-<screen>.png` (and `legal-page-<lang>-<page>-<scheme>.png`).
 Exits 1 on any violation.
@@ -172,6 +172,23 @@ def main() -> int:
             failures += 1
         else:
             print("✓ keyboard (link_open): ↓ picks the next direction, Enter on Link opens")
+        # "Don't ask again until Hoppy closes": a real, labelled checkbox, unticked; Decline
+        # keeps the focus (Enter never accepts); Space on the box only reports the tick.
+        ask = next(i for i in data["views"] if i["name"] == "message_ask")
+        page.evaluate("v => { window.__sent = []; hoppy.render({...v, screen: 'dialog'}); hoppy.render(v); }",
+                      ask["view"])
+        info = page.evaluate("""() => { const b = document.querySelector('[data-key="chk:remember"]');
+            return b && { type: b.type, checked: b.checked, label: b.closest('label').textContent,
+                          focus: document.activeElement.dataset.key }; }""")
+        page.focus('[data-key="chk:remember"]')
+        page.keyboard.press("Space")
+        sent = page.evaluate("window.__sent")
+        if (not info or info["type"] != "checkbox" or info["checked"] or not info["label"].strip()
+                or info["focus"] != "btn:choose:111" or sent != ['{"t":"remember","on":true}']):
+            print(f"✗ keyboard (remember): {info}, sent {sent}")
+            failures += 1
+        else:
+            print("✓ keyboard (remember): unticked labelled checkbox, Decline focused, Space ticks it")
         # The legal pages as served in the window (no theme: light/dark from the system).
         for path, item in pages.items():
             for scheme in ("light", "dark"):

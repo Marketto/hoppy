@@ -278,17 +278,25 @@ then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
   (defaults: both ways, AI asks), *Link*. While the other user decides, a New/Known device
   shows the 4-emoji code here (*They match* marks it verified). Result as a notification
   (linked / declined / can't reach / failed; a changed key gives the usual warning).
-- **Active links (N)…**: the list with *Unlink* per row (tells the other device). The tooltip
+- **Active links (N)…**: the list with *Unlink* per row (tells the other device), and the
+  devices whose messages arrive without asking until Hoppy closes, with *Ask again*. The tooltip
   says "Hoppy · NAME · N links" while links are open. A link ended by the other side (closed
   there, switched off, 60 s silent, restarted) gives a notification.
 - **Messages**: a message without a link, or on a link with "AI asks", is asked first
-  (themed page: the text, Copy, Decline focused). Delivered messages give "Message from X —
+  (themed page: the text, Copy, Decline focused, and an unticked checkbox «Non chiedermelo
+  più finché Hoppy resta aperto» / "Don't ask again until Hoppy closes"; native fallback: a
+  third button *Ricevi e non chiedere più*). Ticked + *Receive*: that link's AI mode becomes
+  automatic here, or, without a link, that device (same key) is not asked again for messages
+  without a link (spec §8.3; memory only). Delivered messages give "Message from X —
   click to read it" (not for the one just accepted); *Messages (N)…* / *New messages (N)…*
   shows the unread ones one after the other (else the latest), each with *Copy*. Files on a
   link arrive without a question and give the normal "Received N files from X".
 - **Control channel**: the tray serves `hoppy link|msg` and `hoppy mcp` (`control.json` in
   `%LOCALAPPDATA%\Hoppy`). A link asked by an AI or a command is confirmed here first with a
-  themed warning ("An AI wants to link with X…", *No* first and on timeout, not activated).
+  themed warning ("An AI wants to link with X…", *No* first and on timeout, not activated),
+  and so are files an AI sends on an *ask* link; both have the same "don't ask again until
+  Hoppy closes" checkbox (native: *Sì, e non chiedere più*), bound to the device's key (and,
+  for links, to the same options; no checkbox for a never-seen device).
 - **Connect to Claude Code…**: runs `claude mcp add --scope user hoppy -- <hoppy.exe> mcp`
   (`claude_setup.rs`; a worker, no console window). Done → a notice; `claude` not found or
   failing → the command to paste, in a box with *Copy*.

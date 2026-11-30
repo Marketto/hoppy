@@ -470,6 +470,7 @@ class SendActivity : ThemedActivity() {
             .setPositiveButton(R.string.forget_device) { _, _ ->
                 val app = applicationContext
                 thread(name = "hoppy-forget") {
+                    Security.links.messageAllow.revoke(peer.id) // "always accept" ends with the device
                     val error = runCatching { Security.trust(app).forget(peer.id) }.exceptionOrNull()
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread

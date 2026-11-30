@@ -970,6 +970,37 @@ fn send_over(
     }
 }
 
+/// The user's answer to [`ReceiveHandler::message_request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageAnswer {
+    /// Declined, closed, timed out (the default).
+    Decline,
+    /// Deliver this message; ask again next time.
+    Accept,
+    /// Deliver it, and stop asking until this process exits (spec §8.3, memory only, bound
+    /// to the peer's static key): on a link its `ai` becomes `auto` on this device; without a
+    /// link the device goes into [`Links::message_trust`] (and its `ask` link, if any,
+    /// becomes `auto`). See [`Links::stop_asking`].
+    AcceptUntilExit,
+}
+
+impl MessageAnswer {
+    pub fn accepted(self) -> bool {
+        self != MessageAnswer::Decline
+    }
+}
+
+impl From<bool> for MessageAnswer {
+    /// `true` = [`MessageAnswer::Accept`] (ask again next time).
+    fn from(yes: bool) -> Self {
+        if yes {
+            MessageAnswer::Accept
+        } else {
+            MessageAnswer::Decline
+        }
+    }
+}
+
 /// Decides whether to accept an incoming offer and observes progress.
 pub trait ReceiveHandler: Send + Sync {
     /// Blocking; may ask the user. Return `false` to decline. `session` says whether the
@@ -1006,6 +1037,10 @@ pub trait ReceiveHandler: Send + Sync {
     }
     /// Spec §8.3: a message without a link, or on a link with `ai: ask`. Blocking; ask the
     /// user, showing the text (through `display_text`). `link`: the link it came on.
+    /// [`MessageAnswer::AcceptUntilExit`] = the user also ticked "don't ask again until Hoppy
+    /// closes": the core then calls [`Links::stop_asking`] (memory only). Not called for a
+    /// message without a link from a device the user already stopped asking about
+    /// ([`Links::messages_trusted`]).
     /// Default: decline.
     fn message_request(
         &self,
@@ -1014,8 +1049,8 @@ pub trait ReceiveHandler: Send + Sync {
         _session: &SessionInfo,
         _link: Option<&Link>,
         _message: &Message,
-    ) -> bool {
-        false
+    ) -> MessageAnswer {
+        MessageAnswer::Decline
     }
     /// A message was delivered to the inbox (notify the user, wake an AI client).
     fn message_received(&self, _from: SocketAddr, _entry: &InboxEntry) {}
@@ -1407,11 +1442,22 @@ fn receive_link_offer(
         }
         Verdict::AskMessage(link) => {
             let message = offer.message.as_ref()?;
-            if !handler.message_request(from, &offer, &session, link.as_ref(), message) {
-                reject(writer, "declined");
-                return None;
+            // Without a link: the user may have stopped the questions for this device (id +
+            // this very key; `judge` already blocked KeyChanged and a linked id with another
+            // key). On an `ask` link only the link's own `ai` counts.
+            if link.is_some() || !links.messages_trusted(&peer.id, &key) {
+                match handler.message_request(from, &offer, &session, link.as_ref(), message) {
+                    MessageAnswer::Decline => {
+                        reject(writer, "declined");
+                        return None;
+                    }
+                    MessageAnswer::Accept => {}
+                    MessageAnswer::AcceptUntilExit => {
+                        links.stop_asking(&peer.id, &key, link.as_ref());
+                    }
+                }
+                pin_on_yes(ctx, &session);
             }
-            pin_on_yes(ctx, &session);
             if let Some(link) = &link {
                 links.table.touch(&link.id, Instant::now());
             }

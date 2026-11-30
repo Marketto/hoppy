@@ -343,8 +343,58 @@ class Inbox {
     private fun notifyListeners() = listeners.forEach { runCatching { it() } }
 }
 
+/** A device whose link-less messages are delivered without asking ([MessageAllowlist]). */
+data class AllowedSender(val peerId: String, val peerName: String, val peerFingerprint: String)
+
 /**
- * The link table of a node (spec §8.3–8.4) plus its [inbox]. One per process, shared by the
+ * "Don't ask again until Hoppy closes" for messages (ADR 0012): devices whose messages
+ * **without a link** are delivered without asking. Keyed by device id **and** static key
+ * fingerprint: a session from that id with another key never matches (and is refused as
+ * KeyChanged before this is consulted). Never applies to link `open` (always asked, spec
+ * §8.3), to files, or to messages on a link (the link's `ai` decides). In memory only:
+ * never written to disk, so it ends with the process. Not wire protocol. Thread-safe.
+ */
+class MessageAllowlist {
+    private val byPeer = LinkedHashMap<String, AllowedSender>()
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    fun addListener(l: () -> Unit) { listeners += l }
+    fun removeListener(l: () -> Unit) { listeners -= l }
+
+    /** Allows [peer] (its id and key, from the session's handshake). Replaces an older entry for that id. */
+    fun allow(peer: PeerKey) = allow(peer.id, peer.name, peer.fingerprint)
+
+    fun allow(peerId: String, peerName: String, fingerprint: String) {
+        synchronized(this) { byPeer[peerId] = AllowedSender(peerId, peerName, fingerprint) }
+        notifyListeners()
+    }
+
+    /** True only for the same device id **and** key that were allowed. */
+    @Synchronized
+    fun allows(peerId: String, fingerprint: String): Boolean =
+        peerId.isNotEmpty() && fingerprint.isNotEmpty() && byPeer[peerId]?.peerFingerprint == fingerprint
+
+    /** Asks again for [peerId]'s messages. */
+    fun revoke(peerId: String): Boolean {
+        val removed = synchronized(this) { byPeer.remove(peerId) != null }
+        if (removed) notifyListeners()
+        return removed
+    }
+
+    /** Oldest first. */
+    @Synchronized
+    fun list(): List<AllowedSender> = byPeer.values.toList()
+
+    fun clear() {
+        val changed = synchronized(this) { byPeer.isNotEmpty().also { byPeer.clear() } }
+        if (changed) notifyListeners()
+    }
+
+    private fun notifyListeners() = listeners.forEach { runCatching { it() } }
+}
+
+/**
+ * The link table of a node (spec §8.3–8.4) plus its [inbox] and [messageAllow]. One per process, shared by the
  * sender, the receiver and discovery (which reports datagrams with [seen] / [peerGone]).
  * A link stays alive while its peer shows signs of life: any valid announce, query or
  * callback datagram from its id, or an accepted session on the link ([seen] for both). A
@@ -357,6 +407,8 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
     private val lastSeen = HashMap<String, Long>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     val inbox = Inbox()
+    /** Devices whose link-less messages go without asking until the process ends ([MessageAllowlist]). */
+    val messageAllow = MessageAllowlist()
 
     fun addListener(l: () -> Unit) { listeners += l }
     fun removeListener(l: () -> Unit) { listeners -= l }
@@ -406,6 +458,24 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
     /** A `close` (spec §8.3): removes the link only if [fingerprint] is its peer's key. */
     fun close(id: String, fingerprint: String): Boolean = removeIf { it.id == id && it.peerFingerprint == fingerprint }
 
+    /**
+     * Changes the AI mode of link [id] on this side only (memory only, nothing goes on the
+     * wire: the peer still sends `use` the same way). Used for "always accept until Hoppy
+     * closes" (`ask` → `auto`). Returns the updated link, or null if there is none.
+     */
+    fun setAi(id: String, ai: LinkAi): Link? {
+        expire()
+        val updated: Link
+        synchronized(this) {
+            val old = byId[id] ?: return null
+            if (old.ai == ai) return old
+            updated = old.copy(ai = ai)
+            byId[id] = updated
+        }
+        notifyListeners()
+        return updated
+    }
+
     /** Local close (the user, or `link_unknown` from the peer). */
     fun remove(id: String): Link? {
         var removed: Link? = null
@@ -438,8 +508,11 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
         removeIf { now - (lastSeen[it.peerId] ?: it.createdMs) >= LinkRules.IDLE_MS }
     }
 
-    /** Forgets everything (process exit / tests). */
-    fun clear() = removeIf { true }
+    /** Forgets everything, the message allowlist included (process exit / tests). */
+    fun clear() {
+        removeIf { true }
+        messageAllow.clear()
+    }
 
     fun newLink(peer: PeerKey, dirMine: LinkDir, ai: LinkAi, openedHere: Boolean, id: String = LinkRules.newId()) =
         Link(id, peer.id, peer.name, peer.fingerprint, dirMine, ai, openedHere, clock())
