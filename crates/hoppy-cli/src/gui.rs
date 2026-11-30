@@ -295,6 +295,12 @@ pub struct Strings {
     pub claude_added: &'static str,
     pub claude_missing: &'static str,
     pub claude_failed: &'static str,
+    pub ai_link_key: &'static str,
+    pub ai_link_unverified: &'static str,
+    pub ai_files_title: &'static str,
+    pub ai_files_text: &'static str,
+    pub ai_files_note: &'static str,
+    pub ai_files_yes: &'static str,
 }
 
 pub const IT: Strings = Strings {
@@ -470,6 +476,12 @@ pub const IT: Strings = Strings {
     claude_added: "Fatto: Claude Code ora può usare Hoppy.\n\nApri una nuova sessione di Claude Code e chiedi, ad esempio, «collegati a PC-Ufficio» o «manda questo file all'altro PC». Ogni collegamento chiesto da Claude ti verrà confermato qui.",
     claude_missing: "Non trovo Claude Code (il comando «claude»). Dopo averlo installato, scegli di nuovo «Collega a Claude Code» dal menu di Hoppy, oppure incolla questo comando in un terminale:",
     claude_failed: "Claude Code non è riuscito ad aggiungere Hoppy. Incolla questo comando in un terminale:",
+    ai_link_key: "Chiave",
+    ai_link_unverified: "⚠ {name} non è un dispositivo verificato: potrebbe non essere quello che pensi. Prima verificalo confrontando le 4 immagini (ad esempio con «Collega a un dispositivo…» dal menu di Hoppy), poi riprova.",
+    ai_files_title: "Un'IA vuole inviare {n} file a {name}",
+    ai_files_text: "{who} vuole inviare questi file a {name} sul collegamento:",
+    ai_files_note: "Il collegamento non ha i messaggi IA «Automatici»: ogni invio chiesto da un'IA va confermato qui.",
+    ai_files_yes: "Sì, invia",
 };
 
 pub const EN: Strings = Strings {
@@ -645,6 +657,12 @@ pub const EN: Strings = Strings {
     claude_added: "Done: Claude Code can now use Hoppy.\n\nStart a new Claude Code session and ask, for example, “link with Office-PC” or “send this file to the other PC”. You confirm here every link Claude asks for.",
     claude_missing: "Claude Code (the “claude” command) was not found. After installing it, choose “Connect to Claude Code” again from Hoppy's menu, or paste this command in a terminal:",
     claude_failed: "Claude Code could not add Hoppy. Paste this command in a terminal:",
+    ai_link_key: "Key",
+    ai_link_unverified: "⚠ {name} is not a verified device: it may not be the one you think. Verify it first by comparing the 4 pictures (for example with “Link to a device…” from Hoppy's menu), then try again.",
+    ai_files_title: "An AI wants to send {n} file(s) to {name}",
+    ai_files_text: "{who} wants to send these files to {name} over the link:",
+    ai_files_note: "The link does not have “Automatic” AI messages: every transfer an AI asks for is confirmed here.",
+    ai_files_yes: "Yes, send",
 };
 
 pub fn strings() -> &'static Strings {
@@ -1663,12 +1681,16 @@ pub fn tip_text(s: &Strings, name: &str, links: usize) -> String {
 /// The local confirmation of `ControlUi::confirm_ai_link` (ADR 0012 point 3): an AI (`hoppy
 /// mcp`) or a command (`hoppy link open`) asks to open a link with `device`. "No" is the
 /// first button (the answer on close/timeout); shown without taking the keyboard.
+/// `trust`/`fingerprint`: what this device remembers about it (`None`/"" = new); anything
+/// but Verified gets a "verify it first" warning.
 pub fn ai_link_dialog(
     s: &Strings,
     device: &Peer,
     dir: LinkDir,
     ai: LinkAi,
     requested_by: &str,
+    trust: Option<TrustState>,
+    fingerprint: &str,
 ) -> DialogView {
     let t = pages::texts(s.italian);
     let name = display_name(&device.device.name);
@@ -1677,28 +1699,122 @@ pub fn ai_link_dialog(
     } else {
         (s.cli_link_title, s.ai_link_who_cli)
     };
-    let mut note = String::new();
+    let verified = trust == Some(TrustState::Verified);
+    let mut text = fill(
+        s.ai_link_text,
+        &[
+            ("who", who),
+            ("name", &name),
+            ("platform", &pages::platform_label(&device.device.platform)),
+            ("direction", t.direction),
+            ("way", &pages::way_text(t, way_of(dir), &name)),
+            ("ai_label", t.ai_label),
+            ("ai", pages::ai_text(t, mode_of(ai))),
+        ],
+    );
+    let state = match trust {
+        Some(TrustState::Verified) => t.trust_verified,
+        Some(TrustState::Known) => t.trust_known,
+        _ => t.trust_new,
+    };
+    let key = fingerprint_short(fingerprint);
+    let mut facts = format!("{}: {state}", t.security);
+    if !key.is_empty() {
+        facts.push_str(&format!("\n{}: {key}", s.ai_link_key));
+    }
+    // After the direction / AI lines, before the closing sentence.
+    match text.rfind("\n\n") {
+        Some(i) => text.insert_str(i, &format!("\n{facts}")),
+        None => text.push_str(&format!("\n{facts}")),
+    }
+    let mut notes = Vec::new();
+    if !verified {
+        notes.push(fill(s.ai_link_unverified, &[("name", &name)]));
+    }
     if ai == LinkAi::Auto {
-        note.push_str(t.ai_auto_warn);
+        notes.push(t.ai_auto_warn.to_owned());
     }
     DialogView {
         title: fill(title, &[("name", &name)]),
-        text: fill(
-            s.ai_link_text,
-            &[
-                ("who", who),
-                ("name", &name),
-                ("platform", &pages::platform_label(&device.device.platform)),
-                ("direction", t.direction),
-                ("way", &pages::way_text(t, way_of(dir), &name)),
-                ("ai_label", t.ai_label),
-                ("ai", pages::ai_text(t, mode_of(ai))),
-            ],
-        ),
-        note,
+        text,
+        note: notes.join("\n"),
         buttons: vec![
             (BTN_DECLINE, s.ai_link_no.to_owned()),
             (BTN_ACCEPT, s.ai_link_yes.to_owned()),
+        ],
+        timeout: Some(ASK_TIMEOUT),
+        kind: DialogKind::Warning,
+        ..Default::default()
+    }
+}
+
+/// "ABCD EFGH IJKL MNOP…": the start of a key fingerprint, grouped (network-free text,
+/// but cleaned anyway).
+fn fingerprint_short(fp: &str) -> String {
+    let fp: String = fp.chars().filter(char::is_ascii_alphanumeric).collect();
+    if fp.is_empty() {
+        return String::new();
+    }
+    let groups: Vec<String> = fp
+        .as_bytes()
+        .chunks(4)
+        .take(4)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect();
+    let more = if fp.len() > 16 { "…" } else { "" };
+    format!("{}{more}", groups.join(" "))
+}
+
+/// Files listed in [`ai_files_dialog`], at most.
+pub const AI_FILES_SHOWN: usize = 8;
+
+/// The local confirmation of `ControlUi::confirm_ai_files`: an AI asks to send `paths` to
+/// `device` over a link whose AI mode is not `auto`. "No" first (and on close/timeout),
+/// not activated; the files are listed by name with their folder (local paths, cleaned).
+pub fn ai_files_dialog(
+    s: &Strings,
+    device: &Peer,
+    link_ai: LinkAi,
+    paths: &[PathBuf],
+) -> DialogView {
+    let t = pages::texts(s.italian);
+    let name = display_name(&device.device.name);
+    let n = paths.len().to_string();
+    let mut text = fill(
+        s.ai_files_text,
+        &[("who", s.ai_link_who_ai), ("name", &name)],
+    );
+    for path in paths.iter().take(AI_FILES_SHOWN) {
+        let file = path
+            .file_name()
+            .map(|f| display_file_name(&f.to_string_lossy()))
+            .unwrap_or_else(|| "?".to_owned());
+        let folder = path
+            .parent()
+            .map(|d| display_text(&d.to_string_lossy(), 80))
+            .unwrap_or_default();
+        text.push_str(&format!("\n• {file}"));
+        if !folder.is_empty() {
+            text.push_str(&format!(" ({folder})"));
+        }
+    }
+    let more = paths.len().saturating_sub(AI_FILES_SHOWN);
+    if more > 0 {
+        text.push('\n');
+        text.push_str(&fill(s.incoming_more, &[("n", &more.to_string())]));
+    }
+    text.push_str(&format!(
+        "\n\n{}: {}",
+        t.ai_label,
+        pages::ai_text(t, mode_of(link_ai))
+    ));
+    DialogView {
+        title: fill(s.ai_files_title, &[("n", &n), ("name", &name)]),
+        text,
+        note: s.ai_files_note.to_owned(),
+        buttons: vec![
+            (BTN_DECLINE, s.ai_link_no.to_owned()),
+            (BTN_ACCEPT, s.ai_files_yes.to_owned()),
         ],
         timeout: Some(ASK_TIMEOUT),
         kind: DialogKind::Warning,
@@ -1943,7 +2059,16 @@ impl ControlUi for GuiControlUi {
             diag::log("control: link request refused (another question is open)");
             return false;
         };
-        let view = ai_link_dialog(self.s, device, dir, ai, requested_by);
+        let known = self.link.local.trust.get(&device.device.id);
+        let trust = known.as_ref().map(|e| {
+            if e.verified {
+                TrustState::Verified
+            } else {
+                TrustState::Known
+            }
+        });
+        let fingerprint = known.map(|e| e.fingerprint).unwrap_or_default();
+        let view = ai_link_dialog(self.s, device, dir, ai, requested_by, trust, &fingerprint);
         let yes = host::show_dialog(&view, &DialogLive::new()) == Some(BTN_ACCEPT);
         diag::log(format!(
             "control: {requested_by} asked to link ({}, ai {}): allowed={yes}",
@@ -4597,7 +4722,7 @@ mod tests {
             },
             ..Peer::at("127.0.0.1:47471".parse().unwrap())
         };
-        let v = ai_link_dialog(&IT, &peer, LinkDir::Both, LinkAi::Auto, "ai");
+        let v = ai_link_dialog(&IT, &peer, LinkDir::Both, LinkAi::Auto, "ai", None, "");
         assert_eq!(v.default_id(), BTN_DECLINE);
         assert_eq!(v.buttons.len(), 2);
         assert_eq!(
@@ -4609,11 +4734,69 @@ mod tests {
         assert_eq!(v.title, "Un'IA vuole collegarsi a PC-Ufficio");
         assert!(v.text.starts_with("Claude Code"));
         assert!(v.text.contains("In entrambe le direzioni") && v.text.contains("Automatici"));
-        assert!(!v.note.is_empty(), "auto messages are warned about");
-        let cli = ai_link_dialog(&EN, &peer, LinkDir::SendOnly, LinkAi::Off, "cli");
+        assert!(
+            v.note.contains("non è un dispositivo verificato"),
+            "new device warned"
+        );
+        assert!(
+            v.note.contains("Automatici"),
+            "auto messages are warned about"
+        );
+        assert!(v.text.contains("dispositivo nuovo") && !v.text.contains("Chiave"));
+        let cli = ai_link_dialog(
+            &EN,
+            &peer,
+            LinkDir::SendOnly,
+            LinkAi::Off,
+            "cli",
+            Some(TrustState::Verified),
+            "ABCDEFGHIJKLMNOPQRST",
+        );
         assert!(cli.title.starts_with("A command"));
         assert!(cli.text.contains("Only from you to PC-Ufficio"));
-        assert!(cli.note.is_empty());
+        assert!(cli.text.contains("Key: ABCD EFGH IJKL MNOP…"));
+        assert!(cli.text.ends_with("the other device will be asked too."));
+        assert!(
+            cli.note.is_empty(),
+            "verified, no auto: nothing to warn about"
+        );
+        let known = ai_link_dialog(
+            &EN,
+            &peer,
+            LinkDir::Both,
+            LinkAi::Ask,
+            "ai",
+            Some(TrustState::Known),
+            "ABCD",
+        );
+        assert!(
+            known.text.contains("seen before, not verified") && known.text.contains("Key: ABCD\n")
+        );
+        assert!(known.note.contains("not a verified device"));
+    }
+
+    #[test]
+    fn ai_files_question_lists_the_files_and_defaults_to_no() {
+        let peer = Peer {
+            device: DeviceInfo {
+                id: "c".repeat(32),
+                name: "PC".into(),
+                platform: "linux".into(),
+            },
+            ..Peer::at("127.0.0.1:47471".parse().unwrap())
+        };
+        let paths: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("/home/u/doc/file{i}.txt")))
+            .collect();
+        let v = ai_files_dialog(&IT, &peer, LinkAi::Ask, &paths);
+        assert_eq!(v.default_id(), BTN_DECLINE);
+        assert_eq!(v.kind, DialogKind::Warning);
+        assert_eq!(v.timeout, Some(ASK_TIMEOUT));
+        assert_eq!(v.title, "Un'IA vuole inviare 10 file a PC");
+        assert!(v.text.contains("• file0.txt (/home/u/doc)"));
+        assert!(v.text.contains("file7.txt") && !v.text.contains("file8.txt"));
+        assert!(v.text.contains("… e altri 2"));
+        assert!(v.text.ends_with("Messaggi IA: Chiedi ogni volta"));
     }
 
     #[test]
