@@ -172,9 +172,12 @@ class LinksTest {
             val table = (case["link_table"] as List<Map<String, Any?>>?)?.let { entries ->
                 Links().also { t ->
                     for (e in entries) {
+                        // `dir` (files) and the optional `msg` (§8.6, absent = `dir`), this receiver's view.
+                        val files = LinkDir.fromWire((e["files"] ?: e["dir"]) as String)!!
+                        val msg = (e["msg"] as String?)?.let { LinkDir.fromWire(it)!! } ?: files
                         val link = Link(
                             e["id"] as String, e["peer_id"] as String, "P", Crypto.fingerprint(hex(e["peer_key"] as String)),
-                            LinkDir.fromWire(e["dir"] as String)!!, LinkAi.fromWire(e["ai"] as String)!!, false, HandshakeGuard.nowMs(),
+                            files, LinkAi.fromWire(e["ai"] as String)!!, false, HandshakeGuard.nowMs(), msg,
                         )
                         assertTrue(t.add(link), name)
                     }
@@ -243,7 +246,7 @@ class LinksTest {
             }
             else -> error("bad dir_views")
         }
-        assertEquals(3, pairs.size)
+        assertTrue(pairs.size >= 3)
         for ((opener, view) in pairs) assertEquals(viewOf(view), LinkDir.fromWire(opener)!!.flipped(), "$opener → $view")
     }
 
@@ -468,14 +471,16 @@ class LinksTest {
         val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
         val messages = java.util.concurrent.CopyOnWriteArrayList<InboxMessage>()
         @Volatile var linkDir: LinkDir? = null
+        @Volatile var linkMsg: LinkDir? = null
         @Volatile var finished = 0
         override fun decide(offer: Offer, from: InetAddress, session: SessionInfo): Boolean {
             asked += "files"
             return acceptFiles
         }
-        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean {
             asked += "link"
             linkDir = dir
+            linkMsg = msg
             return acceptLinks
         }
         override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean {
@@ -527,6 +532,9 @@ class LinksTest {
         assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file("z")), null, channel = "a"))
 
         val inbox = rx.links!!.inbox
+        // Files entries are filed after the Result frame (spec §8.5): the sender may return first.
+        val until = System.currentTimeMillis() + 5_000
+        while (inbox.messages().size < 5 && System.currentTimeMillis() < until) Thread.sleep(10)
         assertEquals(5, inbox.messages().size)
         val b = inbox.take("b")
         assertEquals(listOf("to b", InboxMessage.FILES), b.map { if (it.isFiles) it.kind else it.text })
@@ -563,8 +571,10 @@ class LinksTest {
         val mine = tx.links!!.forPeer(rxDev.id)!!
         val theirs = rx.links!!.forPeer(me.id)!!
         assertEquals(mine.id, theirs.id)
-        assertEquals(LinkDir.SEND, mine.dir)
-        assertEquals(LinkDir.RECV, theirs.dir)
+        assertEquals(LinkDir.SEND, mine.filesDir)
+        assertEquals(LinkDir.RECV, theirs.filesDir)
+        assertEquals(LinkDir.SEND, mine.msgDir, "absent msg = dir")
+        assertEquals(LinkDir.RECV, theirs.msgDir)
         assertTrue(mine.openedHere)
         assertFalse(theirs.openedHere)
         assertEquals(rx.fingerprint, mine.peerFingerprint)
@@ -693,6 +703,101 @@ class LinksTest {
         TransferClient.closeLink(peer, other, link, null)
         assertNotNull(rx.links!!.forPeer(me.id))
         assertTrue(rec.asked == listOf("link"))
+    }
+
+    /** Spec §8.6 end to end: files only opener → peer, messages both ways; then messages only. */
+    @Test
+    fun separateDirectionsOverSessions() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val peer = peerAt(server(rx, rec), links = 2)
+        // Receiver's own sends are refused by the opener's side: open the other way round too.
+        val back = Rec()
+        val txPort = server(tx, back)
+        val toTx = Peer(DeviceInfo(me.id, me.name, me.platform), InetAddress.getLoopbackAddress(), txPort, 1, 2)
+
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.SEND, LinkAi.AUTO, null, msg = LinkDir.BOTH))
+        assertEquals(LinkDir.RECV, rec.linkDir)
+        assertEquals(LinkDir.BOTH, rec.linkMsg)
+        val mine = tx.links!!.forPeer(rxDev.id)!!
+        val theirs = rx.links!!.forPeer(me.id)!!
+        assertEquals(LinkDir.SEND to LinkDir.BOTH, mine.filesDir to mine.msgDir)
+        assertEquals(LinkDir.RECV to LinkDir.BOTH, theirs.filesDir to theirs.msgDir)
+        assertEquals(mine, tx.links!!.outgoing(rxDev.id))
+        assertEquals(mine, tx.links!!.outgoingMessages(rxDev.id))
+        assertNull(rx.links!!.outgoing(me.id), "the receiver may not send files")
+        assertEquals(theirs, rx.links!!.outgoingMessages(me.id))
+
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = mine))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "hi"), null, link = mine))
+        // The other way: messages pass, files are outside the files direction.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(toTx, rx, Message(Message.PROMPT, "back"), null, link = theirs))
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendToPeer(toTx, rx, listOf(file()), null, link = theirs))
+        assertEquals(listOf("back"), tx.links!!.inbox.messages().map { it.text })
+
+        // Messages only (dir none): files on it are refused.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.AUTO, null, msg = LinkDir.SEND))
+        val msgOnly = tx.links!!.forPeer(rxDev.id)!!
+        assertEquals(LinkDir.NONE to LinkDir.SEND, msgOnly.filesDir to msgOnly.msgDir)
+        assertEquals(LinkDir.NONE to LinkDir.RECV, rec.linkDir to rec.linkMsg)
+        assertNull(tx.links!!.outgoing(rxDev.id))
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = msgOnly))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "only"), null, link = msgOnly))
+
+        // Files only (msg none): messages are refused.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.ASK, null, msg = LinkDir.NONE))
+        val filesOnly = tx.links!!.forPeer(rxDev.id)!!
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "no"), null, link = filesOnly))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = filesOnly))
+
+        // A link allowing nothing is never sent.
+        assertFailsWith<IllegalArgumentException> { TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.ASK, null, msg = LinkDir.NONE) }
+        assertFailsWith<IllegalArgumentException> { TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.OFF, null, msg = LinkDir.BOTH) }
+    }
+
+    /** Spec §8.6: toward a `links:1` peer only one `dir` goes on the wire. */
+    @Test
+    fun openFieldForOlderPeers() {
+        val id = LinkRules.newId()
+        val v1 = peerAt(1, links = 1)
+        val v2 = peerAt(1, links = 2)
+        fun wire(p: Peer, dir: LinkDir, ai: LinkAi, msg: LinkDir?) = Json.encode(TransferClient.openField(p, id, dir, ai, msg).toMap())
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, null))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.SEND))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v2, LinkDir.SEND, LinkAi.ASK, LinkDir.SEND), "msg = dir is omitted")
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask","msg":"both"}""", wire(v2, LinkDir.SEND, LinkAi.ASK, LinkDir.BOTH))
+        assertEquals("""{"op":"open","id":"$id","dir":"none","ai":"auto","msg":"recv"}""", wire(v2, LinkDir.NONE, LinkAi.AUTO, LinkDir.RECV))
+        // ai off: no messages either way, so a links:1 peer gets the files direction alone.
+        assertEquals("""{"op":"open","id":"$id","dir":"both","ai":"off"}""", wire(v1, LinkDir.BOTH, LinkAi.OFF, LinkDir.NONE))
+        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.BOTH) }
+        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.BOTH, LinkAi.AUTO, LinkDir.NONE) }
+        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.NONE, LinkAi.ASK, LinkDir.BOTH) }
+        assertFailsWith<IllegalArgumentException> { wire(v2, LinkDir.NONE, LinkAi.ASK, null) }
+    }
+
+    /** Spec §8.6 shape rules, independent of the vectors. */
+    @Test
+    fun separateDirectionsValidity() {
+        val s = """"sender":{"id":"a","name":"A","platform":"linux"},"files":[]"""
+        val id = "00112233445566778899aabbccddeeff"
+        fun check(link: String) = LinkRules.checkJson(Json.decodeObject("""{$s,"link":{$link}}"""))
+        assertNull(check(""""op":"open","id":"$id","dir":"none","ai":"ask","msg":"both""""))
+        assertNull(check(""""op":"open","id":"$id","dir":"send","ai":"off","msg":"none""""))
+        assertNull(check(""""op":"open","id":"$id","dir":"both","ai":"ask","msg":"none""""), "msg none with ai on: valid")
+        assertNull(check(""""op":"open","id":"$id","dir":"both","ai":"ask","msg":null"""), "null = absent")
+        for (bad in listOf(
+            """"op":"open","id":"$id","dir":"none","ai":"ask"""",
+            """"op":"open","id":"$id","dir":"none","ai":"ask","msg":"none"""",
+            """"op":"open","id":"$id","dir":"none","ai":"off","msg":"both"""",
+            """"op":"open","id":"$id","dir":"both","ai":"ask","msg":"sideways"""",
+            """"op":"open","id":"$id","dir":"both","ai":"ask","msg":1""",
+            """"op":"close","id":"$id","msg":"both"""",
+        )) assertEquals("invalid_offer", check(bad), bad)
+        val use = Json.decodeObject("""{$s,"link":{"op":"use","id":"$id","msg":"send"},"message":{"kind":"text","text":"x"}}""")
+        assertEquals("invalid_offer", LinkRules.checkJson(use))
+        assertEquals(LinkDir.NONE, LinkDir.NONE.flipped())
+        assertFalse(LinkDir.NONE.allowsIn || LinkDir.NONE.allowsOut)
     }
 
     @Test

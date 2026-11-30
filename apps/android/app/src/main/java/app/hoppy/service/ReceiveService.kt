@@ -204,10 +204,10 @@ class ReceiveService : Service() {
         override fun autoAccepts(): Boolean = auto
 
         /** Opening a link always asks a person (protocol §8.3), auto-accept or not. */
-        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean {
             auto = false
             val name = SafeText.label(offer.sender.name)
-            val text = LinkUi.direction(this@ReceiveService, dir, name) + "\n" + LinkUi.ai(this@ReceiveService, ai)
+            val text = LinkUi.describe(this@ReceiveService, dir, msg, ai, name)
             return askOneAtATime { askUser(getString(R.string.link_request_title, name), text, session) != Answer.DECLINE }
         }
 

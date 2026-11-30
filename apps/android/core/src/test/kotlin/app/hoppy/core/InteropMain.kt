@@ -13,16 +13,19 @@ import kotlin.system.exitProcess
  *   send HOST PORT FILE...                    receive DIR PORT [UDP_PORT]
  *   send-peer UDP_PORT [--no-direct] FILE...  (discovers 127.0.0.1:UDP_PORT; callback, spec §6)
  *   peers SEED_PORT
- *   link UDP_PORT DIR AI [--channel NAME] [FILE...]
- *                                    (spec §8: open a link (DIR/AI from this side), send FILEs on it,
- *                                     a `prompt` message if AI != off, close, then use the closed
- *                                     link once more (must be `link_unknown`); prints each step)
+ *   link UDP_PORT DIR AI [--msg DIR] [--channel NAME] [FILE...]
+ *                                    (spec §8: open a link (DIR = files send|recv|both|none, AI, and
+ *                                     `--msg` = messages direction, §8.6, from this side), send FILEs
+ *                                     on it, a `prompt` message if AI != off and messages may go out,
+ *                                     close, then use the closed link once more (must be
+ *                                     `link_unknown`); prints each step)
  *   msg UDP_PORT TEXT [--channel NAME]  (a message without a link: the receiver asks)
  *
  * `--channel NAME` (spec §8.5) puts `channel` on the files and the messages sent.
  *
  * `receive` implements §8 like `hoppy receive --yes`: it accepts link requests and messages
- * without asking and prints "link open dir=<its view> ai=<ai>", "message <kind> <text>".
+ * without asking and prints "link open dir=<its view> ai=<ai>[ msg=<its view>]" (msg only when it
+ * differs from dir, spec §8.6), "message <kind> <text>".
  * Every inbox entry is also printed as one JSON line (spec §8.5), e.g.
  * {"event":"inbox","channel":"a","kind":"prompt","link":true,"text":"hi"} or
  * {"event":"inbox","channel":"a","kind":"files","link":true,"files":["x.bin"]}
@@ -37,7 +40,12 @@ fun main(argv: Array<String>) {
     // `--channel NAME` may appear anywhere after the command (spec §8.5).
     val channelAt = argv.indexOf("--channel")
     val channel = if (channelAt >= 0) argv.getOrNull(channelAt + 1) ?: error("--channel needs a NAME") else null
-    val args = if (channelAt >= 0) argv.filterIndexed { i, _ -> i != channelAt && i != channelAt + 1 }.toTypedArray() else argv
+    // `--msg DIR` (spec §8.6) likewise, for `link`.
+    val msgAt = argv.indexOf("--msg")
+    val msgArg = if (msgAt >= 0) argv.getOrNull(msgAt + 1) ?: error("--msg needs a DIR") else null
+    val args = argv.filterIndexed { i, _ ->
+        !((channelAt >= 0 && (i == channelAt || i == channelAt + 1)) || (msgAt >= 0 && (i == msgAt || i == msgAt + 1)))
+    }.toTypedArray()
     // HOPPY_KT_ID: a second Kotlin node on the same machine (Kotlin ↔ Kotlin link tests).
     val me = System.getenv("HOPPY_KT_ID")?.let { DeviceInfo(it, "InteropKotlin-$it", "android") }
         ?: DeviceInfo("kotlin-interop", "InteropKotlin", "android")
@@ -89,8 +97,10 @@ fun main(argv: Array<String>) {
                     return true
                 }
                 override fun autoAccepts() = true // like `hoppy receive --yes`: never pins
-                override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
-                    println("link open dir=${dir.wire} ai=${ai.wire} from ${offer.sender.name}: ${describe(session)}")
+                override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean {
+                    // `msg=` only when it differs from dir (spec §8.6), so older log patterns still match.
+                    val split = if (msg != dir) " msg=${msg.wire}" else ""
+                    println("link open dir=${dir.wire} ai=${ai.wire}$split from ${offer.sender.name}: ${describe(session)}")
                     return true
                 }
                 override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?) = true
@@ -146,9 +156,10 @@ fun main(argv: Array<String>) {
                 if (args[0] == "msg") {
                     TransferClient.sendMessage(peer, local, Message(Message.TEXT, args[2]), node, printer, channel = channel)
                 } else {
-                    val dir = LinkDir.fromWire(args[2]) ?: error("DIR: send|recv|both")
+                    val dir = LinkDir.fromWire(args[2]) ?: error("DIR: send|recv|both|none")
                     val ai = LinkAi.fromWire(args[3]) ?: error("AI: off|ask|auto")
-                    val opened = TransferClient.openLink(peer, local, dir, ai, node, printer)
+                    val msg = msgArg?.let { LinkDir.fromWire(it) ?: error("--msg DIR: send|recv|both|none") }
+                    val opened = TransferClient.openLink(peer, local, dir, ai, node, printer, msg)
                     println("open $opened")
                     if (opened != SendOutcome.Delivered) return@runCatching opened
                     val link = local.links!!.forPeer(peer.device.id)!!
@@ -158,7 +169,7 @@ fun main(argv: Array<String>) {
                         last = TransferClient.sendToPeer(peer, local, files, node, printer, link, channel)
                         println("files $last")
                     }
-                    if (last == SendOutcome.Delivered && ai != LinkAi.OFF) {
+                    if (last == SendOutcome.Delivered && ai != LinkAi.OFF && link.sendsMessages) {
                         last = TransferClient.sendMessage(peer, local, Message(Message.PROMPT, "hello from kotlin"), node, printer, link, channel)
                         println("message $last")
                     }
@@ -192,7 +203,7 @@ fun main(argv: Array<String>) {
         else -> {
             System.err.println(
                 "usage: send HOST PORT FILE... | receive DIR PORT [UDP_PORT] | " +
-                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT | link UDP_PORT DIR AI [--channel NAME] [FILE...] | " +
+                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT | link UDP_PORT DIR AI [--msg DIR] [--channel NAME] [FILE...] | " +
                     "msg UDP_PORT TEXT [--channel NAME]",
             )
             exitProcess(2)

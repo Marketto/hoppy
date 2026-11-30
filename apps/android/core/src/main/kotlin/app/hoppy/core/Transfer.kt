@@ -226,11 +226,14 @@ object TransferClient {
     }
 
     /**
-     * Opens a link with [peer] (spec §8.2 `open`): [dir] and [ai] from this device's view
-     * (= the opener's view on the wire). The peer's user is asked. On [SendOutcome.Delivered]
-     * the link is in `local.links`; `Declined("busy")` without sending if this device already
-     * holds 8 links with others. [LinksUnsupportedException] if the peer did not advertise
-     * `links` and `crypto`. Blocking, like [sendToPeer].
+     * Opens a link with [peer] (spec §8.2 `open`): [dir] (files), [ai] and [msg] (messages,
+     * spec §8.6; null = same as [dir]) from this device's view (= the opener's view on the
+     * wire). The peer's user is asked. On [SendOutcome.Delivered] the link is in
+     * `local.links`; `Declined("busy")` without sending if this device already holds 8 links
+     * with others. [LinksUnsupportedException] if the peer did not advertise `links` and
+     * `crypto`, or if it advertised only `links:1` and the combination needs §8.6 (see
+     * [openField]); [IllegalArgumentException] for a link that allows nothing. Blocking,
+     * like [sendToPeer].
      */
     fun openLink(
         peer: Peer,
@@ -239,12 +242,14 @@ object TransferClient {
         ai: LinkAi,
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
+        msg: LinkDir? = null,
     ): SendOutcome {
         val links = requireLinks(peer, local)
-        if (!links.canAdd(peer.device.id)) return SendOutcome.Declined("busy")
         val id = LinkRules.newId()
+        val field = openField(peer, id, dir, ai, msg)
+        if (!links.canAdd(peer.device.id)) return SendOutcome.Declined("busy")
         var key: PeerKey? = null
-        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.OPEN, id, dir, ai))
+        val offer = Offer(local.device, emptyList(), field)
         val outcome = exchange(peer, local, offer, emptyList(), node, listener) { info -> key = info.peer }
         if (outcome == SendOutcome.Delivered) {
             val k = key ?: throw ProtocolException("no session key")
@@ -252,9 +257,32 @@ object TransferClient {
             // (another `open` filled the table meanwhile), the peer holds a link we do not:
             // it ends there by the idle rule or at our next `link_unknown`, and is harmless
             // meanwhile (only this device could use it).
-            if (!links.add(links.newLink(k, dir, ai, openedHere = true, id = id))) return SendOutcome.Declined("busy")
+            val record = links.newLink(k, field.dir!!, ai, openedHere = true, id = id, msgMine = field.msgDir!!)
+            if (!links.add(record)) return SendOutcome.Declined("busy")
         }
         return outcome
+    }
+
+    /**
+     * The `open` field for [peer] (spec §8.6). Toward `links ≥ 2`: `dir` plus `msg` when it
+     * differs. Toward `links:1` only a single `dir` is expressible: [msg] must equal [dir], or
+     * not matter because [ai] is `off` (no messages either way); `dir:"none"` or other split
+     * directions throw [LinksUnsupportedException]. A link allowing nothing:
+     * [IllegalArgumentException].
+     */
+    fun openField(peer: Peer, id: String, dir: LinkDir, ai: LinkAi, msg: LinkDir?): LinkField {
+        val split = msg != null && msg != dir
+        val wireMsg = if (split || dir == LinkDir.NONE) msg else null
+        LinkRules.openProblem(dir, ai, wireMsg)?.let { throw IllegalArgumentException("invalid link: $it") }
+        if ((peer.links ?: 0) >= LinkRules.LINKS_SPLIT_MIN) return LinkField(LinkOp.OPEN, id, dir, ai, wireMsg)
+        if (dir == LinkDir.NONE || (split && ai != LinkAi.OFF)) {
+            throw LinksUnsupportedException(
+                peer.device.name,
+                "${peer.device.name} cannot take separate directions for files and messages (needs a newer Hoppy)",
+            )
+        }
+        // links:1: files and messages share `dir`; with ai off no message ever goes through.
+        return LinkField(LinkOp.OPEN, id, dir, ai)
     }
 
     /**
@@ -715,10 +743,11 @@ interface ReceiveHandler {
 
     /**
      * A link request (spec §8.3 `open`): blocking, must ask the user (never automatic),
-     * showing the device, `session.trust` and [dir] **from this device's view**
-     * ([LinkDir.RECV] = "only receive from it") and [ai]. Default: decline.
+     * showing the device, `session.trust`, the files direction [dir] and the messages direction
+     * [msg] (spec §8.6) **from this device's view** ([LinkDir.RECV] = "only receive from it")
+     * and [ai]. Default: decline.
      */
-    fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean = false
+    fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean = false
 
     /**
      * A message to confirm (spec §8.3): sent without a link ([link] null), or on a link whose
@@ -1030,11 +1059,11 @@ object TransferServer {
         handler: ReceiveHandler,
         pin: () -> Unit,
     ) {
-        if (!handler.decideLink(offer, from, session, ask.dir, ask.ai)) {
+        if (!handler.decideLink(offer, from, session, ask.filesDir, ask.msgDir, ask.ai)) {
             reject(out, "declined")
             return
         }
-        val record = links.newLink(peer, ask.dir, ask.ai, openedHere = false, id = link.id)
+        val record = links.newLink(peer, ask.filesDir, ask.ai, openedHere = false, id = link.id, msgMine = ask.msgDir)
         if (!links.add(record)) {
             reject(out, "busy") // filled up (or the id got taken) while the user was deciding
             return

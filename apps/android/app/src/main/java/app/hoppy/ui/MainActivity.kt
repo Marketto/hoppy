@@ -149,7 +149,7 @@ class MainActivity : ThemedActivity() {
             val row = ItemLinkBinding.inflate(layoutInflater, b.linksList, true)
             val name = SafeText.label(link.peerName)
             row.linkText.text = getString(R.string.peer_linked, name) + "\n" +
-                LinkUi.direction(this, link.dir, name) + "\n" + LinkUi.ai(this, link.ai)
+                LinkUi.describe(this, link.filesDir, link.msgDir, link.ai, name)
             row.linkClose.contentDescription = getString(R.string.link_close_cd, name)
             row.linkClose.setOnClickListener { LinkUi.close(this, link) }
         }

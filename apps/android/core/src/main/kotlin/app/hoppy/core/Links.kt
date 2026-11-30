@@ -9,25 +9,26 @@ import java.util.concurrent.CopyOnWriteArraySet
  */
 
 /**
- * Directions of a link. On the wire (`link.dir` of an `open`) it is seen **from the opener**;
- * a [Link] stores it **from this device's view**: [SEND] = this device → peer only,
- * [RECV] = peer → this device only.
+ * Directions of a link, for files (`link.dir`) or messages (`link.msg`, spec §8.6). On the
+ * wire (an `open`) it is seen **from the opener**; a [Link] stores it **from this device's
+ * view**: [SEND] = this device → peer only, [RECV] = peer → this device only, [NONE] = neither.
  */
 enum class LinkDir(val wire: String) {
-    SEND("send"), RECV("recv"), BOTH("both");
+    SEND("send"), RECV("recv"), BOTH("both"), NONE("none");
 
     /** The same link seen from the other end (opener's `send` is the receiver's `recv`). */
     fun flipped(): LinkDir = when (this) {
         SEND -> RECV
         RECV -> SEND
         BOTH -> BOTH
+        NONE -> NONE
     }
 
     /** This device may send to the peer. */
-    val allowsOut: Boolean get() = this != RECV
+    val allowsOut: Boolean get() = this == SEND || this == BOTH
 
     /** The peer may send to this device. */
-    val allowsIn: Boolean get() = this != SEND
+    val allowsIn: Boolean get() = this == RECV || this == BOTH
 
     companion object {
         fun fromWire(s: String?): LinkDir? = entries.firstOrNull { it.wire == s }
@@ -51,11 +52,25 @@ enum class LinkOp(val wire: String) {
     }
 }
 
-/** The Offer's `link` member. [dir] (opener's view) and [ai] only on [LinkOp.OPEN]. */
-data class LinkField(val op: LinkOp, val id: String, val dir: LinkDir? = null, val ai: LinkAi? = null) {
+/**
+ * The Offer's `link` member. [dir] (files, opener's view), [ai] and the optional [msg]
+ * (messages, opener's view, spec §8.6; null = same as [dir]) only on [LinkOp.OPEN].
+ * Serialized in the order op, id, dir, ai, msg.
+ */
+data class LinkField(
+    val op: LinkOp,
+    val id: String,
+    val dir: LinkDir? = null,
+    val ai: LinkAi? = null,
+    val msg: LinkDir? = null,
+) {
+    /** Messages direction from the opener's view: [msg], or [dir] when absent (spec §8.6). */
+    val msgDir: LinkDir? get() = msg ?: dir
+
     fun toMap(): Map<String, Any?> = linkedMapOf<String, Any?>("op" to op.wire, "id" to id).apply {
         if (dir != null) put("dir", dir.wire)
         if (ai != null) put("ai", ai.wire)
+        if (msg != null) put("msg", msg.wire)
     }
 }
 
@@ -73,7 +88,8 @@ data class Message(val kind: String, val text: String) {
 class InvalidOfferException(message: String) : ProtocolException(message)
 
 /** A link was requested toward a peer that did not advertise `links ≥ 1` and `crypto ≥ 1`. */
-class LinksUnsupportedException(name: String) : java.io.IOException("$name does not support links (needs a newer Hoppy)")
+class LinksUnsupportedException(name: String, message: String = "$name does not support links (needs a newer Hoppy)") :
+    java.io.IOException(message)
 
 object LinkRules {
     /** Links per node (spec §8.4); one per peer device. */
@@ -83,8 +99,10 @@ object LinkRules {
     const val MAX_TEXT_BYTES = 65_536
     const val INBOX_MAX_MESSAGES = 256
     const val INBOX_MAX_BYTES = 4L * 1024 * 1024
-    /** `links` value advertised by this node: 2 = §8 with channels (§8.5). */
+    /** `links` value advertised by this node: 2 = §8 with channels (§8.5) and split directions (§8.6). */
     const val LINKS_VERSION = 2
+    /** Lowest `links` value a peer must advertise to take `dir:"none"` or `msg` in an `open` (spec §8.6). */
+    const val LINKS_SPLIT_MIN = 2
     /** Lowest `links` value a peer must advertise to take `link` / `message` / `channel` (spec §8.1, §8.5). */
     const val LINKS_MIN = 1
     /** Channel label (spec §8.5): 1–64 of `A–Z a–z 0–9 . _ -`. */
@@ -125,13 +143,27 @@ object LinkRules {
         if (!isValidId(id)) throw InvalidOfferException("malformed link id")
         val rawDir = m["dir"]
         val rawAi = m["ai"]
+        val rawMsg = m["msg"]
         if (op != LinkOp.OPEN) {
-            if (rawDir != null || rawAi != null) throw InvalidOfferException("dir/ai only on open")
+            if (rawDir != null || rawAi != null || rawMsg != null) throw InvalidOfferException("dir/ai/msg only on open")
             return LinkField(op, id!!)
         }
         val dir = LinkDir.fromWire(rawDir as? String) ?: throw InvalidOfferException("unknown link dir")
         val ai = LinkAi.fromWire(rawAi as? String) ?: throw InvalidOfferException("unknown link ai")
-        return LinkField(op, id!!, dir, ai)
+        val msg = if (rawMsg == null) null else LinkDir.fromWire(rawMsg as? String) ?: throw InvalidOfferException("unknown link msg")
+        openProblem(dir, ai, msg)?.let { throw InvalidOfferException(it) }
+        return LinkField(op, id!!, dir, ai, msg)
+    }
+
+    /**
+     * Why an `open` with files direction [dir], AI mode [ai] and messages direction [msg]
+     * (null = same as [dir]) is invalid (spec §8.6), or null: `dir:"none"` needs `msg`; a link
+     * must allow something (files, or messages with `ai` not `off`).
+     */
+    fun openProblem(dir: LinkDir, ai: LinkAi, msg: LinkDir?): String? = when {
+        dir == LinkDir.NONE && msg == null -> "dir none without msg"
+        dir == LinkDir.NONE && (msg == LinkDir.NONE || ai == LinkAi.OFF) -> "a link that allows nothing"
+        else -> null
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -190,11 +222,17 @@ object LinkRules {
         if (link == null) return Verdict.AskMessage(null) // a message without a link always asks
         return when (link.op) {
             LinkOp.OPEN ->
-                if (!links.canAdd(peer.id, link.id)) Verdict.Reject("busy") else Verdict.AskLink(link.dir!!.flipped(), link.ai!!)
+                if (!links.canAdd(peer.id, link.id)) {
+                    Verdict.Reject("busy")
+                } else {
+                    Verdict.AskLink(link.dir!!.flipped(), link.msgDir!!.flipped(), link.ai!!)
+                }
             LinkOp.CLOSE -> Verdict.Close
             LinkOp.USE -> {
                 val l = links.find(link.id, peer.id, peer.fingerprint) ?: return Verdict.Reject("link_unknown")
-                if (!l.dir.allowsIn) return Verdict.Reject("link_direction")
+                // Spec §8.6: files check the files direction, messages the messages direction.
+                val allowed = if (message != null) l.msgDir else l.filesDir
+                if (!allowed.allowsIn) return Verdict.Reject("link_direction")
                 if (message != null) {
                     when (l.ai) {
                         LinkAi.OFF -> Verdict.Reject("declined")
@@ -260,8 +298,8 @@ sealed class Verdict {
     /** Plain files: ask the user. [names] are sanitized (spec §4). */
     data class AskFiles(val names: List<String>) : Verdict()
 
-    /** `open`: ask the user; [dir] from this device's view. */
-    data class AskLink(val dir: LinkDir, val ai: LinkAi) : Verdict()
+    /** `open`: ask the user; [filesDir] and [msgDir] from this device's view. */
+    data class AskLink(val filesDir: LinkDir, val msgDir: LinkDir, val ai: LinkAi) : Verdict()
 
     /** A message without a link ([link] null), or on a link with `ai: ask`: ask the user. */
     data class AskMessage(val link: Link?) : Verdict()
@@ -287,19 +325,27 @@ sealed class Verdict {
 
 /**
  * One active link (spec §8.3): bound to the peer's device id **and** static key
- * ([peerFingerprint], derived from it). [dir] is from this device's view. In memory only.
+ * ([peerFingerprint], derived from it). [filesDir] and [msgDir] (spec §8.6) are from this
+ * device's view. In memory only.
  */
 data class Link(
     val id: String,
     val peerId: String,
     val peerName: String,
     val peerFingerprint: String,
-    val dir: LinkDir,
+    val filesDir: LinkDir,
     val ai: LinkAi,
     /** This device sent the `open`. */
     val openedHere: Boolean,
     val createdMs: Long,
-)
+    val msgDir: LinkDir = filesDir,
+) {
+    /** This device may send files on the link. */
+    val sendsFiles: Boolean get() = filesDir.allowsOut
+
+    /** This device may send messages on the link (the peer refuses them anyway when its `ai` is `off`). */
+    val sendsMessages: Boolean get() = msgDir.allowsOut
+}
 
 /**
  * A delivered message (spec §8.3), or a delivered files offer that carried a channel (§8.5:
@@ -495,8 +541,11 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
 
     fun forPeer(peerId: String): Link? = list().firstOrNull { it.peerId == peerId }
 
-    /** The link of [peerId] if it lets this device send to it. */
-    fun outgoing(peerId: String): Link? = forPeer(peerId)?.takeIf { it.dir.allowsOut }
+    /** The link of [peerId] if it lets this device send files to it. */
+    fun outgoing(peerId: String): Link? = forPeer(peerId)?.takeIf { it.sendsFiles }
+
+    /** The link of [peerId] if it lets this device send messages to it (spec §8.6). */
+    fun outgoingMessages(peerId: String): Link? = forPeer(peerId)?.takeIf { it.sendsMessages }
 
     fun get(id: String): Link? = list().firstOrNull { it.id == id }
 
@@ -588,8 +637,15 @@ class Links(private val clock: () -> Long = HandshakeGuard::nowMs) {
         messageAllow.clear()
     }
 
-    fun newLink(peer: PeerKey, dirMine: LinkDir, ai: LinkAi, openedHere: Boolean, id: String = LinkRules.newId()) =
-        Link(id, peer.id, peer.name, peer.fingerprint, dirMine, ai, openedHere, clock())
+    /** [filesMine] / [msgMine]: from this device's view. */
+    fun newLink(
+        peer: PeerKey,
+        filesMine: LinkDir,
+        ai: LinkAi,
+        openedHere: Boolean,
+        id: String = LinkRules.newId(),
+        msgMine: LinkDir = filesMine,
+    ) = Link(id, peer.id, peer.name, peer.fingerprint, filesMine, ai, openedHere, clock(), msgMine)
 
     private fun removeIf(pred: (Link) -> Boolean): Boolean {
         val changed: Boolean
