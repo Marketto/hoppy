@@ -18,6 +18,9 @@ use crate::protocol::{
 
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 pub const PEER_TTL: Duration = Duration::from_secs(15);
+/// Most peers listed at once (spec §2 rule 7): a flood of made-up ids cannot grow the table
+/// or bury real devices; when full, the peer heard least recently makes room.
+pub const MAX_PEERS: usize = 256;
 /// How long a sender keeps its callback listener open and keeps asking (spec §6).
 pub const CALLBACK_WINDOW: Duration = Duration::from_secs(20);
 /// Sender re-sends the `callback` datagram this often (and on every announce/query of the target).
@@ -810,16 +813,12 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
                         crypto: Some(msg.crypto.unwrap_or(0)),
                         links: msg.links,
                     };
-                    learned = map
-                        .insert(
-                            msg.id.clone(),
-                            Seen {
-                                peer,
-                                udp: from,
-                                last: Instant::now(),
-                            },
-                        )
-                        .is_none();
+                    let seen = Seen {
+                        peer,
+                        udp: from,
+                        last: Instant::now(),
+                    };
+                    learned = remember_peer(&mut map, &msg.id, seen);
                 }
                 drop(map);
                 // Spec §2.1 rule 3: a sweeping receiver that learns a peer from its announce
@@ -849,6 +848,25 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
             }
         }
     }
+}
+
+/// Records `seen` as peer `id`; true when the id was not listed. At [`MAX_PEERS`] a new id
+/// first drops the expired peers, then the one heard least recently (spec §2 rule 7).
+fn remember_peer(map: &mut HashMap<String, Seen>, id: &str, seen: Seen) -> bool {
+    if !map.contains_key(id) && map.len() >= MAX_PEERS {
+        map.retain(|_, s| seen.last.saturating_duration_since(s.last) < PEER_TTL);
+        while map.len() >= MAX_PEERS {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, s)| s.last)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    map.insert(id.to_string(), seen).is_none()
 }
 
 /// Receiver side of spec §6: validate, rate-limit, then run the hook on its own thread.
@@ -1112,6 +1130,45 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    fn seen(id: &str, last: Instant) -> Seen {
+        Seen {
+            peer: Peer {
+                device: DeviceInfo {
+                    id: id.into(),
+                    name: id.into(),
+                    platform: "linux".into(),
+                },
+                addr: "127.0.0.1:1".parse().unwrap(),
+                crypto: Some(1),
+                links: None,
+            },
+            udp: "127.0.0.1:2".parse().unwrap(),
+            last,
+        }
+    }
+
+    /// Spec §2 rule 7: at most `MAX_PEERS`; a new id evicts the peer heard least recently,
+    /// a known id only refreshes.
+    #[test]
+    fn peer_table_is_capped() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut map = HashMap::new();
+        for i in 0..MAX_PEERS as u64 {
+            assert!(remember_peer(&mut map, &format!("p{i}"), seen("x", at(i))));
+        }
+        // Refreshing p0 makes p1 the oldest.
+        assert!(!remember_peer(&mut map, "p0", seen("x", at(1000))));
+        assert!(remember_peer(&mut map, "new", seen("x", at(1001))));
+        assert_eq!(map.len(), MAX_PEERS);
+        assert!(map.contains_key("p0") && map.contains_key("new"));
+        assert!(!map.contains_key("p1"));
+        // Expired peers go first, all at once.
+        let late = at(500) + PEER_TTL; // p0 and "new" are still fresh
+        assert!(remember_peer(&mut map, "late", seen("x", late)));
+        assert_eq!(map.len(), 3, "{:?}", map.keys().collect::<Vec<_>>());
     }
 
     #[test]

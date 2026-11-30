@@ -30,8 +30,11 @@ encrypted, during the transition (§7.1).
 | Max Noise message (v1) | 65 535 bytes (`u16` length); handshake messages ≤ 2 048 bytes |
 | Max JSON frame | 1 MiB (1 048 576 bytes) |
 | Max files per offer | 10 000 |
+| Max file size and max offer total (§3) | 2^53 − 1 bytes (9 007 199 254 740 991) |
+| Max sanitized file name (§4) | 200 UTF-8 bytes; extension kept when ≤ 20 bytes |
 | Announce interval | 5 s |
 | Peer expiry | 15 s without any message |
+| Max peers listed (§2 rule 7) | 256 (least recently heard dropped first) |
 | Direct connect timeout before callback (§6) | 3 s |
 | Callback window / re-send / connect timeout (§6) | 20 s / 2 s / 3 s |
 | Callback hello: whole-read deadline / max JSON frame (§6) | 3 s / 1 KiB (1 024 bytes) |
@@ -75,6 +78,10 @@ Rules:
    binds an ephemeral UDP port so unicast replies reach it, is never listed as a
    peer, and does not answer queries. It need not send `bye` (the Rust core does not:
    a desktop sender shares its `id` with the tray receiver, which a `bye` would remove).
+7. A node lists at most **256 peers**. When a datagram from an id that is not listed
+   arrives with the table full, expired peers are dropped first, then the peer heard least
+   recently, so a flood of made-up ids can neither grow memory nor push out a device that
+   keeps announcing for long (it is heard again within 5 s).
 
 ### 2.1 Unicast sweep (nodes without multicast)
 
@@ -130,6 +137,13 @@ receiver → sender   JSON frame: Result
  "files":[{"name":"foto.jpg","size":2048}]}
 ```
 
+`size` is a JSON integer (no fraction, no exponent) from 0 to 2^53 − 1, and the sum of all
+`size` values of an offer is at most 2^53 − 1 (9 007 199 254 740 991 bytes, the largest
+integer every JSON implementation reads exactly; 8 PiB). The receiver checks the sum without
+overflow (a 64-bit sum of two 2^63 sizes would wrap to 0 and be shown as "0 B"): a larger size
+or total is `invalid_offer`, checked after the file count (`too_many_files` wins), before
+anyone is asked. Test cases: `offer_sizes` in `docs/test-vectors.json`.
+
 **Decision**: `{"accept":true}` or `{"accept":false,"reason":"declined"}`.
 Reasons: `declined`, `busy`, `invalid_offer`, `too_many_files`.
 
@@ -147,16 +161,31 @@ test cases in `docs/test-vectors.json`):
 2. Remove control characters (U+0000–U+001F, U+007F).
 3. Replace each of `< > : " | ? *` with `_`.
 4. Trim spaces and dots at both ends.
-5. If empty, `.` or `..` → the offer is invalid (`invalid_offer`).
-6. If the stem (before the first `.`) is a Windows reserved name
-   (`CON PRN AUX NUL COM1-9 LPT1-9`, case-insensitive) → prefix `_`.
-7. Truncate to 200 characters, keeping the extension (text after the last `.`) when
-   it is ≤ 20 characters.
+5. If empty (this covers `.` and `..`) → the offer is invalid (`invalid_offer`). A name that
+   is not valid Unicode (a lone UTF-16 surrogate from a `\uD800` escape) is invalid too.
+6. **Fit**: if the name is longer than **200 UTF-8 bytes**, truncate it: when it has an
+   extension (the text after the last `.`, that dot not first) of at most 20 UTF-8 bytes,
+   cut the stem before that dot to the longest prefix of whole code points that leaves
+   stem + `.` + extension ≤ 200 bytes; otherwise cut the whole name to the longest prefix of
+   whole code points ≤ 200 bytes. A code point is never split. Then trim spaces and dots at
+   both ends again (a cut can leave them at the end).
+7. If the stem (the text before the first `.`, trailing spaces ignored) is a Windows
+   reserved name — `CON PRN AUX NUL CONIN$ CONOUT$ COM1`–`COM9 COM¹ COM² COM³ LPT1`–`LPT9
+   LPT¹ LPT² LPT³`, compared case-insensitively for ASCII letters only — prefix `_` and apply
+   step 6 again (the prefix may add the 201st byte; the stem then starts with `_`, so this
+   step never repeats). Checked after step 6 because a cut can expose a reserved stem
+   (`CON` + 300 spaces + `x` → `_CON`).
 
-Content is written to a temporary `.hoppy-part` file and renamed only after the hash
-matches. Name clashes become `name (1).ext`, `name (2).ext`, …. Publishing never replaces an
-existing file, even when two transfers of the same name finish at once (each takes its name
-with an exclusive operation, e.g. a hard link, not "exists? then rename").
+Why bytes: ext4 and APFS limit a name to 255 bytes and NTFS to 255 UTF-16 units; 200 UTF-8
+bytes are at most 200 UTF-16 units, and the longest name Hoppy ever creates — a clash
+candidate of the part file, `name (4294967295).hoppy-part` — stays ≤ 224 bytes / units.
+(Counting characters let 200 Japanese characters become 600 bytes: `ENAMETOOLONG`.)
+
+Content is written to a temporary `name.hoppy-part` file and renamed only after the hash
+matches. Name clashes become `name (1).ext`, `name (2).ext`, … (for the part file
+`name (1).hoppy-part`, …). Publishing never replaces an existing file, even when two
+transfers of the same name finish at once (each takes its name with an exclusive operation,
+e.g. a hard link, not "exists? then rename").
 
 ## 5. Byte-level example
 

@@ -16,12 +16,49 @@
     {"input": "nul.txt", "output": "_nul.txt"},
     {"input": "com1.tar.gz", "output": "_com1.tar.gz"},
     {"input": "console.txt", "output": "console.txt"},
-    {"input": "Relazione è già pronta 🐰.docx", "output": "Relazione è già pronta 🐰.docx"}
+    {"input": "Relazione è già pronta 🐰.docx", "output": "Relazione è già pronta 🐰.docx"},
+    {"input": "CON .txt", "output": "_CON .txt"},
+    {"input": "nul. .txt", "output": "_nul. .txt"},
+    {"input": "COM¹.txt", "output": "_COM¹.txt"},
+    {"input": "lpt³", "output": "_lpt³"},
+    {"input": "LPT².log", "output": "_LPT².log"},
+    {"input": "CONIN$", "output": "_CONIN$"},
+    {"input": "conout$.log", "output": "_conout$.log"},
+    {"input": "COM0.txt", "output": "COM0.txt"},
+    {"input": "conın$.txt", "output": "conın$.txt"},
+    {"input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"input": "CON                                                                                                                                                                                                                                                                                                            x", "output": "_CON"},
+    {"input": "CON.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "output": "_CON.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"input": "日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日.txt", "output": "日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日.txt"},
+    {"input": "日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日", "output": "日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日日"},
+    {"input": "🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰.png", "output": "🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰.png"},
+    {"input": "🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰", "output": "🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰🐰"},
+    {"input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.日本語日本語日", "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.日本語日本語ab", "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.日本語日本語ab"},
+    {"input": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxéééééééééé", "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
   ],
   "offer_example": {
     "files_content_utf8": {"a.txt": "hello"},
     "offer_json": "{\"sender\":{\"id\":\"00000000-0000-4000-8000-000000000000\",\"name\":\"Test\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a.txt\",\"size\":5}]}",
     "sha256_hex": {"a.txt": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}
+  },
+  "offer_sizes": {
+    "_comment": "Spec §3: every file size and the offer total are integers ≤ max_bytes (2^53 − 1), else invalid_offer (checked after too_many_files). Same result in v0 and v1 sessions; reason null = valid.",
+    "max_bytes": 9007199254740991,
+    "cases": [
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":0}]}", "reason": null},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":9007199254740991}]}", "reason": null},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":9007199254740992}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":4503599627370496},{\"name\":\"b\",\"size\":4503599627370495}]}", "reason": null},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":4503599627370496},{\"name\":\"b\",\"size\":4503599627370496}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":9223372036854775808},{\"name\":\"b\",\"size\":9223372036854775808}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":9223372036854775807},{\"name\":\"b\",\"size\":9223372036854775807},{\"name\":\"c\",\"size\":2}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":18446744073709551615}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":18446744073709551616}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":-1}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":1.5}]}", "reason": "invalid_offer"},
+      {"json": "{\"sender\":{\"id\":\"s\",\"name\":\"n\",\"platform\":\"linux\"},\"files\":[{\"name\":\"a\",\"size\":1e3}]}", "reason": "invalid_offer"}
+    ]
   },
   "callback_example": {
     "_comment": "Spec §6. datagram_json is the exact Rust/Kotlin encoding (compare parsed JSON elsewhere); hello_hex is the exact TCP bytes: HOPC 0x00 + u32 length + hello_json.",

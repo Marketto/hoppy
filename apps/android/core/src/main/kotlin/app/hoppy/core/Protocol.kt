@@ -37,6 +37,8 @@ object Protocol {
     /** Max JSON frame of the callback hello (spec §6); the real one is under 200 bytes. */
     const val MAX_CALLBACK_HELLO_FRAME = 1024
     const val MAX_FILES = 10_000
+    /** Largest file size and offer total in bytes (spec §3): 2^53 − 1. */
+    const val MAX_OFFER_BYTES = (1L shl 53) - 1
     const val HASH_LEN = 32
     const val CHUNK = 256 * 1024
 
@@ -156,7 +158,19 @@ data class Offer(
     val message: Message? = null,
     val channel: String? = null,
 ) {
+    /** Sum of the sizes; at most [Protocol.MAX_OFFER_BYTES] once [LinkRules.check] passed. */
     val totalSize: Long get() = files.sumOf { it.size }
+
+    /** Spec §3: every size and the total are at most [Protocol.MAX_OFFER_BYTES] (no overflow). */
+    val sizesFit: Boolean
+        get() {
+            var total = 0L
+            for (f in files) {
+                if (f.size < 0 || f.size > Protocol.MAX_OFFER_BYTES - total) return false
+                total += f.size
+            }
+            return true
+        }
 
     fun toMap(): Map<String, Any?> = linkedMapOf<String, Any?>(
         "sender" to sender.toMap(),
@@ -175,7 +189,8 @@ data class Offer(
             val files = m["files"] as? List<*> ?: throw ProtocolException("missing files")
             val entries = files.map {
                 val f = it as? Map<String, Any?> ?: throw ProtocolException("bad file entry")
-                val size = f.long("size")
+                // Integers only: 1.5 or 1e3 (Double here) are refused like Rust and Python do.
+                val size = f["size"] as? Long ?: throw ProtocolException("size is not an integer")
                 if (size < 0) throw ProtocolException("negative size")
                 FileEntry(f.str("name"), size)
             }

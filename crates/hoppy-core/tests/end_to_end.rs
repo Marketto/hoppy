@@ -372,6 +372,34 @@ fn invalid_names_reject_the_offer() {
     assert!(server.join().unwrap());
 }
 
+/// Spec §3: sizes that wrap a 64-bit total (two files of 2^63 bytes "add up" to 0) are
+/// refused before anyone is asked.
+#[test]
+fn oversized_offer_is_invalid() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().to_path_buf();
+    let rec = Arc::new(Recorder::new(true));
+    let rec2 = rec.clone();
+    let server = thread::spawn(move || {
+        let (stream, from) = listener.accept().unwrap();
+        receive_one(stream, from, &dir, &local("rx", "R"), rec2.as_ref()).is_none()
+    });
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let file = |name: &str| FileEntry {
+        name: name.into(),
+        size: 1 << 63,
+    };
+    let offer = Offer::files(device("e", "E"), vec![file("a.bin"), file("b.bin")]);
+    protocol::write_json(&mut s, &offer).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("invalid_offer"));
+    assert!(server.join().unwrap());
+    assert!(rec.sessions.lock().unwrap().is_empty(), "nobody was asked");
+}
+
 #[test]
 fn discovery_finds_peer_over_unicast_seed() {
     let mut a_cfg = DiscoveryConfig::new(device("node-a", "Alpha"), 1111);
@@ -395,6 +423,42 @@ fn discovery_finds_peer_over_unicast_seed() {
     drop(b); // sends bye
     thread::sleep(Duration::from_millis(300));
     assert!(a.peers().is_empty());
+}
+
+/// Spec §2 rule 7: a flood of made-up ids lists at most `MAX_PEERS` devices, the most
+/// recently heard ones.
+#[test]
+fn discovery_peer_flood_is_capped() {
+    let a = loopback_discovery(device("node-a", "Alpha"), 1111, None);
+    let flood = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = SocketAddr::from(([127, 0, 0, 1], a.local_port()));
+    let total = hoppy_core::discovery::MAX_PEERS + 44;
+    for i in 0..total {
+        let m = DiscoveryMessage::new(MessageKind::Announce, &device(&format!("fake-{i}"), "F"), 9);
+        flood.send_to(&m.encode(), to).unwrap();
+        if i % 32 == 31 {
+            thread::sleep(Duration::from_millis(5)); // stay under the socket buffer
+        }
+    }
+    let last = format!("fake-{}", total - 1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !a.peers().iter().any(|p| p.device.id == last) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let peers = a.peers();
+    assert!(
+        peers.iter().any(|p| p.device.id == last),
+        "newest peer listed"
+    );
+    assert!(
+        peers.len() <= hoppy_core::discovery::MAX_PEERS,
+        "{}",
+        peers.len()
+    );
+    assert!(
+        !peers.iter().any(|p| p.device.id == "fake-0"),
+        "oldest peer dropped"
+    );
 }
 
 /// Spec §2.1: a node that cannot use multicast (iOS without the entitlement) finds a

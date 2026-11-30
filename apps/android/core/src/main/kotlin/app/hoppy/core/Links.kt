@@ -265,6 +265,7 @@ object LinkRules {
             message != null -> if (!empty) "invalid_offer" else null
             empty -> "invalid_offer"
             offer.files.size > Protocol.MAX_FILES -> "too_many_files"
+            !offer.sizesFit -> "invalid_offer" // spec §3, after the file count (like Rust)
             else -> null
         }
     }

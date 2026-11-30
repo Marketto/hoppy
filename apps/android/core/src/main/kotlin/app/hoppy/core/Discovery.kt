@@ -260,7 +260,8 @@ class DiscoveryNode(
                     if (msg.port != 0) {
                         val isNew = !peers.containsKey(msg.device.id)
                         val peer = Peer(msg.device, packet.address, msg.port, msg.crypto ?: 0, msg.links)
-                        val old = peers.put(msg.device.id, peer to System.currentTimeMillis())
+                        val old = remember(peers, msg.device.id, peer, System.currentTimeMillis())
+                        if (udpSources.size > MAX_PEERS) udpSources.keys.retainAll(peers.keys)
                         if (isNew || old?.first != peer) notifyListeners()
                     }
                     if (msg.type == DiscoveryMessage.QUERY && transferPort != 0) {
@@ -316,6 +317,23 @@ class DiscoveryNode(
     companion object {
         const val ANNOUNCE_INTERVAL_MS = 5_000L
         const val PEER_TTL_MS = 15_000L
+        /** Most peers listed at once (spec §2 rule 7); same value in Rust and Python. */
+        const val MAX_PEERS = 256
+
+        /**
+         * Records [value] as peer [id] heard at [now]; returns the previous entry. At [MAX_PEERS]
+         * a new id first drops the expired peers, then the one heard least recently (spec §2 rule 7).
+         */
+        internal fun <V> remember(map: MutableMap<String, Pair<V, Long>>, id: String, value: V, now: Long): Pair<V, Long>? {
+            if (!map.containsKey(id) && map.size >= MAX_PEERS) {
+                map.entries.removeIf { now - it.value.second > PEER_TTL_MS }
+                while (map.size >= MAX_PEERS) {
+                    val oldest = map.entries.minByOrNull { it.value.second }?.key ?: break
+                    map.remove(oldest)
+                }
+            }
+            return map.put(id, value to now)
+        }
         /** Spec §6 timings; same values in Rust and Python. */
         const val CALLBACK_WINDOW_MS = 20_000L
         const val CALLBACK_RESEND_MS = 2_000L

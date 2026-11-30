@@ -27,6 +27,9 @@ pub const MAX_JSON_FRAME: u32 = 1 << 20;
 /// Max JSON frame of the callback hello (spec §6); the real one is under 200 bytes.
 pub const MAX_CALLBACK_HELLO_FRAME: u32 = 1024;
 pub const MAX_FILES: usize = 10_000;
+/// Largest file size and largest offer total in bytes (spec §3): 2^53 − 1, the largest
+/// integer every JSON implementation reads exactly. Larger offers are `invalid_offer`.
+pub const MAX_OFFER_BYTES: u64 = (1 << 53) - 1;
 pub const HASH_LEN: usize = 32;
 /// Callback token: 128 random bits as 32 lowercase hex characters (spec §6).
 pub const TOKEN_HEX_LEN: usize = 32;
@@ -103,13 +106,27 @@ impl Offer {
         }
     }
 
+    /// Sum of the file sizes (saturating; at most [`MAX_OFFER_BYTES`] once validated).
     pub fn total_size(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files
+            .iter()
+            .fold(0u64, |total, f| total.saturating_add(f.size))
+    }
+
+    /// Spec §3: every size and the total are at most [`MAX_OFFER_BYTES`].
+    pub fn sizes_fit(&self) -> bool {
+        self.files
+            .iter()
+            .try_fold(0u64, |total, f| {
+                total.checked_add(f.size).filter(|&t| t <= MAX_OFFER_BYTES)
+            })
+            .is_some()
     }
 
     /// Shape rules of spec §3 and §8.2, before any file name is looked at. `encrypted`:
     /// the offer arrived in a v1 session (a v0 session never carries `link`/`message`).
-    /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`).
+    /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`; sizes
+    /// over [`MAX_OFFER_BYTES`] are checked after the file count).
     pub fn validate(&self, encrypted: bool) -> Result<(), &'static str> {
         const INVALID: &str = "invalid_offer";
         if !encrypted && (self.link.is_some() || self.message.is_some() || self.channel.is_some()) {
@@ -159,6 +176,9 @@ impl Offer {
         }
         if self.files.len() > MAX_FILES {
             return Err("too_many_files");
+        }
+        if !self.sizes_fit() {
+            return Err(INVALID);
         }
         Ok(())
     }
@@ -944,6 +964,39 @@ mod tests {
             r#"{"sender":{"id":"i","name":"n","platform":"p"},"files":[]}"#
         );
         assert_eq!(plain.validate(true), Err("invalid_offer"));
+    }
+
+    /// Spec §3 size limit (`offer_sizes` vectors): same answer in v0 and v1 sessions.
+    #[test]
+    fn offer_size_vectors() {
+        let v = &vectors()["offer_sizes"];
+        assert_eq!(v["max_bytes"].as_u64(), Some(MAX_OFFER_BYTES));
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let raw = case["json"].as_str().unwrap();
+            for encrypted in [false, true] {
+                let got = serde_json::from_str::<Offer>(raw)
+                    .map_err(|_| "invalid_offer")
+                    .and_then(|o| o.validate(encrypted));
+                assert_eq!(got.err(), case["reason"].as_str(), "{raw}");
+            }
+        }
+        // The file count is checked first; the total saturates instead of wrapping.
+        let huge = FileEntry {
+            name: "a".into(),
+            size: u64::MAX,
+        };
+        let sender = DeviceInfo {
+            id: "i".into(),
+            name: "n".into(),
+            platform: "p".into(),
+        };
+        let many = Offer::files(sender.clone(), vec![huge.clone(); MAX_FILES + 1]);
+        assert_eq!(many.validate(false), Err("too_many_files"));
+        let two = Offer::files(sender, vec![huge.clone(), huge]);
+        assert_eq!(two.total_size(), u64::MAX);
+        assert_eq!(two.validate(false), Err("invalid_offer"));
     }
 
     #[test]

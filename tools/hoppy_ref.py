@@ -75,6 +75,7 @@ TRANSFER_PORT = 47471
 MCAST = "239.255.72.80"
 MAX_FRAME = 1 << 20
 MAX_FILES = 10_000
+MAX_PEERS = 256  # spec §2 rule 7: peers listed at once, least recently heard dropped first
 CHUNK = 256 * 1024
 # Callback (spec §6); same values as Rust/Kotlin.
 DIRECT_CONNECT_TIMEOUT = 3.0
@@ -87,7 +88,12 @@ MAX_CALLBACKS_PER_MINUTE = 10  # per source IP
 MAX_CALLBACKS_PER_MINUTE_TOTAL = 30
 TOKEN_MEMORY = 120.0
 ROOT = Path(__file__).resolve().parent.parent
-RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+# Spec §4 step 7: Windows device names (superscript ¹ ² ³ too), compared ASCII case-insensitively.
+RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            *(f"{d}{i}" for d in ("COM", "LPT") for i in (*"123456789", "\u00b9", "\u00b2", "\u00b3"))}
+MAX_NAME_BYTES = 200  # spec §4: sanitized names, in UTF-8 bytes
+MAX_EXT_BYTES = 20
+MAX_OFFER_BYTES = (1 << 53) - 1  # spec §3: largest file size and offer total
 
 
 # ---------------------------------------------------------------- framing
@@ -800,7 +806,10 @@ def offer_shape(offer, encrypted: bool) -> str | None:
         return None if not files and MIN_MESSAGE_BYTES <= n <= MAX_MESSAGE_BYTES else bad
     if not files:
         return bad
-    return "too_many_files" if len(files) > MAX_FILES else None
+    if len(files) > MAX_FILES:
+        return "too_many_files"
+    # Spec §3: every size and the total ≤ 2^53 − 1 (Rust's u64 sum wraps, Kotlin's Long overflows).
+    return None if sum(f["size"] for f in files) <= MAX_OFFER_BYTES else bad
 
 
 def message_kind(message: dict) -> str:
@@ -985,22 +994,42 @@ def describe(info: dict) -> str:
 
 
 # ---------------------------------------------------------------- names (spec §4)
+def _ascii_upper(s: str) -> str:
+    return "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in s)
+
+
+def _prefix_bytes(s: str, limit: int) -> str:
+    """Longest prefix of at most `limit` UTF-8 bytes that does not split a code point."""
+    return s.encode()[:limit].decode(errors="ignore")
+
+
+def _truncate(name: str) -> str:
+    if len(name.encode()) <= MAX_NAME_BYTES:
+        return name
+    dot = name.rfind(".")
+    if dot > 0 and len(name[dot + 1:].encode()) <= MAX_EXT_BYTES:
+        ext = name[dot:]
+        return _prefix_bytes(name[:dot], MAX_NAME_BYTES - len(ext.encode())) + ext
+    return _prefix_bytes(name, MAX_NAME_BYTES)
+
+
+def _fit(name: str) -> str:
+    """Spec §4 steps 4 and 6: trim, truncate to 200 bytes, trim again."""
+    return _truncate(name.strip(" .")).strip(" .")
+
+
 def sanitize(raw: str) -> str | None:
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
+        return None  # a lone surrogate is not UTF-8 (Rust refuses the whole JSON)
     last = raw.replace("\\", "/").split("/")[-1]
     cleaned = "".join(c for c in last if not (ord(c) <= 0x1F or ord(c) == 0x7F))
     cleaned = "".join("_" if c in '<>:"|?*' else c for c in cleaned)
-    trimmed = cleaned.strip(" .")
-    if not trimmed:
+    if not cleaned.strip(" ."):
         return None
-    if trimmed.split(".")[0].upper() in RESERVED:
-        trimmed = "_" + trimmed
-    if len(trimmed) <= 200:
-        return trimmed
-    dot = trimmed.rfind(".")
-    if dot > 0 and len(trimmed) - dot - 1 <= 20:
-        ext = trimmed[dot:]
-        return trimmed[:dot][: 200 - len(ext)] + ext
-    return trimmed[:200]
+    name = _fit(cleaned)
+    if _ascii_upper(name.split(".")[0].rstrip(" ")) in RESERVED:
+        name = _fit("_" + name)  # the prefix may add the 201st byte; the stem keeps its `_`
+    return name
 
 
 def candidate_paths(directory: Path, name: str):
@@ -1618,8 +1647,17 @@ def peers(wait: float, seeds: list[str]) -> dict:
             continue
         m = decode(data)
         if m and m["type"] in ("announce", "query") and m["port"]:
-            found[m["id"]] = {**m, "ip": addr[0]}
+            remember_peer(found, m["id"], {**m, "ip": addr[0]})
     return found
+
+
+def remember_peer(table: dict, peer_id: str, entry: dict) -> None:
+    """Spec §2 rule 7: at most MAX_PEERS; the dict order is the order heard, so a new id
+    evicts the peer heard least recently (this short-lived listing has no expiry)."""
+    table.pop(peer_id, None)
+    while len(table) >= MAX_PEERS:
+        del table[next(iter(table))]
+    table[peer_id] = entry
 
 
 # ---------------------------------------------------------------- selftest
@@ -1631,6 +1669,37 @@ def selftest() -> int:
         if got != case["output"]:
             bad += 1
             print(f"FAIL sanitize({case['input']!r}) = {got!r}, want {case['output']!r}")
+    # Spec §4: lone surrogates are not names; every result (+ part suffix + clash counter)
+    # fits 255 bytes and 255 UTF-16 units.
+    if sanitize("a\ud800.txt") is not None:
+        bad += 1
+        print("FAIL sanitize accepted a lone surrogate")
+    for unit in ("a", "è", "日", "🐰", "👩‍💻"):
+        for ext in ("", ".txt", ".日本語", ".🐰🐰🐰🐰🐰"):
+            out = sanitize(unit * 400 + ext) or ""
+            worst = out + " (4294967295).hoppy-part"
+            if not out or len(out.encode()) > MAX_NAME_BYTES or len(worst.encode()) > 255 \
+                    or len(worst.encode("utf-16-le")) // 2 > 255:
+                bad += 1
+                print(f"FAIL sanitize length for {unit!r}{ext!r}: {len(out.encode())} bytes")
+    table: dict = {}
+    for i in range(MAX_PEERS + 3):  # 3 too many: p1, p2, p3 go
+        remember_peer(table, f"p{i}", {})
+        if i == 5:
+            remember_peer(table, "p0", {})  # heard again: now newer than p1…p5
+    if len(table) != MAX_PEERS or "p0" not in table or "p3" in table or "p4" not in table:
+        bad += 1
+        print("FAIL peer table cap")
+    sizes = vectors["offer_sizes"]
+    if sizes["max_bytes"] != MAX_OFFER_BYTES:
+        bad += 1
+        print("FAIL offer_sizes max_bytes")
+    for case in sizes["cases"]:
+        for encrypted in (False, True):
+            got = offer_shape(json.loads(case["json"]), encrypted)
+            if got != case["reason"]:
+                bad += 1
+                print(f"FAIL offer size {case['json'][-60:]} encrypted={encrypted}: {got}, want {case['reason']}")
     ex = vectors["offer_example"]
     for name, content in ex["files_content_utf8"].items():
         if hashlib.sha256(content.encode()).hexdigest() != ex["sha256_hex"][name]:

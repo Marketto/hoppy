@@ -39,8 +39,56 @@ class CoreTest {
     @Test
     fun longNamesKeepExtension() {
         val out = FileNames.sanitize("🐰".repeat(300) + ".jpeg")!!
-        assertEquals(200, out.codePointCount(0, out.length))
+        assertEquals(197, out.toByteArray(Charsets.UTF_8).size) // 48 rabbits (4 bytes each) + ".jpeg"
         assertTrue(out.endsWith(".jpeg"))
+    }
+
+    /** Spec §4: the name, `.hoppy-part` and a clash counter fit 255 bytes and 255 UTF-16 units. */
+    @Test
+    fun namesFitEveryFilesystem() {
+        for (unit in listOf("a", "è", "日", "🐰", "👩\u200D💻")) {
+            for (ext in listOf("", ".txt", ".日本語", ".🐰🐰🐰🐰🐰")) {
+                val out = FileNames.sanitize(unit.repeat(400) + ext)!!
+                assertTrue(out.toByteArray(Charsets.UTF_8).size <= FileNames.MAX_NAME_BYTES, out)
+                val worst = "$out (4294967295).hoppy-part"
+                assertTrue(worst.toByteArray(Charsets.UTF_8).size <= 255 && worst.length <= 255, worst)
+            }
+        }
+        assertNull(FileNames.sanitize("a\uD800.txt"), "lone surrogate")
+        assertEquals("a🐰.txt", FileNames.sanitize("a🐰.txt"))
+    }
+
+    /** Spec §3: sizes over 2^53 − 1 (each or in total) are invalid_offer, in v0 and v1 alike. */
+    @Test
+    fun offerSizesMatchSharedVectors() {
+        @Suppress("UNCHECKED_CAST")
+        val v = vectors()["offer_sizes"] as Map<String, Any?>
+        assertEquals(Protocol.MAX_OFFER_BYTES, v["max_bytes"])
+        @Suppress("UNCHECKED_CAST")
+        val cases = v["cases"] as List<Map<String, Any?>>
+        assertTrue(cases.size >= 10)
+        for (c in cases) {
+            for (encrypted in listOf(false, true)) {
+                val m = Json.decodeObject(c["json"] as String)
+                assertEquals(c["reason"] as String?, LinkRules.checkJson(m, encrypted), "${c["json"]} encrypted=$encrypted")
+            }
+        }
+        val huge = FileEntry("a", Long.MAX_VALUE)
+        assertEquals("too_many_files", LinkRules.check(Offer(me, List(Protocol.MAX_FILES + 1) { huge }), encrypted = false))
+        assertEquals("invalid_offer", LinkRules.check(Offer(me, listOf(huge, huge)), encrypted = false))
+    }
+
+    /** Spec §2 rule 7: at most MAX_PEERS; a new id evicts the least recently heard peer. */
+    @Test
+    fun peerTableIsCapped() {
+        val map = HashMap<String, Pair<String, Long>>()
+        for (i in 0 until DiscoveryNode.MAX_PEERS) assertNull(DiscoveryNode.remember(map, "p$i", "x", i.toLong()))
+        assertEquals("x" to 0L, DiscoveryNode.remember(map, "p0", "x", 1000)) // refreshed: p1 is now the oldest
+        assertNull(DiscoveryNode.remember(map, "new", "x", 1001))
+        assertEquals(DiscoveryNode.MAX_PEERS, map.size)
+        assertTrue("p0" in map && "new" in map && "p1" !in map)
+        DiscoveryNode.remember(map, "late", "x", 500 + DiscoveryNode.PEER_TTL_MS + 1) // all but p0 and new expired
+        assertEquals(setOf("p0", "new", "late"), map.keys)
     }
 
     @Test
