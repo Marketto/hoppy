@@ -156,7 +156,7 @@ class LinksTest {
         val msg = DiscoveryMessage.decode(text.toByteArray())
         assertNotNull(msg)
         assertEquals(DiscoveryMessage.CALLBACK, msg.type)
-        assertEquals(1, msg.links)
+        assertEquals(LinkRules.LINKS_VERSION, msg.links)
         assertEquals(1, msg.crypto)
         assertEquals(text, String(msg.encode()))
     }
