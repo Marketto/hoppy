@@ -762,7 +762,6 @@ pub mod win {
         r as isize > 32
     }
 
-    /// A process started through UAC; its handle is closed on drop.
     /// See [`super::process_alive`].
     pub fn process_alive(pid: u32) -> bool {
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, STILL_ACTIVE};
@@ -785,6 +784,7 @@ pub mod win {
         }
     }
 
+    /// A process started through UAC; its handle is closed on drop.
     pub struct Elevated(usize);
 
     impl Elevated {

@@ -478,7 +478,7 @@ fn call_tool(api: &dyn ControlApi, name: &str, args: &Value) -> Result<(String, 
                         "from_id": safe_id(m["from_id"].as_str().unwrap_or("")),
                         "link_id": opt_id(&m["link_id"]),
                         "kind": safe_kind(m["kind"].as_str().unwrap_or("")),
-                        "untrusted_text": m["text"],
+                        "untrusted_text": clean_text(m["text"].as_str().unwrap_or("")),
                     })
                 })
                 .collect();
