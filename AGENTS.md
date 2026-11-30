@@ -38,6 +38,7 @@ touches bytes on the wire or files written to disk.
 ```
 crates/hoppy-core/     Rust library: protocol.rs, discovery.rs, transfer.rs, sanitize.rs, crypto.rs/session.rs (v1 Noise), trust.rs (TOFU)
 crates/hoppy-cli/      `hoppy` CLI (send / receive / peers / install) + `hoppyw` tray/Send GUI (Windows + Linux + macOS; themed send window in src/sendui/, ADR 0011)
+                       + links/messages control channel (src/control.rs; `hoppy link|msg`) and the MCP server `hoppy mcp` (src/mcp.rs, src/claude_setup.rs; ADR 0012)
 crates/hoppy-ffi/      C ABI over hoppy-core (staticlib → HoppyFFI.xcframework) for the iOS app
 apps/android/core/     Pure-JVM Kotlin: same protocol for Android (unit + interop tested)
 apps/android/app/      Android UI shell: share target, receive service, themes

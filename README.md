@@ -118,6 +118,13 @@ cargo run -p hoppy -- receive            # su un dispositivo
 cargo run -p hoppy -- send foto.jpg      # sull'altro: scegli il destinatario dalla lista
 ```
 
+**Collegamenti e Claude Code** — con Hoppy aperto su due PC puoi aprire un collegamento
+(`hoppy link open "PC-Ufficio"`, confermato su entrambi), poi inviare file e messaggi senza
+conferme (`hoppy send --link`, `hoppy msg send`, `hoppy msg recv`). `hoppy mcp --install` aggiunge
+Hoppy a Claude Code: Claude può aprire collegamenti (sempre con il tuo consenso), inviare file e
+passare prompt alla sessione sull'altro PC. Dettagli:
+[`docs/platforms/desktop-links-mcp.md`](docs/platforms/desktop-links-mcp.md).
+
 ## Per chi sviluppa (umani e agenti AI)
 
 - Agenti AI: partire da [`AGENTS.md`](AGENTS.md) (router dei compiti → skill → verifica).

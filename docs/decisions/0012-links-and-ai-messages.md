@@ -47,6 +47,18 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
    run MCP. iOS advertises `links` once its FFI exposes them; until then it is simply a peer
    without the capability.
 
+### Desktop implementation notes (points 4–5)
+- `crates/hoppy-cli/src/control.rs`: `control.json` also carries `pid`; each request names who
+  asked (`requested_by`: `cli`, `ai`, `tray`). A `link_open` through the channel always asks the
+  local user first, whoever asked. An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use
+  a link opened with `ai: off` at all (files or messages), refused locally; it may still send
+  without a link, which asks the other user as usual. Wrong token → connection closed; requests
+  ≤ 1 MiB; loopback only. How-to: `docs/platforms/desktop-links-mcp.md`.
+- `hoppy mcp --install` (`crates/hoppy-cli/src/claude_setup.rs`) runs
+  `claude mcp add --scope user hoppy -- <hoppy CLI> mcp`, replacing an older entry.
+- The hidden consent bypasses used by automated tests (`hoppy receive --accept-links`,
+  `--accept-messages`, `--accept-control-links`) are refused unless `HOPPY_TEST=1`.
+
 ## Consequences
 - A transfer on an open link is silent: the tray still notifies, and the link is always visible
   with a Close action. A stolen phone with an open link can push files until the link ends;

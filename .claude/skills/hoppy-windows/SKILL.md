@@ -39,6 +39,19 @@ PoC UX (no console windows):
   [--restart-explorer]`, `log [--lines N]`, `firewall [--fix|--remove]` (these three run
   before `config::load_or_create`; for `firewall` the elevated copy may be another user). The CLI itself never plays sound. Kept intact for scripts, tests, Linux/macOS, and as a
   fallback (`send --pause` when `hoppyw.exe` is missing).
+- `crates/hoppy-cli/src/control.rs` — local control channel of the running receiver (ADR 0012
+  §4): `127.0.0.1:0` + `control.json` (port, token, pid; 0600 / user-only folder) next to
+  `device.json`; JSON lines; `start_for(discovery, local_with_links, Arc<dyn ControlUi>)` returns
+  the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` must do the same
+  with a dialog `ControlUi` (module docs show the code). `Client` is used by `hoppy link
+  open|list|close|devices`, `hoppy msg send|recv`, `hoppy send --link` (all handled before
+  `config::load_or_create`). Link openings asked through it ALWAYS get a local question.
+- `crates/hoppy-cli/src/mcp.rs` — `hoppy mcp`: MCP server on stdio (JSON-RPC 2.0, tools
+  only) over the control client (`requested_by: "ai"`); stdout is JSON-RPC only.
+  `claude_setup.rs` — `hoppy mcp --install` / `register_with_claude_code()` runs
+  `claude mcp add --scope user hoppy -- <hoppy CLI next to this exe> mcp`. Hidden consent
+  bypasses of `hoppy receive` (`--accept-links`, `--accept-messages`, `--accept-control-links`)
+  need `HOPPY_TEST=1`. How-to: `docs/platforms/desktop-links-mcp.md`.
 - `crates/hoppy-cli/src/bin/hoppyw.rs` — GUI-subsystem binary; calls `hoppy::gui::run`
   (also on Linux: `.claude/skills/hoppy-linux/SKILL.md`, and macOS:
   `.claude/skills/hoppy-macos/SKILL.md`; elsewhere exits 1).

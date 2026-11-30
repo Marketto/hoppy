@@ -26,6 +26,7 @@ head -c 3000000 /dev/urandom > "$WORK/blob.bin"
 head -c 262144 /dev/urandom > "$WORK/small.bin"
 printf 'ciao' > "$WORK/nota 🐰.txt"
 export HOPPY_CONFIG_DIR="$WORK/cfg"
+export HOPPY_TEST=1  # honours the test-only consent bypasses (--accept-links, …)
 "$BIN" name "InteropRust" >/dev/null
 
 # On failure, the tail of every log of this run (CI shows the last lines as an annotation).

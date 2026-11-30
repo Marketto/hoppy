@@ -1,0 +1,263 @@
+//! The control channel (ADR 0012 §4) end to end: two receivers on loopback, each with links
+//! and a control server, driven through `control::Client` like `hoppy link|msg` and
+//! `hoppy mcp` do.
+
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hoppy::control::{self, Client, ControlGuard, ControlState, ControlUi};
+use hoppy_core::transfer::serve;
+use hoppy_core::{
+    DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message, Offer,
+    Peer, ReceiveHandler, SessionInfo,
+};
+use serde_json::{Value, json};
+
+/// The remote user's "yes" to link openings and to messages that ask.
+struct Yes;
+
+impl ReceiveHandler for Yes {
+    fn decide(&self, _: &Offer, _: SocketAddr, _: &SessionInfo) -> bool {
+        false
+    }
+    fn link_request(
+        &self,
+        _: SocketAddr,
+        _: &Offer,
+        _: &SessionInfo,
+        _: LinkDir,
+        _: LinkAi,
+    ) -> bool {
+        true
+    }
+    fn message_request(
+        &self,
+        _: SocketAddr,
+        _: &Offer,
+        _: &SessionInfo,
+        _: Option<&Link>,
+        _: &Message,
+    ) -> bool {
+        true
+    }
+}
+
+/// The local user's answer to "open a link?", and who asked.
+struct LocalUser {
+    answer: Mutex<bool>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl ControlUi for LocalUser {
+    fn confirm_ai_link(&self, d: &Peer, dir: LinkDir, ai: LinkAi, by: &str) -> bool {
+        self.asked.lock().unwrap().push(format!(
+            "{}/{}/{}/{by}",
+            d.device.name,
+            dir.as_str(),
+            ai.as_str()
+        ));
+        *self.answer.lock().unwrap()
+    }
+}
+
+struct Node {
+    client: Client,
+    user: Arc<LocalUser>,
+    files: tempfile::TempDir,
+    discovery: Arc<Discovery>,
+    _guard: ControlGuard,
+    _cfg: tempfile::TempDir,
+}
+
+/// A receiver with links + control channel; `seed`: the discovery port of another node.
+fn node(id: &str, name: &str, seed: Option<u16>) -> Node {
+    let me = DeviceInfo {
+        id: id.into(),
+        name: name.into(),
+        platform: "linux".into(),
+    };
+    let local = Local::ephemeral(me.clone()).with_links(Links::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = DiscoveryConfig::new(me, listener.local_addr().unwrap().port());
+    cfg.bind_port = 0;
+    cfg.use_multicast = false;
+    cfg.links = true;
+    cfg.seeds = seed
+        .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+        .into_iter()
+        .collect();
+    let discovery = Arc::new(Discovery::start(cfg).unwrap());
+    local.links().unwrap().table.watch(&discovery);
+    let files = tempfile::tempdir().unwrap();
+    let (out, l2) = (files.path().to_path_buf(), local.clone());
+    thread::spawn(move || serve(listener, out, l2, Arc::new(Yes)));
+    let user = Arc::new(LocalUser {
+        answer: Mutex::new(true),
+        asked: Mutex::new(Vec::new()),
+    });
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let file = cfg_dir.path().join(control::CONTROL_FILE);
+    let state = ControlState::new(discovery.clone(), local, user.clone()).unwrap();
+    let guard = control::serve_at(Arc::new(state), &file).unwrap();
+    Node {
+        client: Client::from_file(&file).unwrap(),
+        user,
+        files,
+        discovery,
+        _guard: guard,
+        _cfg: cfg_dir,
+    }
+}
+
+fn ai(mut v: Value) -> Value {
+    v["requested_by"] = json!("ai");
+    v
+}
+
+fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn control_channel_end_to_end() {
+    let a = node("id-a", "PC-A", None);
+    let b = node("id-b", "PC-B", Some(a.discovery.local_port()));
+    // B queries A at start; A learns B from it (nodes without multicast unicast to peers).
+    wait_for("both nodes to see each other", || {
+        a.discovery.peers().len() == 1 && b.discovery.peers().len() == 1
+    });
+
+    let devices = a.client.request(json!({"cmd": "devices"})).unwrap();
+    let d = &devices["devices"][0];
+    assert_eq!(
+        (d["name"].as_str(), d["links"].as_bool()),
+        (Some("PC-B"), Some(true))
+    );
+    assert_eq!(d["trust"], "new");
+
+    // The local user says no: nothing goes on the wire.
+    *a.user.answer.lock().unwrap() = false;
+    let e = a
+        .client
+        .request(ai(
+            json!({"cmd": "link_open", "device": "pc-b", "ai": "off"}),
+        ))
+        .unwrap_err();
+    assert!(e.to_string().contains("not allowed on this device"), "{e}");
+    assert!(
+        b.client.request(json!({"cmd": "links"})).unwrap()["links"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    *a.user.answer.lock().unwrap() = true;
+
+    // ai: off link — the AI may not use it; the CLI may send files on it.
+    let opened = a
+        .client
+        .request(ai(
+            json!({"cmd": "link_open", "device": "pc-b", "ai": "off"}),
+        ))
+        .unwrap();
+    let link_id = opened["link"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened["link"]["dir"], "both");
+    assert_eq!(
+        a.user.asked.lock().unwrap().last().unwrap(),
+        "PC-B/both/off/ai",
+        "the local user saw who asked"
+    );
+    let b_links = b.client.request(json!({"cmd": "links"})).unwrap();
+    assert_eq!(b_links["links"][0]["id"], link_id.as_str());
+    assert_eq!(b_links["links"][0]["opened_by_me"], false);
+
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("note.txt");
+    std::fs::write(&file, b"over the link").unwrap();
+    let send_files = json!({"cmd": "send_files", "to": "PC-B", "paths": [file.to_str().unwrap()]});
+    let e = a.client.request(ai(send_files.clone())).unwrap_err();
+    assert!(e.to_string().contains("ai: off"), "{e}");
+    let e = a
+        .client
+        .request(ai(
+            json!({"cmd": "send_message", "to": link_id, "text": "hi"}),
+        ))
+        .unwrap_err();
+    assert!(e.to_string().contains("ai: off"), "{e}");
+    let sent = a.client.request(send_files).unwrap();
+    assert_eq!(sent["via"], "link");
+    assert_eq!(
+        std::fs::read(b.files.path().join("note.txt")).unwrap(),
+        b"over the link"
+    );
+
+    // Reopen with ai: auto (replaces the old link): messages straight to B's inbox.
+    let opened = a
+        .client
+        .request(ai(
+            json!({"cmd": "link_open", "device": "id-b", "dir": "send", "ai": "auto"}),
+        ))
+        .unwrap();
+    let link_id = opened["link"]["id"].as_str().unwrap().to_string();
+    let waiter = {
+        let c = b.client.clone();
+        thread::spawn(move || c.request(json!({"cmd": "inbox", "after": 0, "wait_ms": 10_000})))
+    };
+    let sent = a
+        .client
+        .request(ai(json!({"cmd": "send_message", "to": "PC-B", "text": "run the tests\nplease", "kind": "prompt"})))
+        .unwrap();
+    assert_eq!(
+        (sent["via"].as_str(), sent["link_id"].as_str()),
+        (Some("link"), Some(link_id.as_str()))
+    );
+    let inbox = waiter.join().unwrap().unwrap();
+    let m = &inbox["messages"][0];
+    assert_eq!(m["text"], "run the tests\nplease");
+    assert_eq!(
+        (m["kind"].as_str(), m["from_name"].as_str()),
+        (Some("prompt"), Some("PC-A"))
+    );
+    assert_eq!(m["link_id"], link_id.as_str());
+
+    // dir send (from A): B may not send on it, so B's message goes as a normal offer
+    // (asked on A — A's handler says yes to messages).
+    let back = b
+        .client
+        .request(ai(
+            json!({"cmd": "send_message", "to": "PC-A", "text": "done"}),
+        ))
+        .unwrap();
+    assert_eq!(back["via"], "offer");
+    let got = a
+        .client
+        .request(json!({"cmd": "inbox", "after": 0}))
+        .unwrap();
+    assert_eq!(got["messages"][0]["text"], "done");
+    assert_eq!(got["messages"][0]["link_id"], Value::Null);
+    // Naming the link explicitly from the wrong side is an error.
+    let e = b
+        .client
+        .request(json!({"cmd": "send_message", "link": link_id, "text": "x"}))
+        .unwrap_err();
+    assert!(e.to_string().contains("only lets"), "{e}");
+
+    // Close by device name: gone on both sides.
+    let closed = a
+        .client
+        .request(json!({"cmd": "link_close", "id": "pc-b"}))
+        .unwrap();
+    assert_eq!(closed["peer_told"], true);
+    for n in [&a, &b] {
+        let links = n.client.request(json!({"cmd": "links"})).unwrap();
+        assert!(links["links"].as_array().unwrap().is_empty());
+    }
+    let status = a.client.request(json!({"cmd": "status"})).unwrap();
+    assert_eq!(status["device"]["name"], "PC-A");
+    assert_eq!(status["links"], 0);
+}

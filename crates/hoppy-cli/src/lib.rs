@@ -7,9 +7,14 @@
 //! one in `macos/` (AppKit FFI only in its `#[cfg(target_os = "macos")]` modules); `gui.rs`
 //! is safe, platform-neutral Rust on top of `platform::ui`. `verify.rs` describes the
 //! verification dialogs every backend draws; `unix/selfupdate.rs` installs a downloaded update
-//! on macOS and Linux (Windows runs the installer).
+//! on macOS and Linux (Windows runs the installer). `control.rs` is the running receiver's
+//! local control channel (links, messages; ADR 0012), used by the `hoppy link|msg` CLI and by
+//! `mcp.rs` (`hoppy mcp`, the MCP server for AI clients); `claude_setup.rs` registers it with
+//! Claude Code.
 
+pub mod claude_setup;
 pub mod config;
+pub mod control;
 pub mod diag;
 pub mod firewall;
 pub mod gui;
@@ -22,6 +27,7 @@ pub mod linux;
 /// Pure parts are compiled (and tested) on Linux too; the AppKit backend only on macOS.
 #[cfg(not(windows))]
 pub mod macos;
+pub mod mcp;
 pub mod platform;
 pub mod sendui;
 pub mod theme;
