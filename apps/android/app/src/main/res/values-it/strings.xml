@@ -173,6 +173,10 @@
     <string name="message_prompt_from">Prompt IA da %1$s</string>
     <string name="message_request_title">%1$s vuole inviarti un messaggio</string>
     <string name="message_untrusted">Testo da un altro dispositivo: controllalo prima di darlo a un\'IA.</string>
+    <string name="accept_always">Accetta sempre (fino alla chiusura)</string>
+    <string name="verify_tap_hint">Non ancora verificato: tocca qui per confrontare prima le 4 emoji.</string>
+    <string name="messages_allowed">%1$s\nMessaggi IA: automatici fino alla chiusura di Hoppy</string>
+    <string name="messages_allowed_stop_cd">Chiedi di nuovo prima dei messaggi di %1$s</string>
     <plurals name="messages_count">
         <item quantity="one">%1$d messaggio</item>
         <item quantity="other">%1$d messaggi</item>

@@ -25,6 +25,7 @@ import app.hoppy.core.LinkAi
 import app.hoppy.core.LinkDir
 import app.hoppy.core.Message
 import app.hoppy.core.Offer
+import app.hoppy.core.PeerKey
 import app.hoppy.core.Protocol
 import app.hoppy.core.ReceiveHandler
 import app.hoppy.core.SessionInfo
@@ -128,7 +129,7 @@ class ReceiveService : Service() {
         // TransferServer.handle aborts any partial file.
         sockets.forEach { runCatching { it.close() } }
         sockets.clear()
-        pending.values.forEach { it.complete(false) } // an open Accept prompt declines
+        pending.values.forEach { it.complete(Answer.DECLINE) } // an open Accept prompt declines
         Node.receivePort = 0
         Node.release()
         pool.shutdownNow()
@@ -207,15 +208,25 @@ class ReceiveService : Service() {
             auto = false
             val name = SafeText.label(offer.sender.name)
             val text = LinkUi.direction(this@ReceiveService, dir, name) + "\n" + LinkUi.ai(this@ReceiveService, ai)
-            return askOneAtATime { askUser(getString(R.string.link_request_title, name), text, session) }
+            return askOneAtATime { askUser(getString(R.string.link_request_title, name), text, session) != Answer.DECLINE }
         }
 
-        /** A message without a link, or on a link whose AI mode is "ask": shows the text. */
+        /**
+         * A message without a link, or on a link whose AI mode is "ask": shows the text, with
+         * Decline / Accept / *Always accept (until closed)*. "Always" (memory only, ends with
+         * the process): an ask link of this device becomes auto; without a link the device
+         * (id + key) goes on the message allowlist. Never offered in plaintext.
+         */
         override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean {
             auto = false
             val name = SafeText.label(offer.sender.name)
             val text = SafeText.messagePreview(message.text, 600) + "\n" + getString(R.string.message_untrusted)
-            return askOneAtATime { askUser(getString(R.string.message_request_title, name), text, session) }
+            val peer = session.peer?.takeIf { session.encrypted }
+            val answer = askOneAtATime(Answer.DECLINE) {
+                askUser(getString(R.string.message_request_title, name), text, session, offerAlways = peer != null)
+            }
+            if (answer == Answer.ALWAYS && peer != null) alwaysAcceptMessages(peer, link)
+            return answer != Answer.DECLINE
         }
 
         /** Files on a link: accepted without asking (protocol §8.3), notified when done as usual. */
@@ -340,12 +351,29 @@ class ReceiveService : Service() {
     }
 
     /** One prompt at a time: an offer arriving while another awaits a decision is declined. */
-    private fun askOneAtATime(ask: () -> Boolean): Boolean {
-        if (!deciding.compareAndSet(false, true)) return false
+    private fun askOneAtATime(ask: () -> Boolean): Boolean = askOneAtATime(false, ask)
+
+    private fun <T> askOneAtATime(busy: T, ask: () -> T): T {
+        if (!deciding.compareAndSet(false, true)) return busy
         try {
             return ask()
         } finally {
             deciding.set(false)
+        }
+    }
+
+    /**
+     * "Always accept (until closed)" on a message question (ADR 0012), in memory only: an
+     * `ask` link of [peer] becomes `auto` here (nothing goes on the wire); a message without a
+     * link puts [peer] (id + key) on `Security.links.messageAllow` and also raises its `ask` link, if
+     * any. Links with AI off stay off. A different key never matches (core).
+     */
+    private fun alwaysAcceptMessages(peer: PeerKey, link: Link?) {
+        val links = Security.links
+        if (link == null) links.messageAllow.allow(peer)
+        val mine = link ?: links.forPeer(peer.id)
+        if (mine != null && mine.ai == LinkAi.ASK && mine.peerFingerprint == peer.fingerprint) {
+            links.setAi(mine.id, LinkAi.AUTO)
         }
     }
 
@@ -357,7 +385,7 @@ class ReceiveService : Service() {
             R.plurals.incoming_title, offer.files.size, SafeText.label(offer.sender.name), offer.files.size,
             Format.size(offer.totalSize),
         )
-        return askUser(title, names, session)
+        return askUser(title, names, session) != Answer.DECLINE
     }
 
     /**
@@ -394,26 +422,31 @@ class ReceiveService : Service() {
     /**
      * Shows [title] + the session line + [detail] with Accept/Decline (+ "Verify" for an
      * unverified encrypted sender, which opens the code full screen) and blocks this
-     * connection's thread for up to 60 s (then: decline).
+     * connection's thread for up to 60 s (then: decline). [offerAlways] (messages only) adds
+     * *Always accept (until closed)*; notifications show at most 3 buttons, so then "Verify"
+     * moves to a tap on the notification (with a hint line).
      */
-    private fun askUser(title: String, detail: String, session: SessionInfo): Boolean {
-        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return false
+    private fun askUser(title: String, detail: String, session: SessionInfo, offerAlways: Boolean = false): Answer {
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return Answer.DECLINE
         val id = nextId.incrementAndGet()
-        val future = CompletableFuture<Boolean>()
+        val future = CompletableFuture<Answer>()
         pending[id] = future
-        fun action(accept: Boolean) = PendingIntent.getBroadcast(
-            this, id * 2 + if (accept) 1 else 0,
+        fun action(accept: Boolean, always: Boolean = false) = PendingIntent.getBroadcast(
+            this, id * 4 + when { always -> 2; accept -> 1; else -> 0 },
             Intent(this, DecisionReceiver::class.java)
                 .putExtra(DecisionReceiver.EXTRA_ID, id)
-                .putExtra(DecisionReceiver.EXTRA_ACCEPT, accept),
+                .putExtra(DecisionReceiver.EXTRA_ACCEPT, accept)
+                .putExtra(DecisionReceiver.EXTRA_ALWAYS, always),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val canVerify = session.encrypted && session.sas != null && session.peer != null &&
             (session.trust == TrustState.NEW || session.trust == TrustState.KNOWN)
         val postedAt = System.currentTimeMillis()
         fun show(verifiedNow: Boolean) {
+            val verifyByTap = offerAlways && canVerify && !verifiedNow
             val text = securityLine(session, verifiedNow) + "\n" + detail +
-                if (session.nameMatchesKnown && !verifiedNow) "\n" + getString(R.string.verify_name_warning) else ""
+                (if (session.nameMatchesKnown && !verifiedNow) "\n" + getString(R.string.verify_name_warning) else "") +
+                if (verifyByTap) "\n" + getString(R.string.verify_tap_hint) else ""
             val left = DECISION_TIMEOUT_S * 1000 - (System.currentTimeMillis() - postedAt)
             val n = base(HoppyApp.CH_INCOMING)
                 .setContentTitle(title)
@@ -429,17 +462,20 @@ class ReceiveService : Service() {
                     this, id, VerifyActivity.pendingIntent(this, id),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 )
-                n.addAction(0, getString(R.string.verify_action), verify)
+                // At most 3 buttons: with "Always accept" the code opens with a tap instead.
+                if (verifyByTap) n.setContentIntent(verify) else n.addAction(0, getString(R.string.verify_action), verify)
             }
             n.addAction(0, getString(R.string.accept), action(true))
+            if (offerAlways) n.addAction(0, getString(R.string.accept_always), action(true, always = true))
             notify(id, n.build())
         }
         if (canVerify) PendingVerifications.put(id, PendingVerifications.Entry(session) { show(verifiedNow = true) })
         show(verifiedNow = false)
         return try {
-            future.get(DECISION_TIMEOUT_S, TimeUnit.SECONDS)
+            // "Always" only where it was offered (the receiver is not exported, but be strict).
+            future.get(DECISION_TIMEOUT_S, TimeUnit.SECONDS).let { if (it == Answer.ALWAYS && !offerAlways) Answer.ACCEPT else it }
         } catch (e: Exception) {
-            false
+            Answer.DECLINE
         } finally {
             pending.remove(id)
             PendingVerifications.remove(id)
@@ -470,12 +506,15 @@ class ReceiveService : Service() {
         runCatching { NotificationManagerCompat.from(this).notify(id, n) } // SecurityException if denied
     }
 
+    /** A person's answer to an incoming question ([DecisionReceiver]). */
+    enum class Answer { DECLINE, ACCEPT, ALWAYS }
+
     companion object {
         private const val ACTION_STOP = "app.hoppy.STOP"
         private const val NOTIF_RECEIVER = 1
         private const val DECISION_TIMEOUT_S = 60L
         private val nextId = AtomicInteger(100)
-        internal val pending = ConcurrentHashMap<Int, CompletableFuture<Boolean>>()
+        internal val pending = ConcurrentHashMap<Int, CompletableFuture<Answer>>()
 
         @Volatile var running = false
             private set

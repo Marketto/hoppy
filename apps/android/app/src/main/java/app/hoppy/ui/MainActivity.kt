@@ -140,7 +140,7 @@ class MainActivity : ThemedActivity() {
         if (intent.action == ACTION_MESSAGES && Security.links.inbox.messages().isNotEmpty()) LinkUi.showMessages(this)
     }
 
-    /** Active links (from this phone's view) with Close, and the messages button. */
+    /** Active links (from this phone's view) with Close, devices whose messages arrive without asking, and the messages button. */
     private fun showLinks() {
         val links = Security.links.list()
         val count = Security.links.inbox.messages().size
@@ -153,10 +153,19 @@ class MainActivity : ThemedActivity() {
             row.linkClose.contentDescription = getString(R.string.link_close_cd, name)
             row.linkClose.setOnClickListener { LinkUi.close(this, link) }
         }
-        b.linksHeader.isVisible = links.isNotEmpty()
+        // "Always accept (until closed)" on a message question: memory only; Close asks again.
+        val allowed = Security.links.messageAllow.list()
+        for (a in allowed) {
+            val row = ItemLinkBinding.inflate(layoutInflater, b.linksList, true)
+            val name = SafeText.label(a.peerName)
+            row.linkText.text = getString(R.string.messages_allowed, name)
+            row.linkClose.contentDescription = getString(R.string.messages_allowed_stop_cd, name)
+            row.linkClose.setOnClickListener { Security.links.messageAllow.revoke(a.peerId) }
+        }
+        b.linksHeader.isVisible = links.isNotEmpty() || allowed.isNotEmpty()
         b.messagesButton.isVisible = count > 0
         b.messagesButton.text = resources.getQuantityString(R.plurals.messages_count, count, count)
-        b.linksCard.isVisible = links.isNotEmpty() || count > 0
+        b.linksCard.isVisible = links.isNotEmpty() || allowed.isNotEmpty() || count > 0
         adapter.linked = links.map { it.peerId }.toSet()
     }
 
@@ -231,6 +240,7 @@ class MainActivity : ThemedActivity() {
         Updater.addListener(updateListener)
         Security.links.addListener(linksListener)
         Security.links.inbox.addListener(linksListener)
+        Security.links.messageAllow.addListener(linksListener)
         showLinks()
         syncUpdate()
         Updater.maybeCheck(this)
@@ -250,6 +260,7 @@ class MainActivity : ThemedActivity() {
         Updater.removeListener(updateListener)
         Security.links.removeListener(linksListener)
         Security.links.inbox.removeListener(linksListener)
+        Security.links.messageAllow.removeListener(linksListener)
         if (nodeHeld) Node.release()
         nodeHeld = false
         super.onStop()

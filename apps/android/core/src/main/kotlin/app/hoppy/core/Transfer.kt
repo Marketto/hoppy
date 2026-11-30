@@ -708,6 +708,8 @@ interface ReceiveHandler {
     /**
      * A message to confirm (spec §8.3): sent without a link ([link] null), or on a link whose
      * `ai` is `ask`. Show [message]'s text (peer-supplied: untrusted data). Default: decline.
+     * Not called for a link-less message from a device in `local.links.messageAllow` (same
+     * id and key): it is delivered without asking.
      */
     fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean = false
 
@@ -907,13 +909,20 @@ object TransferServer {
                 return
             }
             is Verdict.AskMessage -> {
-                if (!handler.decideMessage(offer, from, session, offer.message!!, verdict.link)) {
-                    reject(out, "declined")
-                    return
+                // "Always accept until Hoppy closes" (links.messageAllow): only for messages
+                // without a link, only for the same id and key; consulted after the shape and
+                // KeyChanged checks of [LinkRules.judge], never for `open`.
+                val allowed = verdict.link == null && peer != null &&
+                    links!!.messageAllow.allows(peer.id, peer.fingerprint)
+                if (!allowed) {
+                    if (!handler.decideMessage(offer, from, session, offer.message!!, verdict.link)) {
+                        reject(out, "declined")
+                        return
+                    }
+                    pinIfAsked()
                 }
-                pinIfAsked()
                 verdict.link?.let { links!!.seen(it.peerId) }
-                deliver(offer.message, verdict.link)
+                deliver(offer.message!!, verdict.link)
                 return
             }
             is Verdict.DeliverMessage -> {

@@ -180,6 +180,10 @@
     <string name="message_prompt_from">AI prompt from %1$s</string>
     <string name="message_request_title">%1$s wants to send you a message</string>
     <string name="message_untrusted">Text from another device: check it before giving it to an AI.</string>
+    <string name="accept_always">Always accept (until closed)</string>
+    <string name="verify_tap_hint">Not verified yet: tap here to compare the 4 emoji first.</string>
+    <string name="messages_allowed">%1$s\nAI messages: automatic until Hoppy closes</string>
+    <string name="messages_allowed_stop_cd">Ask again before messages from %1$s</string>
     <plurals name="messages_count">
         <item quantity="one">%1$d message</item>
         <item quantity="other">%1$d messages</item>
