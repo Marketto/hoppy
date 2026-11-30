@@ -558,8 +558,9 @@ The Offer (§3) gains optional members, serialized in this order: `sender`, `fil
 | --- | --- | --- |
 | `link.op` | `open`, `close`, `use` | |
 | `link.id` | 32 lowercase hex chars | 128 bits from a CSPRNG, chosen by whoever opens the link |
-| `link.dir` | `send`, `recv`, `both` | `open` only. Seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only |
+| `link.dir` | `send`, `recv`, `both`, `none` | `open` only. Direction of **files**, seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only; `none` (§8.6) only with `msg` |
 | `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.4) on this link: refused / each one confirmed by the receiving user / delivered without asking |
+| `link.msg` | `send`, `recv`, `both`, `none` | `open` only, optional (§8.6). Direction of **messages**, seen from the opener; absent = same as `dir` |
 | `message.kind` | `text`, `prompt` | an unknown kind is read as `text` |
 | `message.text` | UTF-8 string | 1 – 65 536 bytes once decoded |
 
@@ -631,7 +632,7 @@ memory only** and MUST NOT be written to disk.
 4. `open`: room (8 links, id not held by another device) → `busy`; else ask.
    `close`: accept (idempotent).
 5. `use`: link lookup (id, peer device id, peer static key) → `link_unknown`.
-6. `use`: direction → `link_direction`.
+6. `use`: direction (files: `dir`; messages: `msg`, §8.6) → `link_direction`.
 7. File names (§4), for files on a link and plain offers → `invalid_offer`.
 8. Messages: `ai` `off` → `declined`, `ask` → ask, `auto` → deliver; files on a link →
    accept; a message without a link and plain files → ask.
@@ -696,6 +697,25 @@ other device. The Offer gains an optional top-level `channel`:
 | Link idle end (no sign of life from the peer) | 60 s |
 | Message text | 1 – 65 536 bytes |
 | Inbox | 256 messages, 4 MiB |
+
+### 8.6 Separate directions for files and messages
+
+A link can carry files and messages in different directions (e.g. prompts both ways, files
+only opener → peer, or messages only). In `open`:
+
+- `dir` is the files direction and may be `none`; `msg` (optional) is the messages
+  direction, `send`/`recv`/`both`/`none`, seen from the opener like `dir` and flipped the
+  same way for the receiver's view. Absent `msg` = the same as `dir` (links opened by older
+  nodes keep their meaning).
+- Invalid (`invalid_offer`): `dir:"none"` without `msg`; `msg` on `close`/`use`; an unknown
+  `msg` value; a link that allows nothing (`dir:"none"` and `msg:"none"`, or `dir:"none"`
+  and `ai:"off"`).
+- `ai:"off"` still refuses every message, whatever `msg` says; `msg:"none"` with `ai` other
+  than `off` is valid (the `ai` mode is then unused).
+- Receiver (§8.3 step 6): a files `use` checks the files direction, a message `use` checks
+  the messages direction; outside them → `link_direction`.
+- Senders put `dir:"none"` or `msg` only toward peers advertising `links ≥ 2`; toward a
+  `links:1` peer they open a link with a single `dir` (files and messages together).
 
 ## 9. Planned (not in v1)
 
