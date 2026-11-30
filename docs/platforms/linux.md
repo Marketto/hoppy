@@ -63,8 +63,12 @@ two places where the UIs differ). Pure Rust except the send window, which links 
 ## Device verification
 
 Protocol v1 (docs/protocol.md §7, ADR 0010); the dialogs are described by
-`verify::DialogView` (shared with Windows and macOS) and drawn by zenity
-(`ui::show_dialog`, `dialog::dialog_args`):
+`verify::DialogView` (shared with Windows and macOS) and drawn as themed WebKitGTK windows
+(`hoppyw dialog` children, `sendui::host`, ADR 0011 amendment: theme, mascot, Decline focused,
+accepting buttons armed after 1.2 s, the accept question opened on top without taking the
+keyboard), like *About…*, *Trusted devices…* and errors. When WebKitGTK cannot start
+(or `HOPPY_NATIVE_DIALOGS=1`), the native path below runs: the accept question as a
+notification with buttons, the rest with zenity (`ui::show_dialog`, `dialog::dialog_args`):
 
 - **Code**: the 4 emoji large (Noto Color Emoji renders them in colour), their names under
   them. That is the only form of the code: people compare the 4 emoji by eye with the other

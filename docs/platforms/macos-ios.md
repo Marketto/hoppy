@@ -52,7 +52,10 @@ in Applications.
 | Icons (generated) | `assets/brand/macos/` (`python3 tools/gen_icons.py --macos`) | `Hoppy.icns` + `hoppy-1024.png` (824 px body on the 1024 grid) and `menubar-template.png` (36 px = 18 pt @2x, black + alpha template image, tinted by macOS). |
 
 - **Receive**: `Hoppy.app` (= `Contents/MacOS/hoppyw`) is a menu-bar icon (the bunny,
-  template image). Each offer asks with an `NSAlert`: **Rifiuta/Decline** is the first button
+  template image). Each offer asks with a themed window (WKWebView in a `hoppyw dialog` child
+  process, ADR 0011 amendment: floating on top without activating Hoppy, Decline focused,
+  accepting buttons armed after 1.2 s; About, trusted devices, warnings and errors too);
+  without the webview, an `NSAlert`: **Rifiuta/Decline** is the first button
   (Return), **Accetta/Accept** the second, **Coincide, accetta / They match, accept** the
   third when there is a code to compare; no answer within 110 s = declined; a second offer
   while one is asked is declined (`gui::GuiReceiver`). Files go to `~/Downloads/Hoppy`. A
@@ -162,8 +165,9 @@ Check `~/Library/Logs/Hoppy/hoppy.log` after each block.
 3. **Menu bar**: bunny icon tinted correctly in light and dark menu bars and on a
    non-Retina display (2015 MacBook Air); left and right click open the menu at once under
    the icon; entries: header, Invia file…, Apri cartella ricevuti, ♪ Suono a fine invio, Tema ▸,
-   Apri all'accesso, Dispositivi fidati…, Informazioni… (NSAlert with the app icon: version, author, GitHub link; Chiudi /
-   Controlla aggiornamenti / Pagina GitHub / Diagnostica), Esci; no Dock icon,
+   Apri all'accesso, Dispositivi fidati…, Informazioni… (themed window: version, author, GitHub link; Controlla aggiornamenti /
+   Pagina GitHub / Note legali… / Diagnostica / Chiudi; the dialog windows show no Dock
+   icon and float over other apps without taking the keyboard when they arrive by themselves), Esci; no Dock icon,
    no app menu.
 4. **Receive**: phone → Mac: alert in front of other apps (also over a full-screen app and on
    another Space), Return = Rifiuta, Accetta saves to

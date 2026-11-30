@@ -32,7 +32,10 @@
 //!   with the emoji names and "They match, accept"; the sender shows the same code while the
 //!   receiver decides ("They match" / "Later"); people compare the emoji by eye; a changed key is a blocking
 //!   warning with "Forget device"; "Trusted devices…" lists remembered devices. The dialogs
-//!   are `verify::DialogView`s built here and drawn by `ui::show_dialog` / `ui::ask_offer`.
+//!   are `verify::DialogView`s built here and drawn as themed pages by `sendui::host` (a
+//!   `hoppyw dialog` child per dialog, ADR 0011 amendment), else by `ui::show_dialog` /
+//!   `ui::ask_offer`.
+//! - `hoppyw dialog`: one themed dialog for another hoppyw process (`sendui::host`).
 //! - Firewall (`firewall.rs`): the tray checks at start whether other devices can reach it;
 //!   if not, a balloon (once per version) and a menu item offer to add the rules (UAC →
 //!   `hoppyw firewall --apply`) or to set a Public network to Private.
@@ -74,9 +77,10 @@ use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
 use crate::platform::{self, ElevationDeclined, HttpSink, MenuItem, TooManyFiles, TrayEvent};
+use crate::sendui::host;
 use crate::sendui::{self, DeviceCard};
 use crate::theme::{self, SystemLook, Theme};
-use crate::verify::{CodeView, DialogLive, DialogView};
+use crate::verify::{CodeView, DialogKind, DialogLive, DialogView};
 use crate::{
     DialogGuard, SHOW_TEXT_MAX, bind_receiver, config, default_receive_dir, diag,
     display_file_name, display_name, display_platform, display_text, human, start_discovery,
@@ -763,6 +767,7 @@ pub fn offer_dialog(
         code,
         buttons,
         timeout: Some(ASK_TIMEOUT),
+        kind: DialogKind::Confirm,
     }
 }
 
@@ -799,6 +804,7 @@ pub fn key_changed_dialog(s: &Strings, name: &str) -> DialogView {
             (BTN_CLOSE, s.close.to_owned()),
             (BTN_FORGET, s.forget_device.to_owned()),
         ],
+        kind: DialogKind::Warning,
         ..Default::default()
     }
 }
@@ -812,8 +818,30 @@ pub fn forget_dialog(s: &Strings, name: &str) -> DialogView {
             (BTN_CLOSE, s.cancel.to_owned()),
             (BTN_FORGET, s.forget.to_owned()),
         ],
+        kind: DialogKind::Confirm,
         ..Default::default()
     }
+}
+
+/// "Restart File Explorer now?" after the classic-menu switch (Windows): "Not now" first
+/// (the default), "Restart now" second.
+pub fn restart_explorer_dialog(s: &Strings) -> DialogView {
+    let t = sendui::dialog::texts(s.italian);
+    DialogView {
+        title: "Hoppy".to_owned(),
+        text: s.restart_explorer.to_owned(),
+        buttons: vec![
+            (BTN_CLOSE, t.not_now.to_owned()),
+            (BTN_ACCEPT, t.restart_now.to_owned()),
+        ],
+        kind: DialogKind::Confirm,
+        ..Default::default()
+    }
+}
+
+/// Asks [`restart_explorer_dialog`] (worker). `true` = restart.
+fn ask_restart_explorer(s: &Strings) -> bool {
+    host::show_dialog(&restart_explorer_dialog(s), &DialogLive::new()) == Some(BTN_ACCEPT)
 }
 
 /// A device in the send menu: ✓ verified, 🔒 encrypted (it announces v1 or its key is
@@ -835,6 +863,9 @@ pub struct TrustedDevice {
     pub id: String,
     pub name: String,
     pub label: String,
+    /// Start of the key fingerprint, "ABCD EFGH".
+    pub fp: String,
+    pub verified: bool,
 }
 
 /// Remembered devices, by name: "✓ Pixel · ABCD EFGH" (start of the key fingerprint, to
@@ -859,6 +890,8 @@ pub fn trusted_devices(s: &Strings, store: &TrustStore) -> Vec<TrustedDevice> {
                 id: id.clone(),
                 label: fill(template, &[("name", &name), ("fp", &fp)]),
                 name,
+                fp,
+                verified: entry.verified,
             }
         })
         .collect();
@@ -890,6 +923,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         None => diag::init("tray"),
         Some(Some("send")) => diag::init("send"),
         Some(Some("legal")) => diag::init("legal"),
+        Some(Some("dialog")) => diag::init("dialog"),
         _ => {}
     }
     diag::log(format!(
@@ -906,13 +940,19 @@ pub fn run(args: Vec<OsString>) -> i32 {
             diag::flush(Duration::from_millis(500));
             return code;
         }
+        // A themed dialog for another hoppyw process (`sendui::host`).
+        Some(Some("dialog")) => {
+            let code = host::child_main(s);
+            diag::flush(Duration::from_millis(500));
+            return code;
+        }
         Some(_) => Err(anyhow::anyhow!("{}", s.usage)),
     };
     let code = match result {
         Ok(()) => 0,
         Err(e) => {
             diag::log(format!("exit with error: {}", diag::error_chain(&e)));
-            ui::message_box_error("Hoppy", &format!("{e:#}"));
+            host::show_error("Hoppy", &display_text(&format!("{e:#}"), 2000));
             1
         }
     };
@@ -1013,6 +1053,14 @@ pub fn legal_dialog(s: &Strings, need: Need) -> DialogView {
             (BTN_LEGAL_READ, s.legal_read.to_owned()),
         ],
         ..Default::default()
+    }
+}
+
+/// The theme of a window opened now (dialogs): device.json's choice, else the system's.
+pub(crate) fn current_theme() -> Theme {
+    match config::load_or_create() {
+        Ok(identity) => window_theme(&identity),
+        Err(_) => theme::effective("", platform::system_look()),
     }
 }
 
@@ -1139,8 +1187,9 @@ impl ReceiveHandler for GuiReceiver {
             diag::log(format!("receive: offer from {} declined (busy)", from.ip()));
             return false; // another offer is waiting for an answer
         };
-        let view = offer_dialog(self.s, offer, from, session);
-        let answer = ui::ask_offer(&view, &DialogLive::new()).unwrap_or(BTN_DECLINE);
+        // The themed window (on top, not taking the keyboard), else the native dialog.
+        let answer = host::ask_offer(self.s, offer, from, session, &DialogLive::new())
+            .unwrap_or(BTN_DECLINE);
         let accepted = matches!(answer, BTN_ACCEPT | BTN_MATCH);
         diag::log(format!(
             "receive: offer of {} file(s) from {}: accepted={accepted} encrypted={} trust={:?} \
@@ -1283,7 +1332,7 @@ fn warn_key_changed(
     notices: &Mutex<VecDeque<Notice>>,
     waker: &Waker,
 ) {
-    let answer = ui::show_dialog(&key_changed_dialog(s, name), &DialogLive::new());
+    let answer = host::show_dialog(&key_changed_dialog(s, name), &DialogLive::new());
     if answer != Some(BTN_FORGET) {
         return;
     }
@@ -1475,7 +1524,7 @@ impl Ctx {
             lock(&ctx.prefs).classic = platform::classic_menu();
             match result {
                 Ok(true) => {
-                    if platform::ask_accept("Hoppy", ctx.s.restart_explorer)
+                    if ask_restart_explorer(ctx.s)
                         && let Err(e) = platform::restart_explorer()
                     {
                         ctx.notify_error(ctx.s.classic_failed, &format!("{e:#}"));
@@ -1507,12 +1556,23 @@ impl Ctx {
         self.waker.wake();
     }
 
-    /// "Trusted devices…": reads the list on a worker (trust.json), then the UI thread
-    /// shows it (`show_trusted`).
+    /// "Trusted devices…": reads the list on a worker (trust.json) and shows it as a themed
+    /// list there ("Forget…" → `confirm_forget`); without the webview (or with nothing to
+    /// list) the UI thread shows the native menu / balloon (`TrayEvent::Wake`).
     fn load_trusted(&self) {
         let ctx = self.clone();
         thread::spawn(move || {
             let list = trusted_devices(ctx.s, &ctx.trust.snapshot());
+            if !list.is_empty() {
+                match host::pick_trusted(&list) {
+                    Ok(Some(i)) => {
+                        ctx.confirm_forget(list[i].clone());
+                        return;
+                    }
+                    Ok(None) => return,
+                    Err(()) => {}
+                }
+            }
             *lock(&ctx.trusted) = Some(list);
             ctx.waker.wake();
         });
@@ -1522,7 +1582,7 @@ impl Ctx {
     fn confirm_forget(&self, device: TrustedDevice) {
         let ctx = self.clone();
         thread::spawn(move || {
-            let answer = ui::show_dialog(&forget_dialog(ctx.s, &device.name), &DialogLive::new());
+            let answer = host::show_dialog(&forget_dialog(ctx.s, &device.name), &DialogLive::new());
             if answer == Some(BTN_FORGET) {
                 ctx.notify(forget_device(ctx.s, &ctx.trust, &device.id, &device.name));
             }
@@ -1537,8 +1597,7 @@ impl Ctx {
             let Some(_open) = DialogGuard::try_take(&ABOUT_OPEN) else {
                 return;
             };
-            let view = about_dialog(ctx.s, update::CURRENT_VERSION, mode == UpdateMode::Off);
-            match ui::show_dialog(&view, &DialogLive::new()) {
+            match host::show_about(ctx.s, update::CURRENT_VERSION, mode == UpdateMode::Off) {
                 Some(BTN_CHECK_UPDATES) if mode != UpdateMode::Off => {
                     request_update_check(&updates, &ctx.waker, update::Trigger::Manual);
                 }
@@ -1813,8 +1872,9 @@ fn tray_mode(s: &'static Strings) -> Result<()> {
             ID_SEND => match h.modal(|| tray.pick_files(s.pick_title)) {
                 Ok(files) if files.is_empty() => {}
                 Ok(files) => spawn_sender(&ctx, files),
+                // A worker: the themed error is another process to wait for.
                 Err(TooManyFiles) => {
-                    h.modal(|| ui::message_box_error("Hoppy", s.too_many_files));
+                    thread::spawn(move || host::show_error("Hoppy", s.too_many_files));
                 }
             },
             ID_OPEN => open_dir(&dir),

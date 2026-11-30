@@ -449,6 +449,131 @@ html, body {
 }
 .check span { overflow-wrap: anywhere; }
 
+/* ------------------------------------------------------------------ dialogs (dialog.rs) */
+
+/* Content-heavy dialogs: the smaller mascot of the legal screen. */
+[data-screen="offer"] .stage, [data-screen="link_request"] .stage, [data-screen="link_open"] .stage,
+[data-screen="message"] .stage, [data-screen="list"] .stage, [data-screen="about"] .stage { height: 96px; }
+[data-screen="offer"] .mascot, [data-screen="link_request"] .mascot, [data-screen="link_open"] .mascot,
+[data-screen="message"] .mascot, [data-screen="list"] .mascot, [data-screen="about"] .mascot { width: 84px; height: 84px; }
+.header:empty { display: none; }
+
+/* "label: value" lines (device, direction, AI messages, version…). */
+.facts { margin: 0 0 10px; display: grid; gap: 6px; }
+.fact {
+  display: grid;
+  grid-template-columns: minmax(84px, auto) 1fr;
+  gap: 10px;
+  align-items: baseline;
+  padding: 7px 10px;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+}
+[data-theme="showa"] .fact, [data-theme="manga"] .fact { border: 2px solid var(--line); }
+.fact dt { color: var(--muted); font-size: 13px; }
+.fact dd { margin: 0; color: var(--text); font-weight: 900; overflow-wrap: anywhere; }
+[data-theme="showa"] .fact dd, [data-theme="yume"] .fact dd, [data-theme="purikura"] .fact dd { font-weight: var(--body-weight); }
+
+/* The offered files. */
+.items {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  list-style: none;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+}
+[data-theme="showa"] .items, [data-theme="manga"] .items { border: 2px solid var(--line); }
+.items li {
+  position: relative;
+  padding: 3px 0 3px 18px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.items li::before { content: "•"; position: absolute; left: 4px; color: var(--accent); }
+
+/* Radio groups (open a link). */
+.groups { display: grid; gap: 10px; margin: 0 0 6px; }
+.group { margin: 0; padding: 0; border: 0; min-width: 0; }
+.group legend {
+  padding: 0;
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-weight: var(--display-weight, 400);
+  font-size: 15px;
+  color: var(--text);
+}
+.option {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+  cursor: pointer;
+}
+[data-theme="showa"] .option, [data-theme="manga"] .option { border: 2px solid var(--line); }
+.option:has(input:checked) { background: var(--card-hover); }
+.option input { flex: none; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); cursor: pointer; }
+.option-text { display: flex; flex-direction: column; min-width: 0; }
+.option-label { color: var(--text); font-weight: 900; }
+[data-theme="showa"] .option-label, [data-theme="yume"] .option-label, [data-theme="purikura"] .option-label { font-weight: var(--body-weight); }
+.option-hint { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+
+/* A received message: data, selectable, never formatted. */
+.message { display: flex; flex-direction: column; gap: 8px; margin: 0 0 6px; }
+.msg-text {
+  max-height: 168px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+  color: var(--text);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+[data-theme="showa"] .msg-text, [data-theme="manga"] .msg-text { border: 2px solid var(--line); }
+.message .copy { align-self: flex-end; }
+.msg-hint { margin: 0; color: var(--muted); font-size: 13px; }
+.msg-hint:empty { display: none; }
+
+/* List pages: one row per link / device, its button on the right. */
+.rows { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 10px; }
+.row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--card-radius);
+  background: var(--card);
+  color: var(--text);
+  box-shadow: var(--card-shadow);
+}
+[data-theme="showa"] .row, [data-theme="manga"] .row { border: 2px solid var(--line); }
+.row .platform { overflow-wrap: anywhere; }
+.row-done { color: var(--muted); font-size: 13px; }
+.btn.small { min-height: 36px; padding: 5px 14px; font-size: 14px; }
+
+/* About: the main action across, the others two by two. */
+[data-screen="about"] .footer .btn { flex: 1 1 40%; min-height: 36px; padding: 6px 10px; }
+[data-screen="about"] .footer .btn.primary { flex-basis: 100%; min-height: 40px; }
+.footnote { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+
+/* Accept-type dialogs: the buttons share the row. */
+[data-screen="offer"] .footer .btn, [data-screen="link_request"] .footer .btn { flex: 1 1 auto; }
+
 /* ------------------------------------------------------------------ buttons */
 
 .footer {
@@ -516,9 +641,10 @@ html, body {
 .btn:disabled { opacity: 0.6; cursor: default; }
 
 /* Focus: always visible, 3 px, offset (WCAG 2.4.7 / 2.4.11). */
-button:focus, .body:focus { outline: none; }
+button:focus, .body:focus, .msg-text:focus { outline: none; }
 button:focus-visible, .device:focus-visible, .body:focus-visible,
-.check input:focus-visible, .legal-links a:focus-visible {
+.check input:focus-visible, .legal-links a:focus-visible,
+.option input:focus-visible, .msg-text:focus-visible {
   outline: 3px solid var(--focus);
   outline-offset: 3px;
 }
@@ -843,6 +969,6 @@ button:focus-visible, .device:focus-visible, .body:focus-visible,
 /* Windows high-contrast themes: system colours, plain backgrounds. */
 @media (forced-colors: active) {
   .bg, .burst, .ring, .radar, .sparkles, .decor { display: none !important; }
-  .panel, .device, .btn, .code, .tips li, .note { border: 1px solid CanvasText; }
+  .panel, .device, .btn, .code, .tips li, .note, .fact, .items, .option, .msg-text, .row { border: 1px solid CanvasText; }
   .fill { background: Highlight; forced-color-adjust: none; }
 }

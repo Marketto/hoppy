@@ -43,6 +43,10 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 - `hoppyw` links WebKitGTK 4.1 + GTK 3 for the send window (build: `libwebkit2gtk-4.1-dev
   libgtk-3-dev`; .deb Depends `libwebkit2gtk-4.1-0`); the `hoppy` CLI must not (check with
   `readelf -d target/release/hoppy`). The window falls back to zenity when it cannot start.
+- The other windows (accept question, warnings, About, trusted devices, link pages) are
+  themed `hoppyw dialog` children (`sendui::host`, ADR 0011 amendment); the notification
+  with Accept/Decline and the zenity dialogs below are their fallback (no WebKitGTK, no
+  display, `HOPPY_NATIVE_DIALOGS=1`).
 - Network text in notifications: `display_*` first; `notify.rs` escapes markup; zenity gets
   `--no-markup`, kdialog look-alikes for `<`/`>`; dialog list entries never start with `-`
   and never follow a bare `--` (zenity shows it as a row).

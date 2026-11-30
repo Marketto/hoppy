@@ -99,6 +99,9 @@ DESKTOP_PAIRS = [
     ("button label / avatar", "on-btn", ["btn-a", "btn-b", "btn-c"], TEXT),
     ("decor sticker", "decor-text", ["decor-bg"], TEXT),
     ("focus ring (non-text)", "focus", ["surface", "card", "bg"], LARGE),
+    # Dialogs (sendui/dialog.rs): radio/checkbox marks and list bullets on cards, also on
+    # the selected option's background.
+    ("radio / checkbox / bullet (non-text)", "accent", ["card", "card-hover"], LARGE),
     ("progress bar (non-text)", "bar", ["track"], LARGE),
 ]
 # Text drawn straight on the page background (header line) over Purikura's tiles.

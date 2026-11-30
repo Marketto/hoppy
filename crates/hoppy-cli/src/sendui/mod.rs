@@ -13,7 +13,14 @@
 //! nobody found → sending (waiting for "Accept", then progress; the 4-emoji verification
 //! panel inline) → delivered (auto-close) | declined | failed | key changed ("Forget
 //! device"). `hoppyw legal` (the tray's first start) shows the legal screen alone.
+//!
+//! The same page also draws every other `hoppyw` window ([`dialog`], run by [`host`] as a
+//! `hoppyw dialog` child process): the accept question for incoming files, warnings,
+//! confirmations and errors, About, the trusted-devices list, and the link pages (link
+//! request, open a link, message received, active links). See [`host`] for the API.
 
+pub mod dialog;
+pub mod host;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod smoke;
 pub mod web;
@@ -55,7 +62,31 @@ pub mod window {
             Waker
         }
     }
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Options {
+        pub width: f64,
+        pub height: f64,
+        pub take_focus: bool,
+        pub clipboard: bool,
+    }
+    impl Options {
+        pub const SEND: Options = Options {
+            width: 420.0,
+            height: 580.0,
+            take_focus: true,
+            clipboard: false,
+        };
+    }
     pub fn run(
+        _title: &str,
+        _theme: Theme,
+        _init: &Init,
+        _handler: impl FnMut(&mut Control<'_>, Input),
+    ) -> Result<(), Unavailable> {
+        Err(Unavailable("no webview on this system".into()))
+    }
+    pub fn run_with(
+        _options: &Options,
         _title: &str,
         _theme: Theme,
         _init: &Init,
@@ -113,6 +144,21 @@ pub enum Action {
     },
     /// "Accept and continue" (only taken when every checkbox is ticked).
     Accept,
+    /// A dialog button (`dialog.rs`): its id, checked against the buttons shown.
+    Choose {
+        i: u32,
+    },
+    /// A radio option of a dialog: group `g`, option `v` (bound-checked).
+    Opt {
+        g: u32,
+        v: u32,
+    },
+    /// The button of row `i` of a list page ("Unlink", "Forget…").
+    Row {
+        i: u32,
+    },
+    /// The page copied the message text to the clipboard.
+    Copy,
 }
 
 /// The legal screen's checkboxes (docs/legal/README.md).
@@ -157,8 +203,8 @@ pub fn parse_action(raw: &str) -> Option<Action> {
         return None;
     };
     let fields = match map.get("t")?.as_str()? {
-        "pick" => 2,
-        "tick" => 3,
+        "pick" | "choose" | "row" => 2,
+        "tick" | "opt" => 3,
         _ => 1,
     };
     if map.len() != fields {
@@ -180,6 +226,20 @@ pub enum Screen {
     Declined,
     Failed,
     KeyChanged,
+    // The themed dialogs of `dialog.rs` (`hoppyw dialog`), one screen each.
+    /// Incoming files: accept?
+    Offer,
+    /// A notice, warning, error or confirmation (`verify::DialogView`).
+    Dialog,
+    About,
+    /// Another device asks to open a link.
+    LinkRequest,
+    /// Opening a link: directions and AI messages.
+    LinkOpen,
+    /// A text message received (or asking to be received).
+    Message,
+    /// Active links / trusted devices, one button per row.
+    List,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -586,13 +646,9 @@ impl Flow {
             code: None,
             legal: None,
             buttons: Vec::new(),
+            ..View::default()
         };
-        let button = |action, label: &str, primary| Button {
-            action,
-            label: label.to_owned(),
-            primary,
-            disabled: false,
-        };
+        let button = |action, label: &str, primary| Button::new(action, label, primary);
         match self.screen {
             Screen::Legal => {
                 let ls = legal::strings(s.italian);
@@ -753,6 +809,14 @@ impl Flow {
                     }
                 }
             }
+            // The dialogs' screens are drawn by `dialog::DialogFlow`, never by the send flow.
+            Screen::Offer
+            | Screen::Dialog
+            | Screen::About
+            | Screen::LinkRequest
+            | Screen::LinkOpen
+            | Screen::Message
+            | Screen::List => {}
         }
         v
     }
@@ -810,9 +874,10 @@ impl Flow {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mascot {
+    #[default]
     /// The theme's bunny, bobbing (Night: the one with sunglasses).
     Idle,
     /// Looking around (nobody found).
@@ -821,9 +886,10 @@ pub enum Mascot {
     Happy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {
+    #[default]
     Normal,
     Ok,
     Warn,
@@ -838,6 +904,89 @@ pub struct Button {
     pub primary: bool,
     /// Shown but not usable yet ("Accept and continue" until every box is ticked).
     pub disabled: bool,
+    /// `choose` buttons: the id sent back (`{"t":"choose","i":…}`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub i: Option<u32>,
+}
+
+impl Button {
+    pub fn new(action: &'static str, label: &str, primary: bool) -> Self {
+        Button {
+            action,
+            label: label.to_owned(),
+            primary,
+            disabled: false,
+            i: None,
+        }
+    }
+
+    /// A dialog button that answers `id` ([`Action::Choose`]).
+    pub fn choose(id: u32, label: &str, primary: bool) -> Self {
+        Button {
+            i: Some(id),
+            ..Button::new("choose", label, primary)
+        }
+    }
+
+    /// The page's key of this button (focus target, `View::focus`).
+    pub fn key(&self) -> String {
+        match self.i {
+            Some(i) => format!("btn:{}:{i}", self.action),
+            None => format!("btn:{}", self.action),
+        }
+    }
+}
+
+/// A "label: value" line of a dialog (device, direction, AI messages, version…).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FactView {
+    pub label: String,
+    pub value: String,
+}
+
+/// A radio option of a [`GroupView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OptionView {
+    pub label: String,
+    /// One line under the label (what it means).
+    pub hint: String,
+    pub on: bool,
+}
+
+/// A group of radio buttons ([`Action::Opt`] with `g` = its index).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupView {
+    pub label: String,
+    pub options: Vec<OptionView>,
+}
+
+/// A received text: shown as data (selectable, never HTML), with a Copy button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MessageView {
+    /// Accessible name of the text box ("Message from Pixel").
+    pub label: String,
+    pub text: String,
+    pub copy_label: String,
+    /// The button after a copy ("Copied ✓").
+    pub copied_label: String,
+    /// Shown when the page cannot reach the clipboard (the text is selected instead).
+    pub copy_hint: String,
+    pub copied: bool,
+}
+
+/// A row of a list page: a name, one detail line, an optional badge and its button.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RowView {
+    pub name: String,
+    pub detail: String,
+    pub badge: Option<Badge>,
+    pub badge_label: String,
+    pub button: String,
+    /// Screen-reader name of the button ("Unlink Pixel").
+    pub aria: String,
+    /// Done (link closed): the button is replaced by `done_label`.
+    pub done: bool,
+    pub done_label: String,
 }
 
 /// A checkbox of the legal screen; `key` goes back in [`Action::Tick`].
@@ -877,6 +1026,8 @@ pub enum PanelState {
     Saving,
     Done,
     Error,
+    /// Only the emoji, no buttons (the dialogs answer with their own buttons).
+    Show,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -903,6 +1054,9 @@ pub struct CodePanelView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
     pub screen: Screen,
+    /// The page element focused when the screen appears (`btn:choose:1`, `row:0`…);
+    /// empty = the page's rule (first device, primary button, first button).
+    pub focus: String,
     pub mascot: Mascot,
     /// Japanese decor sticker (docs/design/themes.md, not translated; hidden from screen
     /// readers).
@@ -921,7 +1075,50 @@ pub struct View {
     pub note: String,
     pub code: Option<CodePanelView>,
     pub legal: Option<LegalView>,
+    // The dialogs (`dialog.rs`).
+    /// A bulleted list (the offered files).
+    pub items: Vec<String>,
+    pub items_label: String,
+    pub facts: Vec<FactView>,
+    pub groups: Vec<GroupView>,
+    pub message: Option<MessageView>,
+    pub rows: Vec<RowView>,
+    pub rows_label: String,
+    /// A small last line (the accept question's timeout).
+    pub footnote: String,
     pub buttons: Vec<Button>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View {
+            screen: Screen::Dialog,
+            focus: String::new(),
+            mascot: Mascot::Idle,
+            decor: "",
+            header: String::new(),
+            title: String::new(),
+            text: String::new(),
+            tone: Tone::Normal,
+            busy: false,
+            tips: Vec::new(),
+            list_label: String::new(),
+            devices: Vec::new(),
+            progress: None,
+            note: String::new(),
+            code: None,
+            legal: None,
+            items: Vec::new(),
+            items_label: String::new(),
+            facts: Vec::new(),
+            groups: Vec::new(),
+            message: None,
+            rows: Vec::new(),
+            rows_label: String::new(),
+            footnote: String::new(),
+            buttons: Vec::new(),
+        }
+    }
 }
 
 /// Sent once when the page is ready: theme and language.
@@ -1034,6 +1231,8 @@ pub fn sample_views(s: &Strings) -> Vec<(&'static str, View)> {
     out.push(("declined", ended(Outcome::Declined(None)).view(s, &header)));
     out.push(("unreachable", ended(Outcome::Unreachable).view(s, &header)));
     out.push(("key_changed", ended(Outcome::KeyChanged).view(s, &header)));
+    // The dialogs of `hoppyw dialog` share the page, its smoke test and its audit.
+    out.extend(dialog::sample_views(s));
     out
 }
 
@@ -1088,7 +1287,7 @@ mod tests {
             let views = sample_views(s);
             let screens: std::collections::HashSet<_> =
                 views.iter().map(|(_, v)| v.screen).collect();
-            assert_eq!(screens.len(), 9, "every Screen variant");
+            assert_eq!(screens.len(), 16, "every Screen variant");
             for (name, v) in &views {
                 assert!(!v.title.is_empty(), "{name}");
                 assert!(!v.buttons.is_empty(), "{name}: a way out");

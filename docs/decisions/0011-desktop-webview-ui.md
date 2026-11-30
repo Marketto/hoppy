@@ -25,7 +25,8 @@ Options:
 
 ## Decision
 Option 3, only for `hoppyw send` (and the tray's *Send files…*, which spawns it). The tray
-receiver, its menus and the accept dialogs stay native.
+receiver, its menus and the accept dialogs stay native. *(Amended 2026-11-30: every dialog
+uses the page too, see the amendment at the end; tray menus stay native.)*
 
 - **One page** (`crates/hoppy-cli/src/sendui/web/`: `index.html`, `app.css`, `app.js`, WOFF2
   font subsets) embedded with `include_str!`/`include_bytes!` and served by a custom protocol
@@ -86,3 +87,38 @@ receiver, its menus and the accept dialogs stay native.
   Linux under Xvfb, macOS); `tools/sendui_audit.py` renders the same page in Chromium with
   axe-core (`dev.py a11y`). Windows is built and linted by CI; its window needs a manual run.
 - Native popups/panel/zenity list remain as the fallback and must keep compiling.
+
+## Amendment (2026-11-30): every `hoppyw` window uses the page
+The product owner: *"show the windows on Windows with the app's themed graphics, now they are
+very bare and basic; use and integration must be as simple as possible."* The Decision's
+"the tray receiver, its menus and the accept dialogs stay native" is replaced by:
+
+- **Dialogs are pages too** (`sendui/dialog.rs`, pure + tested; `sendui/host.rs` runs them):
+  the accept question for incoming files, the key-changed warning, "Forget X?", the
+  trusted-devices list, About, "Restart File Explorer now?", errors, and the link pages of
+  ADR 0012 (link request, open a link, message received, active links; UI only until the
+  link feature wires them). Same page, CSS and mascots; new screens `offer`, `dialog`,
+  `about`, `list`, `link_request`, `link_open`, `message`. Tray menus stay native.
+- **Process model**: each dialog is a `hoppyw dialog` child process (the page as JSON on
+  stdin; JSON lines on stdout: `shown`, then the answer, or one line per row action of a
+  list). The tray's UI thread keeps its own loop (Win32 / AppKit / D-Bus) and never hosts
+  tao or a webview (macOS allows one `NSApplication` + event loop per process). Workers call
+  `host::*` and block on the child; a `DialogLive` or the timeout kills it = the default.
+- **Fallback**: a child that exits before saying `shown` (no WebView2 / display / page in
+  10 s; exit 2) makes `host` open the previous native dialog with the same buttons, default
+  and remaining timeout; `HOPPY_NATIVE_DIALOGS=1` forces it. `send_native` keeps its native
+  code window (it already is the fallback).
+- **Invariant 3 and focus**: dialogs that arrive by themselves (accept question, link
+  request, message, key-changed warning) open on top **without** taking the keyboard
+  (`window::Options::take_focus = false`: no forced foreground, no app activation), focus the
+  safe button in the page (Enter/Space/Esc = decline), and keep accepting buttons disabled
+  for `ARM_DELAY` (1.2 s) after the window appears, enforced in Rust (`DialogFlow`) as well
+  as drawn disabled. The timeout closes the window = declined.
+- **Security** (unchanged rules apply): the page still receives no network address and no
+  path from the network (the themed accept question shows name, platform, size and cleaned
+  file names, not the IP); the one exception is the error window, which shows the same text
+  as the native error box did (it may name a file the user picked), drawn as text;
+  received message text is shown with `textContent` only, cleaned like other network text
+  (line breaks kept), labelled as untrusted; Copy uses the page's clipboard write only in
+  the message window (`with_clipboard(true)` there and nowhere else). New IPC messages:
+  `choose {i}` (only a shown button id), `opt {g, v}` (bound-checked), `row {i}`, `copy`.
