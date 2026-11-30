@@ -19,6 +19,15 @@ class SafeTextTest {
     }
 
     @Test
+    fun messagePreviewKeepsLinesOnly() {
+        assertEquals("line 1\nline 2 x", SafeText.messagePreview("line 1\r\nline 2\tx\u202e"))
+        assertEquals("a\n\n\nb", SafeText.messagePreview("a\n\n\n\n\n\nb"))
+        assertEquals("?", SafeText.messagePreview(" \u200b\n "))
+        assertEquals("ab…", SafeText.messagePreview("abcdef", max = 2))
+        assertEquals("a🐰…", SafeText.messagePreview("a🐰b", max = 2))
+    }
+
+    @Test
     fun offeredFileNameIsWhatWouldBeSaved() {
         assertEquals("x.txt", SafeText.offeredFileName("../../x.txt"))
         assertEquals("photogpj.exe", SafeText.offeredFileName("photo‮gpj.exe"))

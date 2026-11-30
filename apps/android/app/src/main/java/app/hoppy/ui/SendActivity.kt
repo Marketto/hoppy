@@ -17,7 +17,13 @@ import app.hoppy.Node
 import app.hoppy.Prefs
 import app.hoppy.R
 import app.hoppy.audio.Music
+import app.hoppy.core.DiscoveryNode
 import app.hoppy.core.KeyChangedException
+import app.hoppy.core.LinkAi
+import app.hoppy.core.LinkDir
+import app.hoppy.core.LinkRules
+import app.hoppy.core.LinksUnsupportedException
+import app.hoppy.core.Local
 import app.hoppy.core.Peer
 import app.hoppy.core.PeerKey
 import app.hoppy.core.PeerUnreachableException
@@ -56,11 +62,16 @@ import kotlin.concurrent.thread
  * the only verification method) shows over the list while waiting for the receiver, with
  * "They match" / "Later". A changed key blocks the send with a dialog
  * offering "Forget device".
+ * Links (docs/protocol.md §8): "Link a device instead" (or [linkIntent], or a long press) turns
+ * a tap into "Link to <device>" (direction + AI messages); the session shows the emoji code
+ * like a send. Files to a device linked in our direction go on the link: no question there.
  * PoC limitation: the transfer runs in this screen (see docs/roadmap.md).
  */
 class SendActivity : ThemedActivity() {
     private lateinit var b: ActivitySendBinding
-    private val adapter = PeerAdapter { send(it) }
+    private val adapter = PeerAdapter(onLongClick = { askLink(it) }) { if (linkMode) askLink(it) else send(it) }
+    /** A tap opens the link options instead of sending (never links without the dialog's tap). */
+    private var linkMode = false
     private var sources: List<UriSource>? = null
     /** Peer id the user is offered to confirm with one tap; never sent to automatically. */
     private var preselected: String? = null
@@ -104,6 +115,8 @@ class SendActivity : ThemedActivity() {
         }
         b.peers.adapter = adapter
         b.close.setOnClickListener { finish() }
+        linkMode = savedInstanceState?.getBoolean(STATE_LINK) ?: intent.getBooleanExtra(EXTRA_LINK, false)
+        b.linkModeButton.setOnClickListener { if (!sending) setLinkMode() }
         b.confirm.maxLines = 2
         b.summary.setText(R.string.preparing)
         if (savedInstanceState == null) preselect(intent)
@@ -119,6 +132,7 @@ class SendActivity : ThemedActivity() {
             },
         )
 
+        if (linkMode) setLinkMode()
         val uris = incomingUris(this, intent)
         // Files shared but all refused: send nothing rather than the caption text.
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeUnless { intent.hasExtra(Intent.EXTRA_STREAM) }
@@ -198,9 +212,23 @@ class SendActivity : ThemedActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_GATED, gated)
+        outState.putBoolean(STATE_LINK, linkMode)
+    }
+
+    /** "Link a device" instead of sending: titles change, only devices that support links are listed. */
+    private fun setLinkMode() {
+        linkMode = true
+        b.linkModeButton.isVisible = false
+        b.summary.setText(R.string.link_mode_summary)
+        b.sendToHeader.setText(R.string.link_mode_header)
+        showPeers(Node.peers())
     }
 
     private fun onResolved(list: List<UriSource>) {
+        if (linkMode) {
+            sources = list
+            return
+        }
         if (list.isEmpty()) {
             b.summary.setText(R.string.nothing_to_send)
             return
@@ -212,43 +240,88 @@ class SendActivity : ThemedActivity() {
         showPeers(Node.peers())
     }
 
-    private fun showPeers(peers: List<Peer>) {
+    private fun showPeers(all: List<Peer>) {
+        val peers = if (linkMode) all.filter { LinkRules.supported(it) } else all
         val target = preselected?.let { id -> peers.firstOrNull { it.device.id == id } }
         adapter.submitList(if (target == null) peers else listOf(target) + (peers - target))
+        adapter.linked = Security.links.list().map { it.peerId }.toSet()
         b.empty.isVisible = peers.isEmpty() && !sending && !b.verifyScroll.isVisible
+        b.empty.setText(if (linkMode && all.isNotEmpty()) R.string.link_mode_none else R.string.searching)
         refreshTrustBadges(this, adapter)
         if (target != null && lookingFor) {
             lookingFor = false
             if (!sending) b.status.isVisible = false
         }
-        val offer = target != null && sources != null && !sending
+        val offer = target != null && (linkMode || sources != null) && !sending
         if (target != null && offer) {
             val full = SafeText.label(target.device.name)
             val short = SafeText.label(full, CONFIRM_NAME_MAX)
             val name = if (short.length < full.length) "$short…" else short
-            b.confirm.text = getString(R.string.send_to_device, name, target.address.hostAddress ?: "?")
-            b.confirm.setOnClickListener { send(target) }
+            if (linkMode) {
+                b.confirm.text = getString(R.string.link_title, name)
+                b.confirm.setOnClickListener { askLink(target) }
+            } else {
+                b.confirm.text = getString(R.string.send_to_device, name, target.address.hostAddress ?: "?")
+                b.confirm.setOnClickListener { send(target) }
+            }
         }
         b.confirm.isVisible = offer
     }
 
-    private fun send(peer: Peer) {
-        val list = sources ?: return
+    /** Link options for [peer] (long press, link mode, or the confirm button in link mode). */
+    private fun askLink(peer: Peer) {
         if (sending || gated) return
+        if (!LinkRules.supported(peer)) {
+            b.status.text = getString(R.string.link_unsupported, SafeText.label(peer.device.name))
+            b.status.isVisible = true
+            return
+        }
+        LinkUi.askOptions(this, peer, verified = adapter.trusted[peer.device.id] == true) { dir, ai -> openLink(peer, dir, ai) }
+    }
+
+    private fun openLink(peer: Peer, dir: LinkDir, ai: LinkAi) {
+        if (sending || gated) return
+        startSession(peer, Kind.LINK, getString(R.string.link_asking, SafeText.label(peer.device.name))) { local, node, listener ->
+            TransferClient.openLink(peer, local, dir, ai, node, listener)
+        }
+    }
+
+    private fun send(peer: Peer) {
+        val list = sources?.takeIf { it.isNotEmpty() } ?: return
+        if (sending || gated) return
+        // Linked in our direction: the receiver accepts without asking (protocol §8.3).
+        val link = if (LinkRules.supported(peer)) Security.links.outgoing(peer.device.id) else null
+        val waiting = getString(if (link != null) R.string.sending_linked else R.string.waiting_accept, SafeText.label(peer.device.name))
+        startSession(peer, Kind.FILES, waiting) { local, node, listener ->
+            TransferClient.sendToPeer(peer, local, list, node, listener, link)
+        }
+    }
+
+    private enum class Kind { FILES, LINK }
+
+    /** Shared by sending and opening a link: progress, session line + emoji code, result. */
+    private fun startSession(
+        peer: Peer,
+        kind: Kind,
+        waiting: String,
+        work: (Local, DiscoveryNode?, SendListener) -> SendOutcome,
+    ) {
+        val list = sources.orEmpty()
         sending = true
         preselected = null
         lookingFor = false
         b.root.removeCallbacks(givingUp)
         b.confirm.isVisible = false
+        b.linkModeButton.isVisible = false
         adapter.enabled = false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        Music.transferStarted() // faster loop on the next bar; the receiver stays silent
+        if (kind == Kind.FILES) Music.transferStarted() // faster loop on the next bar; the receiver stays silent
         // Switch mode while hidden: some Material versions throw when switching a
         // visible indicator to indeterminate.
         b.progress.isIndeterminate = true
         b.progress.isVisible = true
         b.status.isVisible = true
-        b.status.text = getString(R.string.waiting_accept, SafeText.label(peer.device.name))
+        b.status.text = waiting
         b.security.isVisible = false
         val app = applicationContext
         // Keep the discovery node (UDP 47470) alive for the callback even if this screen stops.
@@ -291,24 +364,31 @@ class SendActivity : ThemedActivity() {
         thread(name = "hoppy-send") {
             val result = try {
                 // Reads the key / trust store on first use: off the main thread.
-                runCatching { TransferClient.sendToPeer(peer, Security.local(app), list, node, listener) }
+                runCatching { work(Security.local(app), node, listener) }
             } finally {
                 if (held) Node.release()
             }
-            if (result.getOrNull() == SendOutcome.Delivered || isFinishing || isDestroyed) list.forEach { it.cleanup() }
-            runOnUiThread { onSendResult(peer, result) }
+            if (kind == Kind.FILES && (result.getOrNull() == SendOutcome.Delivered || isFinishing || isDestroyed)) {
+                list.forEach { it.cleanup() }
+            }
+            runOnUiThread { onSendResult(peer, kind, result) }
         }
     }
 
-    private fun onSendResult(peer: Peer, result: Result<SendOutcome>) {
+    private fun onSendResult(peer: Peer, kind: Kind, result: Result<SendOutcome>) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val outcome = result.getOrNull()
-        Music.transferEnded(delivered = outcome == SendOutcome.Delivered)
+        if (kind == Kind.FILES) Music.transferEnded(delivered = outcome == SendOutcome.Delivered)
         if (outcome == SendOutcome.Delivered) {
             val app = applicationContext
-            thread(name = "hoppy-shortcuts") { ShareShortcuts.onDelivered(app, peer.device.id, peer.device.name) }
+            if (kind == Kind.FILES) {
+                thread(name = "hoppy-shortcuts") { ShareShortcuts.onDelivered(app, peer.device.id, peer.device.name) }
+            }
             b.progress.setProgressCompat(100, true)
-            b.status.text = getString(R.string.delivered, SafeText.label(peer.device.name))
+            b.status.text = getString(
+                if (kind == Kind.LINK) R.string.link_opened else R.string.delivered,
+                SafeText.label(peer.device.name),
+            )
             b.mascot.celebrate()
             b.delivered.isVisible = true
             if (Motion.enabled()) ButtonFx.popIn(b.delivered).start()
@@ -319,6 +399,7 @@ class SendActivity : ThemedActivity() {
         }
         hideVerify()
         sending = false
+        b.linkModeButton.isVisible = !linkMode
         adapter.enabled = true
         adapter.highlightId = null
         b.progress.isVisible = false
@@ -326,7 +407,10 @@ class SendActivity : ThemedActivity() {
         if (error != null) Log.w(TAG, "send to ${peer.address.hostAddress}:${peer.port} failed", error)
         val name = SafeText.label(peer.device.name)
         b.status.text = when {
+            outcome is SendOutcome.Declined && outcome.reason == "busy" && kind == Kind.LINK -> getString(R.string.link_too_many)
+            outcome is SendOutcome.Declined && outcome.reason == "link_unknown" -> getString(R.string.link_ended_send, name)
             outcome is SendOutcome.Declined -> getString(R.string.declined, name)
+            error is LinksUnsupportedException -> getString(R.string.link_unsupported, name)
             error is KeyChangedException -> {
                 showKeyChanged(name, error.peer)
                 getString(R.string.key_changed_title)
@@ -412,6 +496,8 @@ class SendActivity : ThemedActivity() {
         private const val PRESELECT_TIMEOUT_MS = 6_000L
         private const val CONFIRM_NAME_MAX = 24
         private const val STATE_GATED = "app.hoppy.STATE_GATED"
+        private const val STATE_LINK = "app.hoppy.STATE_LINK"
+        private const val EXTRA_LINK = "app.hoppy.LINK_MODE"
 
         /**
          * Marks intents built by [intent] in this process: other apps cannot know it, so
@@ -441,6 +527,15 @@ class SendActivity : ThemedActivity() {
             if (peerId != null) i.putExtra(EXTRA_PEER, peerId).putExtra(EXTRA_TOKEN, inAppToken)
             return i
         }
+
+        /**
+         * The link screen (home menu / long press on a device): no files; [peerId] is only a
+         * preselection, like [intent], and nothing happens without the dialog's tap.
+         */
+        fun linkIntent(ctx: Context, peerId: String?): Intent =
+            Intent(ctx, SendActivity::class.java).putExtra(EXTRA_LINK, true).apply {
+                if (peerId != null) putExtra(EXTRA_PEER, peerId).putExtra(EXTRA_TOKEN, inAppToken)
+            }
 
         /** Shared URIs we may read: other apps' `content:` only (no `file:`, none of ours). */
         private fun incomingUris(ctx: Context, intent: Intent): List<Uri> = when (intent.action) {

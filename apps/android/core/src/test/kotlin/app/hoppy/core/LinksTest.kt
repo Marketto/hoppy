@@ -1,0 +1,538 @@
+package app.hoppy.core
+
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.file.Files
+import kotlin.concurrent.thread
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** Links and messages (spec §8): the `links` vectors of docs/test-vectors.json, the table, sessions. */
+@Suppress("UNCHECKED_CAST")
+class LinksTest {
+    // ------------------------------------------------------------------ vectors
+
+    private fun vectors(): Map<String, Any?> {
+        var dir: File? = File("").absoluteFile
+        while (dir != null && !File(dir, "docs/test-vectors.json").exists()) dir = dir.parentFile
+        return Json.decodeObject(File(dir!!, "docs/test-vectors.json").readText())
+    }
+
+    /** The `links` block (top level, or inside `v1`); the vector tests skip only while it is absent. */
+    private val linkVectors: Map<String, Any?>? by lazy {
+        val all = vectors()
+        (all["links"] ?: (all["v1"] as? Map<String, Any?>)?.get("links")) as? Map<String, Any?>
+    }
+
+    private fun lv(): Map<String, Any?> {
+        val v = linkVectors
+        assumeTrue("docs/test-vectors.json has no `links` block yet", v != null)
+        return v!!
+    }
+
+    @Test
+    fun announceVector() {
+        val text = lv()["announce_json"] as String
+        val msg = DiscoveryMessage.decode(text.toByteArray())
+        assertNotNull(msg)
+        assertEquals(1, msg.links)
+        assertEquals(1, msg.crypto)
+        assertEquals(text, String(msg.encode()))
+    }
+
+    @Test
+    fun callbackHelloVector() {
+        val text = lv()["callback_hello_json"] as String
+        val m = Json.decodeObject(text)
+        val out = ByteArrayOutputStream()
+        Protocol.writeCallbackHello(out, m["id"] as String, m["token"] as String, crypto = true, links = true)
+        val bytes = out.toByteArray()
+        assertEquals(text, String(bytes, 9, bytes.size - 9, Charsets.UTF_8))
+        val hello = Protocol.readCallbackHello(ByteArrayInputStream(bytes))
+        assertEquals(1, hello.links)
+        assertEquals(1, hello.crypto)
+    }
+
+    @Test
+    fun validOffersVector() {
+        val list = lv()["valid_offers"] as List<Any?>
+        assertTrue(list.isNotEmpty())
+        for (item in list) {
+            val text = item as? String ?: Json.encode(item)
+            val m = Json.decodeObject(text)
+            assertNull(LinkRules.checkJson(m), text)
+            // Re-serializes to the same bytes (field order is part of the vectors).
+            val offer = Offer.from(m)
+            assertEquals(text, Json.encode(offer.toMap()), text)
+            // Never valid in a plaintext (v0) session.
+            if (offer.link != null || offer.message != null) assertEquals("invalid_offer", LinkRules.checkJson(m, encrypted = false), text)
+        }
+    }
+
+    @Test
+    fun lenientOffersVector() {
+        val list = lv()["lenient_offers"] as? List<Map<String, Any?>> ?: return
+        assertTrue(list.isNotEmpty())
+        for (case in list) {
+            val text = case["json"] as String
+            val m = Json.decodeObject(text)
+            assertNull(LinkRules.checkJson(m), text)
+            assertEquals(case["message_kind"] as String?, Offer.from(m).message?.kind, text)
+        }
+    }
+
+    @Test
+    fun invalidInV0Vector() {
+        val list = lv()["invalid_in_v0"] as? List<Any?> ?: return
+        assertTrue(list.isNotEmpty())
+        for (item in list) {
+            val m = Json.decodeObject(item as String)
+            assertNull(LinkRules.checkJson(m, encrypted = true), item)
+            assertEquals("invalid_offer", LinkRules.checkJson(m, encrypted = false), item)
+        }
+    }
+
+    @Test
+    fun invalidOffersVector() {
+        val list = lv()["invalid_offers"] as List<Map<String, Any?>>
+        assertTrue(list.isNotEmpty())
+        for (case in list) {
+            val raw = case["json"]
+            val text = raw as? String ?: Json.encode(raw)
+            val encrypted = case["encrypted"] != false && case["session"] != "v0"
+            val m = try {
+                Json.decodeObject(text)
+            } catch (e: JsonException) {
+                continue // not even JSON: closes the connection
+            }
+            assertEquals(case["reason"] as? String ?: "invalid_offer", LinkRules.checkJson(m, encrypted), text)
+        }
+    }
+
+    @Test
+    fun lenientLinksVector() {
+        val list = lv()["lenient_links"] as List<Map<String, Any?>>
+        for (case in list) {
+            val want = ((case["links"] ?: case["expected"]) as Long?)?.toInt()
+            val text = """{"hoppy":0,"type":"announce","id":"x","name":"n","platform":"linux","port":1,"crypto":1,"links":${Json.encode(case["value"])}}"""
+            val msg = DiscoveryMessage.decode(text.toByteArray())
+            assertNotNull(msg, text)
+            assertEquals(want, msg.links, text)
+            assertEquals(want, LinkRules.lenient(case["value"]), text)
+        }
+    }
+
+    private fun viewOf(s: String): LinkDir = LinkDir.fromWire(s) ?: when (s.lowercase().replace('-', '_')) {
+        "receive", "receive_only", "recv_only", "only_receive" -> LinkDir.RECV
+        "send_only", "only_send" -> LinkDir.SEND
+        else -> error("unknown direction '$s' in dir_views")
+    }
+
+    @Test
+    fun dirViewsVector() {
+        val raw = lv()["dir_views"]
+        val pairs: List<Pair<String, String>> = when (raw) {
+            is Map<*, *> -> raw.entries.map { it.key as String to it.value as String }
+            is List<*> -> raw.map { e ->
+                when (e) {
+                    is List<*> -> e[0] as String to e[1] as String
+                    is Map<*, *> -> {
+                        val opener = (e["opener"] ?: e["dir"] ?: e["from"] ?: e["wire"]) as String
+                        val view = (e["receiver"] ?: e["view"] ?: e["to"] ?: e["receiver_view"]) as String
+                        opener to view
+                    }
+                    else -> error("bad dir_views entry $e")
+                }
+            }
+            else -> error("bad dir_views")
+        }
+        assertEquals(3, pairs.size)
+        for ((opener, view) in pairs) assertEquals(viewOf(view), LinkDir.fromWire(opener)!!.flipped(), "$opener → $view")
+    }
+
+    // ------------------------------------------------------------------ wire shapes
+
+    @Test
+    fun offerFieldsRoundTripAndValidity() {
+        val me = DeviceInfo("a", "A", "linux")
+        val id = LinkRules.newId()
+        assertTrue(LinkRules.isValidId(id))
+        val open = Offer(me, emptyList(), LinkField(LinkOp.OPEN, id, LinkDir.BOTH, LinkAi.ASK))
+        assertEquals(
+            """{"sender":{"id":"a","name":"A","platform":"linux"},"files":[],"link":{"op":"open","id":"$id","dir":"both","ai":"ask"}}""",
+            Json.encode(open.toMap()),
+        )
+        assertEquals(open, Offer.from(Json.decodeObject(Json.encode(open.toMap()))))
+        assertNull(LinkRules.check(open, true))
+        assertEquals("invalid_offer", LinkRules.check(open, false))
+
+        fun reason(json: String) = LinkRules.checkJson(Json.decodeObject(json))
+        val s = """"sender":{"id":"a","name":"A","platform":"linux"}"""
+        val f = """"files":[{"name":"x.txt","size":1}]"""
+        assertNull(reason("""{$s,"files":[],"link":{"op":"close","id":"$id"}}"""))
+        assertNull(reason("""{$s,$f,"link":{"op":"use","id":"$id"}}"""))
+        assertNull(reason("""{$s,"files":[],"link":{"op":"use","id":"$id"},"message":{"kind":"prompt","text":"hi"}}"""))
+        assertNull(reason("""{$s,"files":[],"message":{"kind":"text","text":"hi"}}"""))
+        assertNull(reason("""{$s,"files":[],"message":{"kind":"other","text":"hi"}}"""), "unknown kind reads as text")
+        assertEquals(Message.TEXT, Offer.from(Json.decodeObject("""{$s,"files":[],"message":{"kind":"x","text":"hi"}}""")).message!!.kind)
+        for (bad in listOf(
+            """{$s,"files":[]}""",
+            """{$s,$f,"link":{"op":"open","id":"$id","dir":"both","ai":"ask"}}""",
+            """{$s,"files":[],"link":{"op":"open","id":"$id","dir":"both","ai":"ask"},"message":{"kind":"text","text":"x"}}""",
+            """{$s,"files":[],"link":{"op":"open","id":"$id","dir":"sideways","ai":"ask"}}""",
+            """{$s,"files":[],"link":{"op":"open","id":"$id","dir":"both","ai":"maybe"}}""",
+            """{$s,"files":[],"link":{"op":"open","id":"$id"}}""",
+            """{$s,"files":[],"link":{"op":"close","id":"$id","dir":"both"}}""",
+            """{$s,$f,"link":{"op":"use","id":"$id","ai":"auto"}}""",
+            """{$s,"files":[],"link":{"op":"use","id":"$id"}}""",
+            """{$s,"files":[],"link":{"op":"jump","id":"$id"}}""",
+            """{$s,"files":[],"link":{"op":"close","id":"${id.uppercase()}"}}""",
+            """{$s,"files":[],"link":{"op":"close","id":"abc"}}""",
+            """{$s,"files":[],"link":"open"}""",
+            """{$s,$f,"message":{"kind":"text","text":"x"}}""",
+            """{$s,"files":[],"message":{"kind":"text","text":""}}""",
+            """{$s,"files":[],"message":{"kind":"text"}}""",
+            """{$s,"files":[],"message":{"kind":"text","text":"${"x".repeat(LinkRules.MAX_TEXT_BYTES + 1)}"}}""",
+        )) {
+            assertEquals("invalid_offer", reason(bad), bad.take(160))
+        }
+        assertNull(reason("""{$s,"files":[],"message":{"kind":"text","text":"${"é".repeat(LinkRules.MAX_TEXT_BYTES / 2)}"}}"""))
+        assertEquals("invalid_offer", reason("""{$s,"files":[],"message":{"kind":"text","text":"${"é".repeat(LinkRules.MAX_TEXT_BYTES / 2)}x"}}"""))
+    }
+
+    @Test
+    fun discoveryAdvertisesLinksLeniently() {
+        val me = DeviceInfo("x", "n", "linux")
+        val msg = DiscoveryMessage(DiscoveryMessage.ANNOUNCE, me, 1, crypto = 1, links = 1)
+        assertEquals("""{"hoppy":0,"type":"announce","id":"x","name":"n","platform":"linux","port":1,"crypto":1,"links":1}""", String(msg.encode()))
+        val base = """{"hoppy":0,"type":"announce","id":"x","name":"n","platform":"linux","port":1,"crypto":1,"""
+        for ((raw, want) in listOf(
+            "\"links\":\"1\"" to null, "\"links\":-1" to null, "\"links\":1.5" to null, "\"links\":true" to null,
+            "\"links\":null" to null, "\"links\":300" to 255, "\"links\":0" to 0, "\"links\":2" to 2,
+        )) {
+            assertEquals(want, DiscoveryMessage.decode("$base$raw}".toByteArray())!!.links, raw)
+        }
+        val out = ByteArrayOutputStream()
+        Protocol.writeCallbackHello(out, "id", "00112233445566778899aabbccddeeff", crypto = true, links = true)
+        assertEquals(1, Protocol.readCallbackHello(ByteArrayInputStream(out.toByteArray())).links)
+    }
+
+    // ------------------------------------------------------------------ table and inbox
+
+    private class Clock(var now: Long = 1_000_000L)
+
+    private fun key(id: String, fp: String = "fp-$id") = PeerKey(id, "name-$id", "linux", fp)
+
+    @Test
+    fun tableLimitsReplaceAndKeys() {
+        val clock = Clock()
+        val links = Links { clock.now }
+        repeat(LinkRules.MAX_LINKS) { assertTrue(links.add(links.newLink(key("p$it"), LinkDir.BOTH, LinkAi.OFF, false))) }
+        assertFalse(links.canAdd("p-new"))
+        assertFalse(links.add(links.newLink(key("p-new"), LinkDir.BOTH, LinkAi.OFF, false)), "at the limit")
+        // One per peer: a new one replaces the older link with the same device.
+        assertTrue(links.canAdd("p0"))
+        val again = links.newLink(key("p0"), LinkDir.RECV, LinkAi.AUTO, false)
+        assertTrue(links.add(again))
+        assertEquals(LinkRules.MAX_LINKS, links.list().size)
+        assertEquals(again, links.forPeer("p0"))
+        assertNull(links.outgoing("p0"), "RECV: this device does not send")
+        // close needs the same key; it is idempotent.
+        assertFalse(links.close(again.id, "other"))
+        assertTrue(links.close(again.id, again.peerFingerprint))
+        assertFalse(links.close(again.id, again.peerFingerprint))
+        // `use` must match id, peer and key.
+        val l1 = links.forPeer("p1")!!
+        assertNotNull(links.find(l1.id, "p1", "fp-p1"))
+        assertNull(links.find(l1.id, "p2", "fp-p1"))
+        assertNull(links.find(l1.id, "p1", "fp-other"))
+        // A new key for that device ends its link.
+        links.observeKey("p1", "fp-p1")
+        assertNotNull(links.forPeer("p1"))
+        links.observeKey("p1", "fp-new")
+        assertNull(links.forPeer("p1"))
+        // bye
+        links.peerGone("p2")
+        assertNull(links.forPeer("p2"))
+    }
+
+    @Test
+    fun idleLinksEndAfter60s() {
+        val clock = Clock()
+        val links = Links { clock.now }
+        var changes = 0
+        links.addListener { changes++ }
+        links.add(links.newLink(key("a"), LinkDir.BOTH, LinkAi.ASK, true))
+        links.add(links.newLink(key("b"), LinkDir.SEND, LinkAi.OFF, true))
+        clock.now += 50_000
+        links.seen("a")
+        clock.now += 20_000 // b: 70 s silent, a: 20 s
+        assertEquals(listOf("a"), links.list().map { it.peerId })
+        clock.now += LinkRules.IDLE_MS
+        links.expire()
+        assertTrue(links.list().isEmpty())
+        assertEquals(4, changes)
+    }
+
+    @Test
+    fun inboxDropsOldestFirst() {
+        val inbox = Inbox()
+        val dev = DeviceInfo("p", "P", "linux")
+        repeat(LinkRules.INBOX_MAX_MESSAGES + 5) { inbox.add(dev, Message(Message.TEXT, "m$it"), null) }
+        val list = inbox.messages()
+        assertEquals(LinkRules.INBOX_MAX_MESSAGES, list.size)
+        assertEquals("m5", list.first().text)
+        inbox.clear()
+        val big = "x".repeat(LinkRules.MAX_TEXT_BYTES)
+        repeat(70) { inbox.add(dev, Message(Message.PROMPT, big), "id") }
+        assertTrue(inbox.totalBytes() <= LinkRules.INBOX_MAX_BYTES)
+        assertEquals((LinkRules.INBOX_MAX_BYTES / LinkRules.MAX_TEXT_BYTES).toInt(), inbox.messages().size)
+    }
+
+    // ------------------------------------------------------------------ sessions over TCP
+
+    private val me = DeviceInfo("tx-id", "Phone", "android")
+    private val rxDev = DeviceInfo("rx-id", "PC", "linux")
+
+    private class Rec(
+        @Volatile var acceptLinks: Boolean = true,
+        @Volatile var acceptMessages: Boolean = true,
+        @Volatile var acceptFiles: Boolean = false,
+    ) : ReceiveHandler {
+        val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val messages = java.util.concurrent.CopyOnWriteArrayList<InboxMessage>()
+        @Volatile var linkDir: LinkDir? = null
+        @Volatile var finished = 0
+        override fun decide(offer: Offer, from: InetAddress, session: SessionInfo): Boolean {
+            asked += "files"
+            return acceptFiles
+        }
+        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+            asked += "link"
+            linkDir = dir
+            return acceptLinks
+        }
+        override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean {
+            asked += "message"
+            return acceptMessages
+        }
+        override fun onMessage(from: InetAddress, message: InboxMessage) { messages += message }
+        override fun onFinished(from: InetAddress, offer: Offer, saved: List<String>, error: String?) { finished++ }
+    }
+
+    private fun server(rx: Local, handler: ReceiveHandler, dir: File = Files.createTempDirectory("dst").toFile()): Int {
+        val ss = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        thread(isDaemon = true) {
+            while (true) {
+                val c = runCatching { ss.accept() }.getOrNull() ?: break
+                thread(isDaemon = true) { TransferServer.handle(c, DirectorySink(dir), handler, rx) }
+            }
+        }
+        return ss.localPort
+    }
+
+    private fun peerAt(port: Int, links: Int? = 1, crypto: Int? = 1, id: String = rxDev.id) =
+        Peer(DeviceInfo(id, rxDev.name, rxDev.platform), InetAddress.getLoopbackAddress(), port, crypto, links)
+
+    private fun file(text: String = "hello"): FileSource {
+        val f = File(Files.createTempDirectory("src").toFile(), "a.txt")
+        f.writeText(text)
+        return FileSource(f)
+    }
+
+    @Test
+    fun openUseMessageClose() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val dir = Files.createTempDirectory("dst").toFile()
+        val port = server(rx, rec, dir)
+        val peer = peerAt(port)
+
+        // open: asked, directions from each side's view.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.SEND, LinkAi.AUTO, null))
+        assertEquals(listOf("link"), rec.asked.toList())
+        assertEquals(LinkDir.RECV, rec.linkDir)
+        val mine = tx.links!!.forPeer(rxDev.id)!!
+        val theirs = rx.links!!.forPeer(me.id)!!
+        assertEquals(mine.id, theirs.id)
+        assertEquals(LinkDir.SEND, mine.dir)
+        assertEquals(LinkDir.RECV, theirs.dir)
+        assertTrue(mine.openedHere)
+        assertFalse(theirs.openedHere)
+        assertEquals(rx.fingerprint, mine.peerFingerprint)
+        assertEquals(tx.fingerprint, theirs.peerFingerprint)
+        assertEquals(TrustState.KNOWN, rx.trust.state(me.id, tx.fingerprint), "a person accepted: key remembered")
+
+        // Files on the link: not asked.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file("linked")), null, link = mine))
+        assertEquals(listOf("link"), rec.asked.toList())
+        assertEquals("linked", File(dir, "a.txt").readText())
+
+        // Message with ai=auto: delivered without asking.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "ciao"), null, link = mine))
+        assertEquals(listOf("link"), rec.asked.toList())
+        assertEquals("ciao", rx.links!!.inbox.messages().single().text)
+        assertEquals(mine.id, rec.messages.single().linkId)
+        assertEquals(Message.PROMPT, rec.messages.single().kind)
+
+        // Message without a link: asked.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "hey"), null))
+        assertEquals(listOf("link", "message"), rec.asked.toList())
+        assertNull(rx.links!!.inbox.messages().last().linkId)
+
+        // The receiver may not send back on a send-only link: link_direction, not asked.
+        val back = Peer(me, InetAddress.getLoopbackAddress(), server(tx, Rec()), 1, 1)
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendToPeer(back, rx, listOf(file()), null, link = theirs))
+        assertNotNull(rx.links!!.forPeer(me.id), "link_direction keeps the link")
+
+        // close: no question, idempotent.
+        assertTrue(TransferClient.closeLink(peer, tx, mine, null))
+        assertNull(tx.links!!.forPeer(rxDev.id))
+        assertNull(rx.links!!.forPeer(me.id))
+        assertTrue(TransferClient.closeLink(peer, tx, mine, null))
+        assertEquals(listOf("link", "message"), rec.asked.toList())
+
+        // A closed link is unknown: the sender forgets it.
+        tx.links!!.add(mine)
+        assertEquals(SendOutcome.Declined("link_unknown"), TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = mine))
+        assertNull(tx.links!!.forPeer(rxDev.id))
+    }
+
+    @Test
+    fun aiModesAndDeclines() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec(acceptLinks = false)
+        val peer = peerAt(server(rx, rec))
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.ASK, null))
+        assertTrue(tx.links!!.list().isEmpty())
+        assertTrue(rx.links!!.list().isEmpty())
+
+        rec.acceptLinks = true
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.ASK, null))
+        val ask = tx.links!!.forPeer(rxDev.id)!!
+        rec.asked.clear()
+        rec.acceptMessages = false
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "no"), null, link = ask))
+        assertEquals(listOf("message"), rec.asked.toList())
+        rec.acceptMessages = true
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "yes"), null, link = ask))
+        assertEquals(listOf("yes"), rx.links!!.inbox.messages().map { it.text })
+
+        // A new open from the same device replaces its link; ai=off refuses messages unasked.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.OFF, null))
+        assertEquals(1, rx.links!!.list().size)
+        val off = tx.links!!.forPeer(rxDev.id)!!
+        rec.asked.clear()
+        assertEquals(SendOutcome.Declined("declined"), TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "x"), null, link = off))
+        assertTrue(rec.asked.isEmpty())
+        // Files both ways work on a `both` link.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = off))
+    }
+
+    @Test
+    fun linkIsBoundToTheKeyAndTheLimit() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val peer = peerAt(server(rx, rec))
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.AUTO, null))
+        val link = tx.links!!.forPeer(rxDev.id)!!
+        // Same id, another key ("reinstalled" sender with a copied link id): link_unknown.
+        val impostor = Local.ephemeral(me, Links())
+        impostor.links!!.add(link)
+        val out = runCatching { TransferClient.sendToPeer(peer, impostor, listOf(file()), null, link = link) }
+        // The impostor's session reaches the real receiver (key check on the sender passes),
+        // but the receiver remembers another key for "tx-id": declined (KeyChanged, spec §7.5).
+        assertEquals(SendOutcome.Declined("declined"), out.getOrNull())
+        // Another key for that device id ends its links (spec §8.4).
+        assertNull(rx.links!!.forPeer(me.id))
+
+        // At the limit the receiver answers busy without asking.
+        val full = Local.ephemeral(rxDev, Links())
+        repeat(LinkRules.MAX_LINKS) { full.links!!.add(full.links!!.newLink(key("p$it"), LinkDir.BOTH, LinkAi.OFF, false)) }
+        val rec2 = Rec()
+        val other = Local.ephemeral(DeviceInfo("other", "Other", "linux"), Links())
+        assertEquals(SendOutcome.Declined("busy"), TransferClient.openLink(peerAt(server(full, rec2)), other, LinkDir.BOTH, LinkAi.OFF, null))
+        assertTrue(rec2.asked.isEmpty())
+    }
+
+    @Test
+    fun useFromAnotherDeviceIsUnknown() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val peer = peerAt(server(rx, rec))
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.AUTO, null))
+        val link = tx.links!!.forPeer(rxDev.id)!!
+        // Another device (other id, other key) guessing the link id.
+        val other = Local.ephemeral(DeviceInfo("other", "Other", "linux"), Links())
+        other.links!!.add(link.copy(peerFingerprint = rx.fingerprint))
+        assertEquals(SendOutcome.Declined("link_unknown"), TransferClient.sendToPeer(peer, other, listOf(file()), null, link = link.copy(peerFingerprint = rx.fingerprint)))
+        // A close from it does not remove the real link either.
+        TransferClient.closeLink(peer, other, link, null)
+        assertNotNull(rx.links!!.forPeer(me.id))
+        assertTrue(rec.asked == listOf("link"))
+    }
+
+    @Test
+    fun senderNeedsCapabilityAndReceiverWithoutLinksRefuses() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev) // no §8
+        val port = server(rx, Rec())
+        assertFailsWith<LinksUnsupportedException> { TransferClient.openLink(peerAt(port, links = null), tx, LinkDir.BOTH, LinkAi.OFF, null) }
+        assertFailsWith<LinksUnsupportedException> { TransferClient.openLink(peerAt(port, crypto = 0), tx, LinkDir.BOTH, LinkAi.OFF, null) }
+        // A node without §8 answers invalid_offer (it would not have advertised `links`).
+        assertEquals(SendOutcome.Declined("invalid_offer"), TransferClient.openLink(peerAt(port), tx, LinkDir.BOTH, LinkAi.OFF, null))
+    }
+
+    @Test
+    fun plaintextSessionsNeverCarryLinks() {
+        val rx = Local.ephemeral(rxDev, Links())
+        val port = server(rx, Rec())
+        Socket(InetAddress.getLoopbackAddress(), port).use { s ->
+            Protocol.writeHello(s.getOutputStream())
+            val offer = Offer(me, emptyList(), LinkField(LinkOp.OPEN, LinkRules.newId(), LinkDir.BOTH, LinkAi.AUTO))
+            Protocol.writeJson(s.getOutputStream(), offer.toMap())
+            assertEquals("invalid_offer", Protocol.readJson(s.getInputStream())["reason"])
+        }
+        Socket(InetAddress.getLoopbackAddress(), port).use { s ->
+            Protocol.writeHello(s.getOutputStream())
+            Protocol.writeJson(
+                s.getOutputStream(),
+                mapOf("sender" to me.toMap(), "files" to emptyList<Any>(), "link" to mapOf("op" to "nope", "id" to "x")),
+            )
+            assertEquals("invalid_offer", Protocol.readJson(s.getInputStream())["reason"])
+        }
+        assertTrue(rx.links!!.list().isEmpty())
+    }
+
+    @Test
+    fun discoveryKeepsLinksAliveAndByeEndsThem() {
+        val links = Links()
+        val node = DiscoveryNode(DeviceInfo("n1", "N1", "linux"), bindPort = 0, useMulticast = false)
+        node.links = links
+        node.start()
+        try {
+            links.add(links.newLink(key("peer"), LinkDir.BOTH, LinkAi.OFF, true))
+            val bye = DiscoveryMessage(DiscoveryMessage.BYE, DeviceInfo("peer", "P", "linux"), 1, crypto = 1, links = 1).encode()
+            java.net.DatagramSocket().use { it.send(java.net.DatagramPacket(bye, bye.size, InetAddress.getLoopbackAddress(), node.localPort)) }
+            val end = System.currentTimeMillis() + 2_000
+            while (links.list().isNotEmpty() && System.currentTimeMillis() < end) Thread.sleep(10)
+            assertTrue(links.list().isEmpty())
+        } finally {
+            node.stop()
+        }
+    }
+}

@@ -89,6 +89,11 @@
             android:name=".service.DecisionReceiver"
             android:exported="false" />
 
+        <!-- "Copy" on a received-message notification (docs/protocol.md §8). -->
+        <receiver
+            android:name=".service.MessageReceiver"
+            android:exported="false" />
+
         <!-- PackageInstaller session status for self-updates (update/InstallReceiver.kt). -->
         <receiver
             android:name=".update.InstallReceiver"

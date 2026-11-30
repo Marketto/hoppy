@@ -28,6 +28,7 @@ import app.hoppy.audio.Music
 import app.hoppy.core.Peer
 import app.hoppy.databinding.ActivityMainBinding
 import app.hoppy.databinding.DialogAboutBinding
+import app.hoppy.databinding.ItemLinkBinding
 import app.hoppy.legal.Legal
 import app.hoppy.security.Security
 import app.hoppy.service.ReceiveService
@@ -36,16 +37,23 @@ import app.hoppy.ui.theme.Motion
 import app.hoppy.update.Updater
 import kotlin.concurrent.thread
 
-/** Home: mascot, receive switch, nearby devices, "send files". Deliberately minimal. */
+/**
+ * Home: mascot, receive switch, nearby devices, "send files". Deliberately minimal. Active
+ * links (docs/protocol.md §8) appear in a card with Close, plus the received messages; a
+ * long press on a device (or the menu) opens the link screen.
+ */
 class MainActivity : ThemedActivity() {
     private lateinit var b: ActivityMainBinding
-    private val adapter = PeerAdapter { peer -> pickFor(peer.device.id) }
+    private val adapter = PeerAdapter(onLongClick = { peer -> startActivity(SendActivity.linkIntent(this, peer.device.id)) }) { peer ->
+        pickFor(peer.device.id)
+    }
     /** Device to send the picked files to (tapped in the list or a launcher shortcut). */
     private var targetPeerId: String? = null
 
     private val peersListener: (List<Peer>) -> Unit = { peers -> runOnUiThread { showPeers(peers) } }
     private val stateListener: () -> Unit = { runOnUiThread { syncSwitch() } }
     private val updateListener: () -> Unit = { runOnUiThread { syncUpdate() } }
+    private val linksListener: () -> Unit = { runOnUiThread { showLinks() } }
 
     private val pickFiles = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -97,6 +105,7 @@ class MainActivity : ThemedActivity() {
         }
         b.mascot.setOnClickListener { Node.refresh() }
         b.updateButton.setOnClickListener { startUpdate() }
+        b.messagesButton.setOnClickListener { LinkUi.showMessages(this) }
         decor = HomeDecor(b)
         styleSwitch()
         // Puts "Hoppy · nearby" in the share sheet's top row before the first send.
@@ -105,6 +114,7 @@ class MainActivity : ThemedActivity() {
         if (savedInstanceState == null) {
             handleShortcut(intent)
             handleUpdate(intent)
+            handleMessages(intent)
         } else {
             targetPeerId = savedInstanceState.getString(EXTRA_PEER)
         }
@@ -121,7 +131,33 @@ class MainActivity : ThemedActivity() {
         if (::b.isInitialized) {
             handleShortcut(intent)
             handleUpdate(intent)
+            handleMessages(intent)
         }
+    }
+
+    /** Tap on a received-message notification: the list (in-memory inbox; nothing else is read from the intent). */
+    private fun handleMessages(intent: Intent) {
+        if (intent.action == ACTION_MESSAGES && Security.links.inbox.messages().isNotEmpty()) LinkUi.showMessages(this)
+    }
+
+    /** Active links (from this phone's view) with Close, and the messages button. */
+    private fun showLinks() {
+        val links = Security.links.list()
+        val count = Security.links.inbox.messages().size
+        b.linksList.removeAllViews()
+        for (link in links) {
+            val row = ItemLinkBinding.inflate(layoutInflater, b.linksList, true)
+            val name = SafeText.label(link.peerName)
+            row.linkText.text = getString(R.string.peer_linked, name) + "\n" +
+                LinkUi.direction(this, link.dir, name) + "\n" + LinkUi.ai(this, link.ai)
+            row.linkClose.contentDescription = getString(R.string.link_close_cd, name)
+            row.linkClose.setOnClickListener { LinkUi.close(this, link) }
+        }
+        b.linksHeader.isVisible = links.isNotEmpty()
+        b.messagesButton.isVisible = count > 0
+        b.messagesButton.text = resources.getQuantityString(R.plurals.messages_count, count, count)
+        b.linksCard.isVisible = links.isNotEmpty() || count > 0
+        adapter.linked = links.map { it.peerId }.toSet()
     }
 
     /** Tap on our own "update available" notification (token-checked: this activity is exported). */
@@ -193,6 +229,9 @@ class MainActivity : ThemedActivity() {
         Node.addListener(peersListener)
         ReceiveService.addStateListener(stateListener)
         Updater.addListener(updateListener)
+        Security.links.addListener(linksListener)
+        Security.links.inbox.addListener(linksListener)
+        showLinks()
         syncUpdate()
         Updater.maybeCheck(this)
         nodeHeld = Node.acquire(this)
@@ -209,6 +248,8 @@ class MainActivity : ThemedActivity() {
         Node.removeListener(peersListener)
         ReceiveService.removeStateListener(stateListener)
         Updater.removeListener(updateListener)
+        Security.links.removeListener(linksListener)
+        Security.links.inbox.removeListener(linksListener)
         if (nodeHeld) Node.release()
         nodeHeld = false
         super.onStop()
@@ -262,6 +303,7 @@ class MainActivity : ThemedActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
         R.id.theme -> { chooseTheme(); true }
         R.id.rename -> { rename(); true }
+        R.id.link_device -> { startActivity(SendActivity.linkIntent(this, null)); true }
         R.id.about -> { showAbout(); true }
         R.id.music -> {
             item.isChecked = !item.isChecked
@@ -357,7 +399,12 @@ class MainActivity : ThemedActivity() {
 
     companion object {
         private const val ACTION_SEND_FILES = "app.hoppy.action.SEND_FILES"
+        private const val ACTION_MESSAGES = "app.hoppy.action.MESSAGES"
         private const val EXTRA_PEER = "app.hoppy.PEER_ID"
+
+        /** Home with the received-messages list open (message notifications). */
+        fun messagesIntent(ctx: Context): Intent =
+            Intent(ctx, MainActivity::class.java).setAction(ACTION_MESSAGES).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
         /** Intent of the share/launcher shortcuts: home + file picker (+ device). */
         fun sendFilesIntent(ctx: Context, peerId: String?): Intent =
