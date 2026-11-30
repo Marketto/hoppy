@@ -106,3 +106,12 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   plaintext discovery datagrams, so anyone on the LAN can end a link early (denial of service).
   Nobody else can use one: every `use`/`close` needs a session with the pinned key, and a
   session claiming the device's id with another key is refused without ending the link.
+
+## Amendment (2026-11-30): channels
+Several Claude sessions per PC got each other's messages (one global inbox, every reader saw
+everything), so requests were handled twice. Spec §8.5 adds an optional `channel` label on
+messages and files offers (`links:2`). The local inbox is per channel and a read consumes the
+messages. `hoppy mcp` picks its channel from `HOPPY_CHANNEL`, else the name of the folder
+Claude Code runs in (so the two sessions of the same project on two PCs pair up by
+themselves), and a `set_channel` tool changes it.
+

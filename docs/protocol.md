@@ -55,7 +55,7 @@ Every message is one UTF-8 JSON object in one datagram (≤ 1024 bytes).
 | `port` | int | TCP transfer port of the sender (`callback`: its callback listener) |
 | `token`, `to` | string | `callback` only, see §6 |
 | `crypto` | int | v1 nodes only: `1` = speaks encrypted sessions (§7.1). Absent on v0 nodes |
-| `links` | int | nodes implementing §8 only: `1` = links and messages. Absent otherwise |
+| `links` | int | nodes implementing §8 only: `1` = links and messages, `2` = also channels (§8.5). Absent otherwise |
 
 Rules:
 
@@ -632,6 +632,29 @@ memory only** and MUST NOT be written to disk.
 7. File names (§4), for files on a link and plain offers → `invalid_offer`.
 8. Messages: `ai` `off` → `declined`, `ask` → ask, `auto` → deliver; files on a link →
    accept; a message without a link and plain files → ask.
+
+### 8.5 Channels
+
+Several AI sessions can run on each device; each must talk only to its counterpart on the
+other device. The Offer gains an optional top-level `channel`:
+
+```json
+{"sender":{…},"files":[],"link":{"op":"use","id":"…"},"channel":"hoppy-website",
+ "message":{"kind":"prompt","text":"…"}}
+```
+
+- `channel`: 1–64 ASCII characters from `A–Z a–z 0–9 . _ -`; absent or `null` = the default
+  channel. Allowed on a `message` and on a files offer (with or without `link` `use`);
+  on `link` `open`/`close`, or malformed, the offer is `invalid_offer`. It is only a label
+  for routing on the receiving device: it grants nothing and changes no §8.3 decision.
+- Nodes that implement channels advertise `"links":2`. A sender MAY include `channel` toward
+  any `links ≥ 1` peer; a `links:1` receiver ignores the unknown member (the message lands in
+  its single inbox).
+- The receiver files a delivered message under its channel, and also records a delivered
+  files offer that carries a `channel` as an inbox entry (published file names, no
+  contents), so the AI waiting on that channel learns the files arrived. Readers take
+  messages **per channel**; a message read from a channel is not given to another reader of
+  that channel (local rule, ADR 0012).
 
 ### 8.4 Sender and lifetime
 
