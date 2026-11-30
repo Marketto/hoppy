@@ -531,9 +531,10 @@ pub mod win {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows_sys::Win32::Networking::WinHttp::{
         INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -863,6 +864,9 @@ pub mod win {
         })
     }
 
+    /// A numeric header (status code, Content-Length). Some Windows builds and proxies
+    /// refuse `WINHTTP_QUERY_FLAG_NUMBER64`, so this falls back to the 32-bit form and
+    /// then to the text of the header.
     fn query_u64(request: &Internet, info: u32) -> Option<u64> {
         let mut value: u64 = 0;
         let mut len = size_of::<u64>() as u32;
@@ -877,7 +881,43 @@ pub mod win {
                 null_mut(),
             )
         };
-        (ok != 0).then_some(value)
+        if ok != 0 {
+            return Some(value);
+        }
+        let mut value32: u32 = 0;
+        let mut len = size_of::<u32>() as u32;
+        // SAFETY: live request; the out-buffer is a u32 and `len` says so.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                info | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut value32).cast(),
+                &mut len,
+                null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(u64::from(value32));
+        }
+        let mut text = [0u16; 32];
+        let mut len = (text.len() * 2) as u32;
+        // SAFETY: live request; `text` is writable for `len` bytes.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                info,
+                null(),
+                text.as_mut_ptr().cast(),
+                &mut len,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let chars = (len as usize / 2).min(text.len());
+        String::from_utf16_lossy(&text[..chars]).trim().parse().ok()
     }
 
     /// HTTPS GET through WinHTTP (system proxy, OS TLS, https redirects followed). `sink`
@@ -934,7 +974,8 @@ pub mod win {
         }
         match query_u64(&request, WINHTTP_QUERY_STATUS_CODE) {
             Some(200) => {}
-            status => bail!("HTTP status {}", status.unwrap_or(0)),
+            Some(status) => bail!("HTTP status {status}"),
+            None => return Err(net_error("reading the HTTP status")),
         }
         let total = query_u64(&request, WINHTTP_QUERY_CONTENT_LENGTH);
         let mut buf = vec![0u8; 64 * 1024];
