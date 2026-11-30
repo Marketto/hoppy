@@ -73,3 +73,6 @@ per channel (`InboxEntry::channel`, `InboxKind::{Message, Files}`): `take(channe
 consumes for one reader (MCP, `hoppy msg recv --channel`), `since` lists for UIs. Links
 vectors (`vectors --links`) are spliced into the `links` block of `docs/test-vectors.json`
 only (the rest of that file is hand-formatted).
+Separate directions (spec §8.6): `Link::dir` (files) and `Link::msg` (messages), both from this
+device; `open_link_split` / `link_open_field` (sends `msg` only to `links ≥ 2` peers, falls back
+or refuses for `links:1`); the CLI side uses `control::LinkTerms` (files, messages, ai).

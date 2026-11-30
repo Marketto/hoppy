@@ -21,8 +21,9 @@ Usage:
                                            many were answered and how many refused ("busy")
   hoppy_ref.py vectors [--v1|--links]      print the byte-level example of spec §5, or
                                            the deterministic v1 / links vectors as JSON
-  hoppy_ref.py link-open HOST[:PORT] [--dir both] [--ai ask]
-                                           open a link (spec §8); prints its id as JSON
+  hoppy_ref.py link-open HOST[:PORT] [--dir both] [--msg both] [--ai ask]
+                                           open a link (spec §8; --dir files, --msg messages,
+                                           §8.6); prints its id as JSON
   hoppy_ref.py link-close HOST[:PORT] ID   close a link
   hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt] [--channel NAME]
                                            send a text message (spec §8; channel §8.5)
@@ -734,7 +735,18 @@ def lenient_crypto(v) -> int | None:
 
 lenient_links = lenient_crypto
 
-DIR_VIEW = {"send": "recv", "recv": "send", "both": "both"}  # opener's `dir` → the peer's view
+DIR_VIEW = {"send": "recv", "recv": "send", "both": "both", "none": "none"}  # opener's `dir`/`msg` → the peer's view
+
+
+def open_terms(link: dict) -> tuple[str, str, str] | None:
+    """Spec §8.2 + §8.6: (files dir, messages dir, ai) of a valid `open`, seen from the opener;
+    None if `dir`/`ai` is missing, `dir` "none" comes without `msg`, or nothing is allowed.
+    Absent (or null) `msg` = the same as `dir`."""
+    dr, ai, m = link.get("dir"), link.get("ai"), link.get("msg")
+    if dr is None or ai is None or (dr == "none" and m is None):
+        return None
+    m = dr if m is None else m
+    return None if dr == "none" and (m == "none" or ai == "off") else (dr, m, ai)
 
 
 def _is_u64(v) -> bool:
@@ -770,15 +782,15 @@ def offer_shape(offer, encrypted: bool) -> str | None:
     if not encrypted and (link is not None or message is not None or channel is not None):
         return bad
     if link is not None:
-        op, dr, ai = link.get("op"), link.get("dir"), link.get("ai")
+        op, dr, ai, m = link.get("op"), link.get("dir"), link.get("ai"), link.get("msg")
         if op not in ("open", "close", "use") or not valid_token(link.get("id")):
             return bad
-        if dr is not None and dr not in ("send", "recv", "both") or ai is not None and ai not in ("off", "ask", "auto"):
+        if any(v is not None and v not in ("send", "recv", "both", "none") for v in (dr, m)) or ai is not None and ai not in ("off", "ask", "auto"):
             return bad
         if op in ("open", "close"):
-            options_ok = (dr is not None and ai is not None) if op == "open" else (dr is None and ai is None)
+            options_ok = open_terms(link) is not None if op == "open" else (dr is None and ai is None and m is None)
             return None if options_ok and not files and message is None and channel is None else bad
-        if dr is not None or ai is not None:
+        if dr is not None or ai is not None or m is not None:
             return bad
     if message is not None:
         try:
@@ -878,7 +890,7 @@ def judge(offer, info: dict, links: LinkTable | None) -> tuple[str, object]:
     → link_direction, file names → invalid_offer, then `ai` / asking. Same table as Rust
     `links::judge` and Kotlin `LinkRules.judge`. `info`: {"encrypted": False} for v0, else
     the session (peer, public, trust). Returns (verdict, data):
-    ("reject", reason) · ("blocked", None) · ("ask_files", names) · ("ask_link", (view, ai))
+    ("reject", reason) · ("blocked", None) · ("ask_files", names) · ("ask_link", (files view, messages view, ai))
     · ("ask_message", link or None) · ("close", None) · ("link_files", (link, names)) ·
     ("deliver", link)."""
     encrypted = info["encrypted"]
@@ -906,13 +918,17 @@ def judge(offer, info: dict, links: LinkTable | None) -> tuple[str, object]:
     if link["op"] == "open":
         if not links.has_room_for(peer["id"], link["id"]):
             return "reject", "busy"
-        return "ask_link", (DIR_VIEW[link["dir"]], link["ai"])
+        dr, m, ai = open_terms(link)
+        return "ask_link", (DIR_VIEW[dr], DIR_VIEW[m], ai)
     if link["op"] == "close":
         return "close", None
     found = links.get(link["id"])
     if not found or found["peer_id"] != peer["id"] or not hmac.compare_digest(found["key"], key):
         return "reject", "link_unknown"
-    if found["dir"] == "send":  # from this side: only sends, never receives
+    # Spec §8.6: files check the files direction, messages the messages one (this side's view;
+    # absent "msg" = "dir").
+    way = found.get("msg", found["dir"]) if message is not None else found["dir"]
+    if way not in ("recv", "both"):
         return "reject", "link_direction"
     if message is not None:
         return {"off": ("reject", "declined"), "ask": ("ask_message", found), "auto": ("deliver", found)}[found["ai"]]
@@ -1383,16 +1399,17 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
         return deliver(data)
     lid = link["id"]
     if kind == "ask_link":
-        view, ai = data
+        view, msg_view, ai = data
         if not ident.accept_links:
             event(log, event="link_declined", id=lid, peer=peer["name"])
             return no("declined")
         if not ident.links.insert({"id": lid, "peer_id": peer["id"], "peer_name": peer["name"], "key": key,
-                                   "dir": view, "ai": ai}):
+                                   "dir": view, "msg": msg_view, "ai": ai}):
             return no("busy")
         write_json(stream, {"accept": True})
         write_json(stream, {"ok": True})
-        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, ai=ai)
+        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, msg=msg_view,
+              ai=ai)
         return
     if kind == "close":
         if ident.links.close_from(lid, key):
@@ -1949,6 +1966,13 @@ def links_vectors() -> dict:
         offer(link=op("use"), message=text("ciao 🐰")),
         offer(message=text("Summarise the file I sent", "prompt")),
         offer(message=text("é" * (MAX_MESSAGE_BYTES // 2))),  # exactly 65 536 bytes, 32 768 characters
+        # Spec §8.6: separate directions (member order op, id, dir, ai, msg).
+        offer(link=op("open", dir="send", ai="ask", msg="both")),  # files one way, messages both
+        offer(link=op("open", dir="none", ai="auto", msg="both")),  # messages only
+        offer(link=op("open", dir="both", ai="ask", msg="none")),  # files only (ai unused)
+        offer(link=op("open", dir="recv", ai="off", msg="send")),  # ai off refuses messages anyway
+        offer(link=op("open", dir="none", ai="ask", msg="recv")),
+        offer(link=op("open", dir="both", ai="auto", msg="both")),  # msg equal to dir
     ]
     lenient = [
         {"json": offer(message={"kind": "shout", "text": "hi"}), "message_kind": "text"},
@@ -1956,6 +1980,7 @@ def links_vectors() -> dict:
         {"json": offer(message={"kind": 7, "text": "hi"}), "message_kind": "text"},
         {"json": offer(link={**op("close"), "future": 1}), "message_kind": None},
         {"json": offer(channel=None, message=text("hi")), "message_kind": "text"},  # null = default channel
+        {"json": offer(link=op("open", dir="both", ai="ask", msg=None)), "message_kind": None},  # null msg = dir
     ]
     # Spec §8.5 channels. Field order: sender, files, link, channel, message.
     channel_valid = [
@@ -2010,6 +2035,21 @@ def links_vectors() -> dict:
         offer(link={"op": "use"}),
         offer(link={"id": lid}),
         offer(),
+        # Spec §8.6.
+        offer(link=op("open", dir="none", ai="ask")),  # dir none needs msg
+        offer(link=op("open", dir="none", ai="ask", msg=None)),
+        offer(link=op("open", dir="none", ai="ask", msg="none")),  # allows nothing
+        offer(link=op("open", dir="none", ai="off", msg="both")),  # allows nothing (ai off)
+        offer(link=op("open", dir="none", ai="off", msg="none")),
+        offer(link=op("open", dir="both", ai="ask", msg="sideways")),
+        offer(link=op("open", dir="both", ai="ask", msg="BOTH")),
+        offer(link=op("open", dir="both", ai="ask", msg=1)),
+        offer(link=op("open", dir="both", ai="ask", msg=["both"])),
+        offer(link=op("open", ai="ask", msg="both")),  # dir is still required
+        offer(link=op("close", msg="both")),
+        offer(link=op("use", msg="both")),
+        offer(a_txt, link=op("use", msg="send")),
+        offer(link=op("use", msg="both"), message=text("hi")),
     ]
     # Lone surrogates are not UTF-8 (spec §8.2): the JSON escape is written by hand, since
     # Python strings could carry them but no UTF-8 encoder can.
@@ -2020,10 +2060,12 @@ def links_vectors() -> dict:
         "_comment": "Spec §8 (links and messages). Generated by `python3 tools/hoppy_ref.py vectors --links`. "
                     "valid_offers / lenient_offers pass in a v1 session (valid_offers also re-serialize to the "
                     "same bytes); every invalid_offers entry is answered with its reason; invalid_in_v0 are "
-                    "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` to the "
-                    "receiver's view; callback_json is a §6 callback datagram from a node with links; "
+                    "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` (and "
+                    "`msg`, §8.6) to the receiver's view; callback_json is a §6 callback datagram from a node with links; "
                     "receiver_cases is the §8.3 decision table (link table, v1 session, offer -> accept / ask / "
-                    "reason), run by every implementation. Channels (spec §8.5, field order sender, files, "
+                    "reason; a link_table entry may carry `msg`, the messages direction from the receiver's view, "
+                    "absent = `dir`), run by every implementation. Separate directions (spec §8.6) are covered by "
+                    "valid_offers, lenient_offers, invalid_offers, dir_views and receiver_cases. Channels (spec §8.5, field order sender, files, "
                     "link, channel, message): channel_valid_offers pass in a v1 session and re-serialize to the "
                     "same bytes; channel_invalid_offers are answered with their reason; channel_invalid_in_v0 "
                     "are valid in v1 but invalid_offer in a v0 session; channel_receiver_cases has the format of "
@@ -2084,8 +2126,8 @@ def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
     k_tx, k_other, k_evil = "11" * 32, "22" * 32, "33" * 32
     other = "00000000-0000-4000-8000-000000000009"
 
-    def lk(i=lid, peer=dev_i["id"], key=k_tx, d="both", ai="ask") -> dict:
-        return {"id": i, "peer_id": peer, "peer_key": key, "dir": d, "ai": ai}
+    def lk(i=lid, peer=dev_i["id"], key=k_tx, d="both", ai="ask", msg=None) -> dict:
+        return {"id": i, "peer_id": peer, "peer_key": key, "dir": d, "ai": ai, **({"msg": msg} if msg else {})}
 
     full = [lk(f"{n + 1:032x}", f"00000000-0000-4000-8000-0000000001{n:02d}", k_other) for n in range(MAX_LINKS)]
     bad_name = [{"name": "..", "size": 1}]
@@ -2127,6 +2169,33 @@ def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
         ("a linked id with another key: close", [lk()], k_evil, "new", offer(link=op("close")), "declined"),
         ("a linked id with another key: plain files", [lk()], k_evil, "new", offer(a_txt), "declined"),
         ("the sender is not the handshake's id", [lk()], None, None, use_files, "invalid_offer"),
+        # Spec §8.6: separate directions for files (`dir`) and messages (`msg`).
+        ("open with separate directions asks", [], None, None,
+         offer(link=op("open", dir="send", ai="ask", msg="both")), "ask"),
+        ("open for messages only asks", [], None, None, offer(link=op("open", dir="none", ai="auto", msg="both")), "ask"),
+        ("open allowing nothing", [], None, None, offer(link=op("open", dir="none", ai="ask", msg="none")),
+         "invalid_offer"),
+        ("open for messages only with ai off", [], None, None,
+         offer(link=op("open", dir="none", ai="off", msg="both")), "invalid_offer"),
+        ("messages-only link: files", [lk(d="none", msg="both", ai="auto")], None, None, use_files, "link_direction"),
+        ("messages-only link: message", [lk(d="none", msg="both", ai="auto")], None, None, use_msg, "accept"),
+        ("files-only link: message", [lk(d="both", msg="none", ai="auto")], None, None, use_msg, "link_direction"),
+        ("files-only link: files", [lk(d="both", msg="none", ai="auto")], None, None, use_files, "accept"),
+        ("files only to the peer, messages both: message", [lk(d="send", msg="both", ai="auto")], None, None,
+         use_msg, "accept"),
+        ("files only to the peer, messages both: files", [lk(d="send", msg="both", ai="auto")], None, None,
+         use_files, "link_direction"),
+        ("files from the peer, messages only to it: message", [lk(d="recv", msg="send", ai="auto")], None, None,
+         use_msg, "link_direction"),
+        ("files from the peer, messages only to it: files", [lk(d="recv", msg="send", ai="auto")], None, None,
+         use_files, "accept"),
+        ("messages direction before ai off", [lk(d="both", msg="send", ai="off")], None, None, use_msg,
+         "link_direction"),
+        ("ai off refuses what the messages direction allows", [lk(d="none", msg="recv", ai="off")], None, None,
+         use_msg, "declined"),
+        ("messages direction, ai ask", [lk(d="send", msg="recv", ai="ask")], None, None, use_msg, "ask"),
+        ("a bad name after the files direction", [lk(d="none", msg="both", ai="auto")], None, None, use_bad,
+         "link_direction"),
     ]
     out = []
     for name, table, key, trust, raw, want in cases:
@@ -2304,7 +2373,11 @@ def main() -> int:
                                   "the peer's pinned key is not checked here, the receiver checks it)")
     s.add_argument("--channel", help="channel label (spec §8.5; encrypted sessions only)")
     lo = sub.add_parser("link-open", parents=[common, target], help="open a link (spec §8)")
-    lo.add_argument("--dir", choices=("send", "recv", "both"), default="both", help="seen from this side")
+    lo.add_argument("--dir", choices=("send", "recv", "both", "none"), default="both",
+                    help="files direction, seen from this side (none needs --msg, spec §8.6)")
+    lo.add_argument("--msg", choices=("send", "recv", "both", "none"),
+                    help="messages direction, seen from this side (default: same as --dir; spec §8.6, "
+                         "for peers with links >= 2)")
     lo.add_argument("--ai", choices=("off", "ask", "auto"), default="ask")
     lc = sub.add_parser("link-close", parents=[common, target], help="close a link (spec §8)")
     lc.add_argument("link_id", metavar="ID")
@@ -2353,7 +2426,8 @@ def main() -> int:
         if a.channel is not None:
             extra["channel"] = a.channel
     elif a.cmd == "link-open":
-        extra = {"link": {"op": "open", "id": os.urandom(16).hex(), "dir": a.dir, "ai": a.ai}}
+        extra = {"link": {"op": "open", "id": os.urandom(16).hex(), "dir": a.dir, "ai": a.ai,
+                          **({"msg": a.msg} if a.msg is not None else {})}}  # order: op, id, dir, ai, msg
     elif a.cmd == "link-close":
         extra = {"link": {"op": "close", "id": a.link_id}}
     elif a.cmd == "msg":
@@ -2371,7 +2445,8 @@ def main() -> int:
         return 1
     if a.cmd == "link-open" and result.get("ok"):
         lk = extra["link"]
-        result["link"] = {"id": lk["id"], "dir": lk["dir"], "ai": lk["ai"], "peer": result.get("peer")}
+        result["link"] = {"id": lk["id"], "dir": lk["dir"], "msg": lk.get("msg", lk["dir"]), "ai": lk["ai"],
+                          "peer": result.get("peer")}
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok") else 1
 

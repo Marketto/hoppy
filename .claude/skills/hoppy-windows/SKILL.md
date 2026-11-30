@@ -93,7 +93,8 @@ PoC UX (no console windows):
   one dialog, `DialogFlow` state machine + `View`, `Texts` IT/EN, native fallback builders,
   samples for smoke/audit) and `sendui/host.rs` (the API, all blocking, workers only:
   `show_dialog(&DialogView, &live)`, `ask_offer`, `show_about`, `show_error`,
-  `pick_trusted`, and for links `ask_link_request`, `choose_link_options`, `ask_message`,
+  `pick_trusted`, and for links `ask_link_request`, `choose_link_options` (groups: Files,
+  AI messages — `LinkWay` both/send/recv/none, spec §8.6 — and AI mode), `ask_message`,
   `show_message`, `show_links`; child side `child_main` = `hoppyw dialog`). Each call
   spawns `hoppyw dialog` (JSON page on stdin, JSON reply lines on stdout; exit 2 before
   `shown` = native fallback with the remaining timeout). `DialogView::kind` (`DialogKind`:

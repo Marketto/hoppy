@@ -266,16 +266,71 @@ pub enum LinkSendOutcome {
 }
 
 /// Opens a link with `peer` (spec §8.3–8.4): `dir` and `ai` as seen from this device
-/// (`SendOnly` = only this device sends). The peer's user is asked; on acceptance the link
-/// is recorded in `local.links` (replacing an older link with that device). Direct first,
-/// then the callback of spec §6 when `discovery` is given. Errors: [`Error::Input`] if
-/// `local` has no links or the peer does not advertise `links` and `crypto`, or this
-/// device already holds [`crate::links::MAX_LINKS`] links with others.
+/// (`SendOnly` = only this device sends); messages go the same way as files. The peer's
+/// user is asked; on acceptance the link is recorded in `local.links` (replacing an older
+/// link with that device). Direct first, then the callback of spec §6 when `discovery` is
+/// given. Errors: [`Error::Input`] if `local` has no links or the peer does not advertise
+/// `links` and `crypto`, or this device already holds [`crate::links::MAX_LINKS`] links with
+/// others.
 pub fn open_link(
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
     dir: LinkDir,
+    ai: LinkAi,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkOpenOutcome, Error> {
+    open_link_split(peer, local, discovery, dir, dir, ai, progress)
+}
+
+/// The `link` member of an `open` for these terms (spec §8.6), seen from this device, toward
+/// a peer advertising `links` (`peer_links`): `msg` only to peers with `links ≥ 2`. Toward a
+/// `links:1` peer, files and messages share one direction: messages off (`msg` `none` or `ai`
+/// `off`) become `ai` `off` with the files direction; other differing directions, and links
+/// without files, are refused ([`Error::Input`]). Returns the field and the terms recorded
+/// here (files, messages, ai). A link that allows nothing is refused too.
+pub fn link_open_field(
+    id: &str,
+    peer_name: &str,
+    peer_links: Option<u8>,
+    files: LinkDir,
+    msg: LinkDir,
+    ai: LinkAi,
+) -> Result<(LinkField, (LinkDir, LinkDir, LinkAi)), Error> {
+    let messages_off = msg == LinkDir::None || ai == LinkAi::Off;
+    if files == LinkDir::None && messages_off {
+        return Err(Error::Input(
+            "a link must allow files or messages (files none needs messages and ai not off)".into(),
+        ));
+    }
+    if peer_links.unwrap_or(0) >= protocol::LINKS_VERSION {
+        let field = LinkField::open_split(id, files, msg, ai);
+        return Ok((field, (files, msg, ai)));
+    }
+    if files == msg {
+        return Ok((LinkField::open(id, files, ai), (files, msg, ai)));
+    }
+    if files != LinkDir::None && messages_off {
+        let field = LinkField::open(id, files, LinkAi::Off);
+        return Ok((field, (files, LinkDir::None, LinkAi::Off)));
+    }
+    Err(Error::Input(format!(
+        "{peer_name} runs an older Hoppy whose links carry files and messages in the same \
+         direction (files {}, messages {} cannot be expressed): use the same direction for \
+         both, turn messages off, or update Hoppy on {peer_name}",
+        files.as_str(),
+        msg.as_str()
+    )))
+}
+
+/// [`open_link`] with separate directions for files (`files`) and messages (`msg`), both seen
+/// from this device (spec §8.6). See [`link_open_field`] for peers with `links:1`.
+pub fn open_link_split(
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    files: LinkDir,
+    msg: LinkDir,
     ai: LinkAi,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<LinkOpenOutcome, Error> {
@@ -287,7 +342,9 @@ pub fn open_link(
         )));
     }
     let id = new_link_id();
-    let offer = control_offer(local, LinkField::open(&id, dir, ai), None);
+    let (field, (dir, msg, ai)) =
+        link_open_field(&id, &peer.device.name, peer.links, files, msg, ai)?;
+    let offer = control_offer(local, field, None);
     let (stream, route) = connect(peer, discovery, true, progress)?;
     let rules = SessionRules::link(None);
     let (outcome, key) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
@@ -297,7 +354,7 @@ pub fn open_link(
             // (another `open` filled the table meanwhile), the peer holds a link we do not:
             // it ends there by the idle rule or at our next `link_unknown`, and is harmless
             // meanwhile (only this device could use it).
-            let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true);
+            let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true).with_msg(msg);
             links
                 .table
                 .insert(link.clone())
@@ -349,7 +406,7 @@ pub fn send_files_on_link(
 ) -> Result<LinkSendOutcome, Error> {
     let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
-    let link = sendable_link(links, link_id, peer)?;
+    let link = sendable_link(links, link_id, peer, false)?;
     let mut offer = build_offer(&local.device, paths)?;
     offer.link = Some(LinkField::use_link(link_id));
     offer.channel = channel;
@@ -402,7 +459,7 @@ pub fn send_message(
     let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
     let pinned = match link_id {
-        Some(id) => Some(sendable_link(links, id, peer)?.peer_key),
+        Some(id) => Some(sendable_link(links, id, peer, true)?.peer_key),
         None => None,
     };
     let message = Message {
@@ -456,7 +513,9 @@ fn link_capable<'a>(peer: &Peer, local: &'a Local) -> Result<&'a Links, Error> {
     Ok(links)
 }
 
-fn sendable_link(links: &Links, id: &str, peer: &Peer) -> Result<Link, Error> {
+/// The link `id` with `peer`, if it lets this device send files (`message: false`) or
+/// messages (`message: true`, spec §8.6).
+fn sendable_link(links: &Links, id: &str, peer: &Peer, message: bool) -> Result<Link, Error> {
     let link = links
         .table
         .get(id)
@@ -467,13 +526,29 @@ fn sendable_link(links: &Links, id: &str, peer: &Peer) -> Result<Link, Error> {
             link.peer_name, peer.device.name
         )));
     }
-    if !link.dir.can_send() {
+    let (way, what) = if message {
+        (link.msg, "messages")
+    } else {
+        (link.dir, "files")
+    };
+    if !way.can_send() {
         return Err(Error::Input(format!(
-            "link {id} only lets {} send to this device",
-            link.peer_name
+            "link {id} does not let this device send {what} to {} ({what}: {})",
+            link.peer_name,
+            way_text(way)
         )));
     }
     Ok(link)
+}
+
+/// A direction seen from this device, for error texts.
+fn way_text(way: LinkDir) -> &'static str {
+    match way {
+        LinkDir::SendOnly => "this device only sends",
+        LinkDir::RecvOnly => "this device only receives",
+        LinkDir::Both => "both ways",
+        LinkDir::None => "none",
+    }
 }
 
 fn control_offer(local: &Local, link: LinkField, message: Option<Message>) -> Offer {
@@ -1070,13 +1145,15 @@ pub trait ReceiveHandler: Send + Sync {
     }
     /// Spec §8.3 `open`: may `offer.sender` open a link with this device? Blocking; ask the
     /// user, showing the device, `session` (trust state, SAS) and the directions **from this
-    /// device's view** (`RecvOnly` = "only receive from it"). Default: decline.
+    /// device's view** (`RecvOnly` = "only receive from it"): `dir` for files, `msg` for
+    /// messages (spec §8.6; `ai` `off` refuses messages whatever `msg` says). Default: decline.
     fn link_request(
         &self,
         _from: SocketAddr,
         _offer: &Offer,
         _session: &SessionInfo,
         _dir: LinkDir,
+        _msg: LinkDir,
         _ai: LinkAi,
     ) -> bool {
         false
@@ -1492,17 +1569,17 @@ fn receive_link_offer(
         return None;
     };
     match verdict {
-        Verdict::AskLink { dir, ai } => {
+        Verdict::AskLink { dir, msg, ai } => {
             let id = offer
                 .link
                 .as_ref()
                 .map(|f| f.id.clone())
                 .unwrap_or_default();
-            if !handler.link_request(from, &offer, &session, dir, ai) {
+            if !handler.link_request(from, &offer, &session, dir, msg, ai) {
                 reject(writer, "declined");
                 return None;
             }
-            let link = Link::new(&id, &peer.id, &peer.name, key, dir, ai, false);
+            let link = Link::new(&id, &peer.id, &peer.name, key, dir, ai, false).with_msg(msg);
             if links.table.insert(link.clone()).is_err() {
                 reject(writer, "busy"); // filled up (or the id got taken) while asking
                 return None;

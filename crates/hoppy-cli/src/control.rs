@@ -24,7 +24,9 @@
 //! refused on the socket (only in-process callers are the tray).
 //!
 //! Commands (see [`ControlState::handle`]): `status`, `devices`, `links`,
-//! `link_open {device, dir: send|recv|both (this device's view), ai: off|ask|auto}`,
+//! `link_open {device, files: send|recv|both|none, messages: send|recv|both|none (this
+//! device's view; spec §8.6; `dir` = alias of `files`; defaults both/both), ai: off|ask|auto
+//! (default ask)}`,
 //! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute], channel?}`,
 //! `send_message {to | device | link, text, kind: text|prompt, channel?}`,
 //! `inbox {after, wait_ms ≤ 300000, channel?, consume?}`. A device is an id or a
@@ -78,7 +80,7 @@ use hoppy_core::protocol::{new_token, tokens_equal};
 use hoppy_core::{
     Discovery, Error, InboxEntry, InboxKind, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome,
     LinkSendOutcome, Local, Peer, Progress, SendOutcome, TextKind, TrustState, close_link,
-    open_link, send_files_on_channel, send_files_on_link, send_message, send_to_peer,
+    open_link_split, send_files_on_channel, send_files_on_link, send_message, send_to_peer,
 };
 use serde_json::{Value, json};
 
@@ -133,7 +135,8 @@ impl From<bool> for Consent {
 pub trait ControlUi: Send + Sync {
     /// ADR 0012 point 3: a program (`requested_by`: `"ai"` for `hoppy mcp`, `"cli"` for
     /// `hoppy link open`) asks to open a link with `device`. Blocking; ask the local user,
-    /// showing who asked, the device and `dir` (this device's view) / `ai`. `trust` /
+    /// showing who asked, the device and `terms` (files and messages directions from this
+    /// device's view, spec §8.6, and the AI mode). `trust` /
     /// `fingerprint`: what this device remembers about it (`None` / `""` = never seen); spec
     /// §8.4: anything but [`TrustState::Verified`] SHOULD warn "compare the 4 emoji first".
     /// Offer "don't ask again until Hoppy closes" only when `fingerprint` is not empty (a
@@ -141,8 +144,7 @@ pub trait ControlUi: Send + Sync {
     fn confirm_ai_link(
         &self,
         device: &Peer,
-        dir: LinkDir,
-        ai: LinkAi,
+        terms: LinkTerms,
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
@@ -162,7 +164,7 @@ pub trait ControlUi: Send + Sync {
             "🔗 Link {} opened with {} ({})",
             link.id,
             display_name(&link.peer_name),
-            describe_link(link.dir, link.ai)
+            describe_link(LinkTerms::of(link))
         ));
     }
     /// A link closed through this channel (default: [`Self::notify`]).
@@ -183,19 +185,101 @@ pub fn requester_label(requested_by: &str) -> &'static str {
     }
 }
 
+/// What a link allows, from this device's view (spec §8.6): the direction of files, the
+/// direction of messages and what happens to messages (`ai`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkTerms {
+    pub files: LinkDir,
+    pub messages: LinkDir,
+    pub ai: LinkAi,
+}
+
+impl LinkTerms {
+    /// What `hoppy link open`, `open_link` (MCP) and the tray propose: files and messages
+    /// both ways, each message confirmed by the receiving user.
+    pub const DEFAULT: Self = Self {
+        files: LinkDir::Both,
+        messages: LinkDir::Both,
+        ai: LinkAi::Ask,
+    };
+
+    pub fn of(link: &Link) -> Self {
+        Self {
+            files: link.dir,
+            messages: link.msg,
+            ai: link.ai,
+        }
+    }
+
+    /// Messages can travel at all (a direction other than `none`, and `ai` not `off`).
+    pub fn has_messages(self) -> bool {
+        self.messages != LinkDir::None && self.ai != LinkAi::Off
+    }
+}
+
+/// "both ways" / "only from this device" / … for one direction seen from this device.
+pub fn way_words(dir: LinkDir) -> &'static str {
+    match dir {
+        LinkDir::SendOnly => "only from this device",
+        LinkDir::RecvOnly => "only to this device",
+        LinkDir::Both => "both ways",
+        LinkDir::None => "none",
+    }
+}
+
 /// One line describing what a link lets each side do, from this device's view.
-pub fn describe_link(dir: LinkDir, ai: LinkAi) -> String {
-    let directions = match dir {
-        LinkDir::SendOnly => "this device only sends",
-        LinkDir::RecvOnly => "this device only receives",
-        LinkDir::Both => "files both ways",
+pub fn describe_link(t: LinkTerms) -> String {
+    let files = match t.files {
+        LinkDir::None => "no files".to_string(),
+        d => format!("files {} without a question per file", way_words(d)),
     };
-    let messages = match ai {
-        LinkAi::Off => "no messages",
-        LinkAi::Ask => "each message confirmed by the receiving user",
-        LinkAi::Auto => "messages delivered without asking",
+    let messages = if !t.has_messages() {
+        "no messages".to_string()
+    } else {
+        let how = match t.ai {
+            LinkAi::Auto => "delivered without asking",
+            _ => "each confirmed by the receiving user",
+        };
+        format!("messages {}, {how}", way_words(t.messages))
     };
-    format!("{directions} without a question per file, {messages}")
+    format!("{files}; {messages}")
+}
+
+/// A direction argument (`send`, `recv`, `both`, `none`) of a request.
+fn dir_arg(req: &Value, key: &str) -> Result<Option<LinkDir>> {
+    match &req[key] {
+        Value::Null => Ok(None),
+        Value::String(s) => LinkDir::parse(s.trim())
+            .map(Some)
+            .with_context(|| format!("\"{key}\" is send, recv, both or none")),
+        _ => bail!("\"{key}\" is send, recv, both or none"),
+    }
+}
+
+/// The terms of a `link_open` request: `files` (alias `dir`), `messages`, `ai`; defaults
+/// [`LinkTerms::DEFAULT`]. A link must allow files or messages.
+pub fn link_terms_arg(req: &Value) -> Result<LinkTerms> {
+    let files = match dir_arg(req, "files")? {
+        Some(d) => d,
+        None => dir_arg(req, "dir")?.unwrap_or(LinkDir::Both),
+    };
+    let messages = dir_arg(req, "messages")?.unwrap_or(LinkDir::Both);
+    let ai = match req["ai"].as_str() {
+        None => LinkAi::Ask,
+        Some(s) => LinkAi::parse(s.trim()).context("\"ai\" is off, ask or auto")?,
+    };
+    let terms = LinkTerms {
+        files,
+        messages,
+        ai,
+    };
+    if files == LinkDir::None && !terms.has_messages() {
+        bail!(
+            "a link must allow files or messages (files none needs messages other than none, \
+             and ai not off)"
+        );
+    }
+    Ok(terms)
 }
 
 /// The `hoppy receive` [`ControlUi`]: the same console/dialog question as the receiver's
@@ -260,8 +344,7 @@ impl ControlUi for PromptUi {
     fn confirm_ai_link(
         &self,
         device: &Peer,
-        dir: LinkDir,
-        ai: LinkAi,
+        terms: LinkTerms,
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
@@ -271,7 +354,7 @@ impl ControlUi for PromptUi {
             requester_label(requested_by),
             display_name(&device.device.name),
             display_platform(&device.device.platform),
-            describe_link(dir, ai),
+            describe_link(terms),
             trust_note(trust, fingerprint),
         );
         let remember = (!fingerprint.is_empty()).then_some(
@@ -326,8 +409,8 @@ pub struct ControlState {
 /// A question the local user stopped ([`Consent::YesUntilExit`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Allow {
-    /// `link_open` with exactly these options.
-    Link { dir: LinkDir, ai: LinkAi },
+    /// `link_open` with exactly these options (files, messages and AI mode).
+    Link(LinkTerms),
     /// AI `send_files` on an `ask` link.
     Files,
 }
@@ -682,16 +765,24 @@ fn unix(t: std::time::SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// JSON view of a link (directions from this device).
+/// JSON view of a link (directions from this device): `files` (also as `dir`, older clients)
+/// and `messages` (spec §8.6); `can_send`/`can_receive` are about files,
+/// `can_send_messages`/`can_receive_messages` about messages (`ai` `off` = neither).
 pub fn link_json(l: &Link) -> Value {
+    let messages_on = l.ai != LinkAi::Off;
     json!({
         "id": l.id,
         "device_id": l.peer_id,
         "device_name": l.peer_name,
+        "files": l.dir.as_str(),
+        "messages": l.msg.as_str(),
         "dir": l.dir.as_str(),
         "ai": l.ai.as_str(),
+        "summary": describe_link(LinkTerms::of(l)),
         "can_send": l.dir.can_send(),
         "can_receive": l.dir.can_receive(),
+        "can_send_messages": messages_on && l.msg.can_send(),
+        "can_receive_messages": messages_on && l.msg.can_receive(),
         "opened_by_me": l.opened_by_me,
         "created_unix": l.created_unix,
         "fingerprint": l.peer_fingerprint(),
@@ -969,14 +1060,7 @@ impl ControlState {
     fn link_open(&self, req: &Value) -> Result<Value> {
         let by = requested_by(req);
         let device = str_arg(req, "device")?;
-        let dir = match req["dir"].as_str() {
-            None => LinkDir::Both,
-            Some(s) => LinkDir::parse(s).context("\"dir\" is send, recv or both")?,
-        };
-        let ai = match req["ai"].as_str() {
-            None => LinkAi::Ask,
-            Some(s) => LinkAi::parse(s).context("\"ai\" is off, ask or auto")?,
-        };
+        let terms = link_terms_arg(req)?;
         let peer = self.find_peer(device, by)?;
         if !peer.supports_links() {
             bail!(
@@ -985,14 +1069,25 @@ impl ControlState {
             );
         }
         // ADR 0012 point 3: never silent, whoever asked, unless the user ticked "don't ask
-        // again until Hoppy closes" for this device (same key) and these options; spec §8.4:
-        // show the trust state.
+        // again until Hoppy closes" for this device (same key) and these options (files,
+        // messages and AI mode); spec §8.4: show the trust state. A combination an older peer
+        // cannot take (spec §8.6) is refused before asking.
+        let id = hoppy_core::links::new_link_id();
+        hoppy_core::link_open_field(
+            &id,
+            &display_name(&peer.device.name),
+            peer.links,
+            terms.files,
+            terms.messages,
+            terms.ai,
+        )
+        .map_err(friendly)?;
         let (trust, fingerprint) = self.trust_of(&peer.device.id);
-        let what = Allow::Link { dir, ai };
+        let what = Allow::Link(terms);
         if !self.allowed.allows(&what, &peer.device.id, &fingerprint) {
             match self
                 .ui
-                .confirm_ai_link(&peer, dir, ai, by, trust, &fingerprint)
+                .confirm_ai_link(&peer, terms, by, trust, &fingerprint)
             {
                 Consent::No => {
                     bail!("not allowed on this device: the user said no (or did not answer)")
@@ -1002,12 +1097,13 @@ impl ControlState {
             }
         }
         let mut code = None;
-        let outcome = open_link(
+        let outcome = open_link_split(
             &peer,
             &self.local,
             Some(&self.discovery),
-            dir,
-            ai,
+            terms.files,
+            terms.messages,
+            terms.ai,
             &mut |p| {
                 if let Progress::Session(s) = p {
                     code = s.sas.map(|s| s.text);
@@ -1088,9 +1184,16 @@ impl ControlState {
         }
     }
 
-    /// The link to send on, if it lets this device send (else a normal offer is used).
-    fn sending_link(target: &Target) -> Option<&Link> {
-        target.link.as_ref().filter(|l| l.dir.can_send())
+    /// The link to send files (`message: false`) or a message on, if it lets this device
+    /// send them (spec §8.6; else a normal offer is used).
+    fn sending_link(target: &Target, message: bool) -> Option<&Link> {
+        target.link.as_ref().filter(|l| {
+            if message {
+                l.msg.can_send()
+            } else {
+                l.dir.can_send()
+            }
+        })
     }
 
     fn send_files(&self, req: &Value) -> Result<Value> {
@@ -1119,12 +1222,13 @@ impl ControlState {
             && req["link"].is_string()
         {
             bail!(
-                "link {} only lets {} send to this device",
+                "link {} does not let this device send files to {} (files: {})",
                 l.id,
-                display_name(&l.peer_name)
+                display_name(&l.peer_name),
+                way_words(l.dir)
             );
         }
-        let link = Self::sending_link(&target);
+        let link = Self::sending_link(&target, false);
         self.check_ai_allowed(req, &target.peer, link)?;
         let name = display_name(&target.peer.device.name);
         // ADR 0012: files asked by an AI on a link that is not `ai: auto` → the local user
@@ -1192,15 +1296,16 @@ impl ControlState {
             _ => TextKind::Text,
         };
         let target = self.target(req)?;
-        let link = Self::sending_link(&target);
+        let link = Self::sending_link(&target, true);
         if link.is_none()
             && let Some(l) = &target.link
             && req["link"].is_string()
         {
             bail!(
-                "link {} only lets {} send to this device",
+                "link {} does not let this device send messages to {} (messages: {})",
                 l.id,
-                display_name(&l.peer_name)
+                display_name(&l.peer_name),
+                way_words(l.msg)
             );
         }
         self.check_ai_allowed(req, &target.peer, link)?;
@@ -1390,8 +1495,7 @@ mod tests {
         fn confirm_ai_link(
             &self,
             d: &Peer,
-            _: LinkDir,
-            _: LinkAi,
+            _: LinkTerms,
             by: &str,
             trust: Option<TrustState>,
             fp: &str,
@@ -1854,39 +1958,70 @@ mod tests {
         let a = Allowances::default();
         a.allow(Allow::Files, "x", "");
         assert!(!a.allows(&Allow::Files, "x", ""));
-        a.allow(
-            Allow::Link {
-                dir: LinkDir::Both,
-                ai: LinkAi::Ask,
+        let both = LinkTerms::DEFAULT;
+        a.allow(Allow::Link(both), "x", "fp");
+        assert!(a.allows(&Allow::Link(both), "x", "fp"));
+        // Spec §8.6: files, messages and AI mode must all match.
+        for other in [
+            LinkTerms {
+                ai: LinkAi::Auto,
+                ..both
             },
-            "x",
-            "fp",
-        );
-        assert!(a.allows(
-            &Allow::Link {
-                dir: LinkDir::Both,
-                ai: LinkAi::Ask
+            LinkTerms {
+                files: LinkDir::SendOnly,
+                ..both
             },
-            "x",
-            "fp"
-        ));
-        assert!(!a.allows(
-            &Allow::Link {
-                dir: LinkDir::Both,
-                ai: LinkAi::Auto
+            LinkTerms {
+                messages: LinkDir::None,
+                ..both
             },
-            "x",
-            "fp"
-        ));
+        ] {
+            assert!(!a.allows(&Allow::Link(other), "x", "fp"), "{other:?}");
+        }
         assert!(!a.allows(&Allow::Files, "x", "fp"));
-        assert!(!a.allows(
-            &Allow::Link {
-                dir: LinkDir::Both,
-                ai: LinkAi::Ask
-            },
-            "x",
-            "other"
-        ));
+        assert!(!a.allows(&Allow::Link(both), "x", "other"));
+    }
+
+    /// `link_open` terms (spec §8.6): `files` (alias `dir`), `messages`, `ai`; defaults
+    /// both/both/ask; a link that allows nothing is refused.
+    #[test]
+    fn link_terms_from_requests() {
+        let t = |v: Value| link_terms_arg(&v);
+        assert_eq!(t(json!({})).unwrap(), LinkTerms::DEFAULT);
+        let got = t(json!({"files": "none", "messages": "both", "ai": "auto"})).unwrap();
+        assert_eq!(
+            (got.files, got.messages, got.ai),
+            (LinkDir::None, LinkDir::Both, LinkAi::Auto)
+        );
+        assert_eq!(t(json!({"dir": "send"})).unwrap().files, LinkDir::SendOnly);
+        assert_eq!(
+            t(json!({"dir": "send", "files": "recv"})).unwrap().files,
+            LinkDir::RecvOnly,
+            "files wins over its alias"
+        );
+        for bad in [
+            json!({"files": "none", "messages": "none"}),
+            json!({"files": "none", "ai": "off"}),
+            json!({"files": "sideways"}),
+            json!({"messages": 3}),
+            json!({"ai": "maybe"}),
+        ] {
+            assert!(t(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            describe_link(LinkTerms::DEFAULT),
+            "files both ways without a question per file; messages both ways, each confirmed by \
+             the receiving user"
+        );
+        let one_way = LinkTerms {
+            files: LinkDir::SendOnly,
+            messages: LinkDir::None,
+            ai: LinkAi::Auto,
+        };
+        assert_eq!(
+            describe_link(one_way),
+            "files only from this device without a question per file; no messages"
+        );
     }
 
     #[test]

@@ -126,11 +126,11 @@ impl Offer {
             if !is_valid_token(&link.id) {
                 return Err(INVALID);
             }
-            let has_options = link.dir.is_some() || link.ai.is_some();
+            let has_options = link.dir.is_some() || link.ai.is_some() || link.msg.is_some();
             match link.op {
                 LinkOp::Open | LinkOp::Close => {
                     let options_ok = if link.op == LinkOp::Open {
-                        link.dir.is_some() && link.ai.is_some()
+                        link.open_terms().is_some()
                     } else {
                         !has_options
                     };
@@ -180,9 +180,9 @@ pub enum LinkOp {
     Use,
 }
 
-/// Directions of a link. On the wire (`link.dir` of an `open`) it is seen **from the
-/// opener**: `send` = opener → peer only, `recv` = peer → opener only. In a
-/// [`crate::links::Link`] it is seen from this device.
+/// One direction setting of a link (files: `link.dir`; messages: `link.msg`, spec §8.6). On
+/// the wire (an `open`) it is seen **from the opener**: `send` = opener → peer only, `recv`
+/// = peer → opener only. In a [`crate::links::Link`] it is seen from this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkDir {
     /// This side only sends (wire `send`).
@@ -193,6 +193,9 @@ pub enum LinkDir {
     RecvOnly,
     #[serde(rename = "both")]
     Both,
+    /// Neither side (wire `none`, spec §8.6): only toward peers with `links ≥ 2`.
+    #[serde(rename = "none")]
+    None,
 }
 
 impl LinkDir {
@@ -202,25 +205,27 @@ impl LinkDir {
             Self::SendOnly => Self::RecvOnly,
             Self::RecvOnly => Self::SendOnly,
             Self::Both => Self::Both,
+            Self::None => Self::None,
         }
     }
 
     /// May this side send on the link?
     pub fn can_send(self) -> bool {
-        self != Self::RecvOnly
+        matches!(self, Self::SendOnly | Self::Both)
     }
 
     /// May this side receive on the link?
     pub fn can_receive(self) -> bool {
-        self != Self::SendOnly
+        matches!(self, Self::RecvOnly | Self::Both)
     }
 
-    /// Wire string (`send`, `recv`, `both`).
+    /// Wire string (`send`, `recv`, `both`, `none`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SendOnly => "send",
             Self::RecvOnly => "recv",
             Self::Both => "both",
+            Self::None => "none",
         }
     }
 
@@ -229,6 +234,7 @@ impl LinkDir {
             "send" => Some(Self::SendOnly),
             "recv" => Some(Self::RecvOnly),
             "both" => Some(Self::Both),
+            "none" => Some(Self::None),
             _ => None,
         }
     }
@@ -265,26 +271,41 @@ impl LinkAi {
     }
 }
 
-/// The `link` member of an Offer. Field order is part of the vectors.
+/// The `link` member of an Offer. Field order is part of the vectors: op, id, dir, ai, msg.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkField {
     pub op: LinkOp,
     pub id: String,
-    /// `open` only, seen from the opener.
+    /// `open` only: direction of **files**, seen from the opener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<LinkDir>,
     /// `open` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<LinkAi>,
+    /// `open` only, optional (spec §8.6): direction of **messages**, seen from the opener;
+    /// absent = the same as `dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<LinkDir>,
 }
 
 impl LinkField {
+    /// An `open` whose messages go the same way as the files (no `msg` member).
     pub fn open(id: &str, dir: LinkDir, ai: LinkAi) -> Self {
         Self {
             op: LinkOp::Open,
             id: id.to_string(),
             dir: Some(dir),
             ai: Some(ai),
+            msg: None,
+        }
+    }
+
+    /// An `open` with separate directions (spec §8.6): `msg` is sent only when it differs
+    /// from `dir`. Only toward peers with `links ≥ 2`.
+    pub fn open_split(id: &str, dir: LinkDir, msg: LinkDir, ai: LinkAi) -> Self {
+        Self {
+            msg: (msg != dir).then_some(msg),
+            ..Self::open(id, dir, ai)
         }
     }
 
@@ -294,6 +315,7 @@ impl LinkField {
             id: id.to_string(),
             dir: None,
             ai: None,
+            msg: None,
         }
     }
 
@@ -303,7 +325,21 @@ impl LinkField {
             id: id.to_string(),
             dir: None,
             ai: None,
+            msg: None,
         }
+    }
+
+    /// The terms of a valid `open` (spec §8.2, §8.6), seen from the opener: (files direction,
+    /// messages direction, ai). `None` if `dir` or `ai` is missing, `dir:"none"` comes
+    /// without `msg`, or the link would allow nothing.
+    pub fn open_terms(&self) -> Option<(LinkDir, LinkDir, LinkAi)> {
+        let (dir, ai) = (self.dir?, self.ai?);
+        if dir == LinkDir::None && self.msg.is_none() {
+            return None;
+        }
+        let msg = self.msg.unwrap_or(dir);
+        let nothing = dir == LinkDir::None && (msg == LinkDir::None || ai == LinkAi::Off);
+        (!nothing).then_some((dir, msg, ai))
     }
 }
 
@@ -887,7 +923,7 @@ mod tests {
             assert_eq!(h.links, want, "{hello}");
         }
         let views = v["dir_views"].as_object().unwrap();
-        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), 4, "send, recv, both, none (spec §8.6)");
         for (opener, receiver) in views {
             let dir = LinkDir::parse(opener).unwrap();
             assert_eq!(dir.flipped().as_str(), receiver.as_str().unwrap());

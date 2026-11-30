@@ -1,6 +1,7 @@
 //! Links and messages (spec §8, ADR 0012): the in-memory link table and message inbox.
 //!
-//! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*. Links
+//! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*; the
+//! directions of files ([`Link::dir`]) and of messages ([`Link::msg`]) may differ (spec §8.6). Links
 //! are **never persisted**: a restart ends them. They end on `close`, on the peer's `bye`,
 //! after [`LINK_IDLE`] without a sign of life from the peer (a datagram, or a session on the
 //! link), and on `link_unknown`. A session that claims a linked peer's id with another key is
@@ -52,8 +53,11 @@ pub struct Link {
     /// The peer's static public key from the session that opened the link: every `use`
     /// and `close` must come from a session with this key.
     pub peer_key: [u8; 32],
-    /// Directions seen from **this** device.
+    /// Direction of **files**, seen from **this** device.
     pub dir: LinkDir,
+    /// Direction of **messages**, seen from this device (spec §8.6; the same as `dir` when the
+    /// `open` had no `msg`). `ai` `off` still refuses every message.
+    pub msg: LinkDir,
     pub ai: LinkAi,
     /// This device sent the `open`.
     pub opened_by_me: bool,
@@ -66,7 +70,8 @@ pub struct Link {
 }
 
 impl Link {
-    /// A link record for a session with `peer_key` (fresh `created`/`last_seen`).
+    /// A link record for a session with `peer_key` (fresh `created`/`last_seen`); messages go
+    /// the same way as files (see [`Link::with_msg`]).
     pub fn new(
         id: &str,
         peer_id: &str,
@@ -83,12 +88,24 @@ impl Link {
             peer_name: peer_name.to_string(),
             peer_key,
             dir,
+            msg: dir,
             ai,
             opened_by_me,
             created: now,
             created_unix: crate::trust::unix_now(),
             last_seen: now,
         }
+    }
+
+    /// Sets the messages direction (spec §8.6), seen from this device.
+    pub fn with_msg(mut self, msg: LinkDir) -> Self {
+        self.msg = msg;
+        self
+    }
+
+    /// May this device send messages on the link (direction and `ai`)?
+    pub fn can_send_messages(&self) -> bool {
+        self.msg.can_send() && self.ai != LinkAi::Off
     }
 
     /// The peer's key fingerprint (spec §7.5), for UIs.
@@ -406,8 +423,13 @@ pub enum Verdict {
     Blocked,
     /// Plain files: ask the user. Carries the sanitized names (spec §4).
     AskFiles(Vec<String>),
-    /// `open`: ask the user; `dir` is seen from this device.
-    AskLink { dir: LinkDir, ai: LinkAi },
+    /// `open`: ask the user; `dir` (files) and `msg` (messages, spec §8.6) are seen from this
+    /// device.
+    AskLink {
+        dir: LinkDir,
+        msg: LinkDir,
+        ai: LinkAi,
+    },
     /// A message without a link, or on a link with `ai: ask`: ask the user.
     AskMessage(Option<Link>),
     /// `close`: accept and answer Result ok, no question (the caller removes the link if the
@@ -470,7 +492,7 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
     };
     match field.op {
         LinkOp::Open => {
-            let (Some(dir), Some(ai)) = (field.dir, field.ai) else {
+            let Some((dir, msg, ai)) = field.open_terms() else {
                 return Verdict::Reject("invalid_offer"); // `validate` already refused it
             };
             if table.room_for(Some(&field.id), s.id).is_err() {
@@ -478,6 +500,7 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
             }
             Verdict::AskLink {
                 dir: dir.flipped(),
+                msg: msg.flipped(),
                 ai,
             }
         }
@@ -489,7 +512,13 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
             let Some(link) = found else {
                 return Verdict::Reject("link_unknown");
             };
-            if !link.dir.can_receive() {
+            // Spec §8.6: files and messages each have their own direction.
+            let way = if offer.message.is_some() {
+                link.msg
+            } else {
+                link.dir
+            };
+            if !way.can_receive() {
                 return Verdict::Reject("link_direction");
             }
             if offer.message.is_some() {
@@ -926,15 +955,21 @@ mod tests {
                 let t = LinkTable::new();
                 for e in entries {
                     let s = |k: &str| e[k].as_str().unwrap();
+                    let dir = LinkDir::parse(s("dir")).unwrap();
+                    // Spec §8.6: `msg` (messages, this device's view) absent = `dir`.
+                    let msg = e["msg"]
+                        .as_str()
+                        .map_or(dir, |m| LinkDir::parse(m).unwrap());
                     let link = Link::new(
                         s("id"),
                         s("peer_id"),
                         "P",
                         key(s("peer_key")),
-                        LinkDir::parse(s("dir")).unwrap(),
+                        dir,
                         LinkAi::parse(s("ai")).unwrap(),
                         false,
-                    );
+                    )
+                    .with_msg(msg);
                     t.insert(link).unwrap();
                 }
                 t

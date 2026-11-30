@@ -83,9 +83,9 @@ impl Security {
 
 // ---------------------------------------------------------------- link vocabulary
 
-/// Directions of a link **as seen from this device** (spec §8.2 sends them as seen from
-/// the opener: use [`LinkWay::from_peer_open`] for a request, [`LinkWay::wire`] when we
-/// open one).
+/// One direction of a link (files, or messages: spec §8.6) **as seen from this device**
+/// (spec §8.2 sends them as seen from the opener: use [`LinkWay::from_peer_open`] for a
+/// request, [`LinkWay::wire`] when we open one).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkWay {
@@ -95,10 +95,18 @@ pub enum LinkWay {
     SendOnly,
     /// This device only receives.
     RecvOnly,
+    /// Neither way (no files, or no messages, on this link).
+    None,
 }
 
 impl LinkWay {
-    pub const ALL: [LinkWay; 3] = [LinkWay::Both, LinkWay::SendOnly, LinkWay::RecvOnly];
+    /// The options of the "open a link" page, in order: both, send only, receive only, none.
+    pub const ALL: [LinkWay; 4] = [
+        LinkWay::Both,
+        LinkWay::SendOnly,
+        LinkWay::RecvOnly,
+        LinkWay::None,
+    ];
 
     /// `link.dir` of a peer's `open` (seen from the peer) → seen from here.
     pub fn from_peer_open(wire: &str) -> Option<Self> {
@@ -106,6 +114,7 @@ impl LinkWay {
             "both" => LinkWay::Both,
             "send" => LinkWay::RecvOnly,
             "recv" => LinkWay::SendOnly,
+            "none" => LinkWay::None,
             _ => return None,
         })
     }
@@ -116,6 +125,7 @@ impl LinkWay {
             LinkWay::Both => "both",
             LinkWay::SendOnly => "send",
             LinkWay::RecvOnly => "recv",
+            LinkWay::None => "none",
         }
     }
 }
@@ -135,6 +145,8 @@ pub enum AiMode {
 
 impl AiMode {
     pub const ALL: [AiMode; 3] = [AiMode::Off, AiMode::Ask, AiMode::Auto];
+    /// The "AI mode" options of the "open a link" page (no messages = messages "none").
+    pub const CHOICES: [AiMode; 2] = [AiMode::Ask, AiMode::Auto];
 
     pub fn from_wire(wire: &str) -> Option<Self> {
         Some(match wire {
@@ -275,8 +287,10 @@ pub struct AboutPage {
 pub struct LinkRequest {
     pub name: String,
     pub platform: String,
-    /// Seen from this device.
+    /// Files, seen from this device.
     pub way: LinkWay,
+    /// Messages, seen from this device (spec §8.6).
+    pub msg: LinkWay,
     pub ai: AiMode,
     pub trust: LinkTrust,
     /// A known device already uses this name (`SessionInfo::name_matches_known`).
@@ -287,14 +301,21 @@ pub struct LinkRequest {
 }
 
 impl LinkRequest {
-    /// From the opener's device info, the link's options as seen from here
-    /// ([`LinkWay::from_peer_open`], [`AiMode::from_wire`]) and the session.
-    pub fn new(sender: &DeviceInfo, way: LinkWay, ai: AiMode, session: &SessionInfo) -> Self {
+    /// From the opener's device info, the link's options as seen from here (files `way`,
+    /// messages `msg`: [`LinkWay::from_peer_open`]; [`AiMode::from_wire`]) and the session.
+    pub fn new(
+        sender: &DeviceInfo,
+        way: LinkWay,
+        msg: LinkWay,
+        ai: AiMode,
+        session: &SessionInfo,
+    ) -> Self {
         let s = gui::strings();
         LinkRequest {
             name: display_name(&sender.name),
             platform: platform_label(&sender.platform),
             way,
+            msg,
             ai,
             trust: LinkTrust::of(session.trust),
             name_clash: session.name_matches_known,
@@ -304,14 +325,16 @@ impl LinkRequest {
     }
 }
 
-/// Opening a link with a device: the user picks directions and AI messages.
+/// Opening a link with a device: the user picks the files direction, the AI messages
+/// direction (spec §8.6) and the AI mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkOpen {
     pub name: String,
     pub platform: String,
     pub trust: LinkTrust,
-    /// Preselected (default: both ways, AI asks).
+    /// Preselected (default: files both ways, messages both ways, AI asks).
     pub way: LinkWay,
+    pub msg: LinkWay,
     pub ai: AiMode,
 }
 
@@ -322,6 +345,7 @@ impl LinkOpen {
             platform: platform_label(&peer.platform),
             trust: LinkTrust::of(trust),
             way: LinkWay::Both,
+            msg: LinkWay::Both,
             ai: AiMode::Ask,
         }
     }
@@ -443,7 +467,10 @@ pub fn clean_message(raw: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveLink {
     pub name: String,
+    /// Files, seen from this device.
     pub way: LinkWay,
+    /// Messages, seen from this device (spec §8.6).
+    pub msg: LinkWay,
     pub ai: AiMode,
     /// AI messages arrive without asking because the user ticked "don't ask again until
     /// Hoppy closes" (shown as "automatic until Hoppy closes").
@@ -456,10 +483,11 @@ pub struct ActiveLink {
 }
 
 impl ActiveLink {
-    pub fn new(peer_name: &str, way: LinkWay, ai: AiMode) -> Self {
+    pub fn new(peer_name: &str, way: LinkWay, msg: LinkWay, ai: AiMode) -> Self {
         ActiveLink {
             name: display_name(peer_name),
             way,
+            msg,
             ai,
             auto_until_exit: false,
             device_only: false,
@@ -471,6 +499,7 @@ impl ActiveLink {
         ActiveLink {
             name: display_name(peer_name),
             way: LinkWay::Both,
+            msg: LinkWay::Both,
             ai: AiMode::Auto,
             auto_until_exit: true,
             device_only: true,
@@ -483,12 +512,23 @@ impl ActiveLink {
         self
     }
 
-    fn ai_line(&self, t: &Texts) -> String {
-        if self.auto_until_exit {
-            t.links_auto_until_exit.to_owned()
+    /// "Files: … · AI messages: …" for the list (both directions, spec §8.6).
+    fn detail(&self, t: &Texts) -> String {
+        let messages = if self.auto_until_exit && messages_on(self.msg, self.ai) {
+            format!(
+                "{} · {}",
+                way_text(t, self.msg, &self.name),
+                t.links_auto_until_exit
+            )
         } else {
-            ai_text(t, self.ai).to_owned()
-        }
+            messages_text(t, self.msg, self.ai, &self.name)
+        };
+        format!(
+            "{}: {} · {}: {messages}",
+            t.files_label,
+            way_text(t, self.way, &self.name),
+            t.ai_label
+        )
     }
 }
 
@@ -577,6 +617,9 @@ impl Page {
                 (420.0, 470.0)
             }
             Page::About(_) => (420.0, 560.0),
+            // Three groups of options (spec §8.6): a little taller; it still scrolls on small
+            // screens.
+            Page::LinkOpen(_) => (420.0, 680.0),
             _ => (420.0, 600.0),
         }
     }
@@ -626,8 +669,12 @@ pub enum Reply {
     Shown,
     /// A button id (`BTN_*`, or [`LINK_DECLINE`]…).
     Choice { id: u32 },
-    /// "Open link" with these options.
-    Link { way: LinkWay, ai: AiMode },
+    /// "Open link" with these options: files `way`, messages `msg` (spec §8.6), `ai`.
+    Link {
+        way: LinkWay,
+        msg: LinkWay,
+        ai: AiMode,
+    },
     /// The button of row `i` (unlink: the window stays open; trusted: closes).
     Row { i: u32 },
 }
@@ -661,6 +708,7 @@ pub struct DialogFlow {
     page: Page,
     armed: bool,
     way: LinkWay,
+    msg: LinkWay,
     ai: AiMode,
     copied: bool,
     /// The "don't ask again" box is ticked.
@@ -671,9 +719,9 @@ pub struct DialogFlow {
 
 impl DialogFlow {
     pub fn new(page: Page) -> Self {
-        let (way, ai) = match &page {
-            Page::LinkOpen(p) => (p.way, p.ai),
-            _ => (LinkWay::Both, AiMode::Ask),
+        let (way, msg, ai) = match &page {
+            Page::LinkOpen(p) => (p.way, p.msg, p.ai),
+            _ => (LinkWay::Both, LinkWay::Both, AiMode::Ask),
         };
         let rows = match &page {
             Page::Trusted { rows } => rows.len(),
@@ -684,6 +732,7 @@ impl DialogFlow {
             armed: !page.unrequested(),
             page,
             way,
+            msg,
             ai,
             copied: false,
             remember: false,
@@ -703,6 +752,14 @@ impl DialogFlow {
 
     pub fn arm(&mut self) {
         self.armed = true;
+    }
+
+    /// "Open a link" with files and messages both `none` (or messages off): not allowed
+    /// (spec §8.6), the Link button stays disabled.
+    fn allows_nothing(&self) -> bool {
+        matches!(self.page, Page::LinkOpen(_))
+            && self.way == LinkWay::None
+            && !messages_on(self.msg, self.ai)
     }
 
     /// The page's "don't ask again" checkbox, if it has one.
@@ -801,7 +858,7 @@ impl DialogFlow {
                 else {
                     return Vec::new();
                 };
-                if guarded && !self.armed {
+                if guarded && !self.armed || i == LINK_OPEN && self.allows_nothing() {
                     return Vec::new();
                 }
                 vec![Step::Finish(self.answer(i))]
@@ -811,7 +868,8 @@ impl DialogFlow {
                     let v = v as usize;
                     match g {
                         0 if v < LinkWay::ALL.len() => self.way = LinkWay::ALL[v],
-                        1 if v < AiMode::ALL.len() => self.ai = AiMode::ALL[v],
+                        1 if v < LinkWay::ALL.len() => self.msg = LinkWay::ALL[v],
+                        2 if v < AiMode::CHOICES.len() => self.ai = AiMode::CHOICES[v],
                         _ => {}
                     }
                 }
@@ -853,6 +911,7 @@ impl DialogFlow {
         match (&self.page, id) {
             (Page::LinkOpen(_), LINK_OPEN) => Some(Reply::Link {
                 way: self.way,
+                msg: self.msg,
                 ai: self.ai,
             }),
             (Page::LinkOpen(_) | Page::Devices { .. }, _) | (_, LIST_DONE) => None,
@@ -871,7 +930,8 @@ impl DialogFlow {
         v.buttons = buttons
             .into_iter()
             .map(|(mut b, guarded)| {
-                b.disabled = guarded && !self.armed;
+                b.disabled =
+                    guarded && !self.armed || b.i == Some(LINK_OPEN) && self.allows_nothing();
                 b
             })
             .collect();
@@ -998,12 +1058,13 @@ impl DialogFlow {
                 v.header = p.platform.clone();
                 v.text = t.req_text.to_owned();
                 v.facts = vec![
-                    fact(t.direction, &way_text(t, p.way, &p.name)),
-                    fact(t.ai_label, ai_text(t, p.ai)),
+                    fact(t.files_label, &way_text(t, p.way, &p.name)),
+                    fact(t.ai_label, &messages_text(t, p.msg, p.ai, &p.name)),
                     fact(t.security, trust_text(t, p.trust)),
                 ];
+                let auto = p.ai == AiMode::Auto && messages_on(p.msg, p.ai);
                 let mut notes = Vec::new();
-                if p.ai == AiMode::Auto {
+                if auto {
                     notes.push(t.ai_auto_warn.to_owned());
                 }
                 if p.name_clash {
@@ -1013,7 +1074,7 @@ impl DialogFlow {
                     notes.push(fill(t.verify_first, &[("name", &p.name)]));
                 }
                 v.note = notes.join("\n");
-                if p.ai == AiMode::Auto || p.name_clash {
+                if auto || p.name_clash {
                     v.tone = Tone::Warn;
                 }
                 v.code = p.code.as_ref().map(|c| code_panel(s, c, ""));
@@ -1029,52 +1090,75 @@ impl DialogFlow {
                 v.title = fill(t.open_title, &[("name", &p.name)]);
                 v.header = p.platform.clone();
                 v.text = t.open_text.to_owned();
+                let name = [("name", p.name.as_str())];
+                let ways = |hints: [&str; 4], on: LinkWay| GroupView {
+                    label: String::new(),
+                    options: LinkWay::ALL
+                        .iter()
+                        .zip(hints)
+                        .map(|(&w, hint)| OptionView {
+                            label: option_text(t, w).to_owned(),
+                            hint: fill(hint, &name),
+                            on: w == on,
+                        })
+                        .collect(),
+                };
+                let files = [
+                    t.way_both_hint,
+                    t.way_send_hint,
+                    t.way_recv_hint,
+                    t.files_none_hint,
+                ];
+                let messages = [
+                    t.msg_both_hint,
+                    t.msg_send_hint,
+                    t.msg_recv_hint,
+                    t.msg_none_hint,
+                ];
                 v.groups = vec![
                     GroupView {
-                        label: t.direction.to_owned(),
-                        options: LinkWay::ALL
-                            .iter()
-                            .map(|&w| OptionView {
-                                label: way_text(t, w, &p.name),
-                                hint: match w {
-                                    LinkWay::Both => fill(t.way_both_hint, &[("name", &p.name)]),
-                                    LinkWay::SendOnly => {
-                                        fill(t.way_send_hint, &[("name", &p.name)])
-                                    }
-                                    LinkWay::RecvOnly => {
-                                        fill(t.way_recv_hint, &[("name", &p.name)])
-                                    }
-                                },
-                                on: w == self.way,
-                            })
-                            .collect(),
+                        label: t.files_label.to_owned(),
+                        ..ways(files, self.way)
                     },
                     GroupView {
                         label: t.ai_label.to_owned(),
-                        options: AiMode::ALL
+                        ..ways(messages, self.msg)
+                    },
+                    GroupView {
+                        label: t.ai_mode_label.to_owned(),
+                        options: AiMode::CHOICES
                             .iter()
                             .map(|&a| OptionView {
-                                label: ai_text(t, a).to_owned(),
+                                label: match a {
+                                    AiMode::Auto => t.ai_auto,
+                                    _ => t.mode_ask,
+                                }
+                                .to_owned(),
                                 hint: match a {
-                                    AiMode::Off => t.ai_off_hint.to_owned(),
-                                    AiMode::Ask => fill(t.ai_ask_hint, &[("name", &p.name)]),
                                     AiMode::Auto => t.ai_auto_hint.to_owned(),
+                                    _ => fill(t.ai_ask_hint, &name),
                                 },
                                 on: a == self.ai,
                             })
                             .collect(),
                     },
                 ];
+                let mut notes = Vec::new();
+                if self.allows_nothing() {
+                    notes.push(t.nothing_allowed.to_owned());
+                }
                 if p.trust != LinkTrust::Verified {
-                    v.note = fill(t.verify_first, &[("name", &p.name)]);
+                    notes.push(fill(t.verify_first, &name));
                 }
-                if self.ai == AiMode::Auto {
+                if self.ai == AiMode::Auto && messages_on(self.msg, self.ai) {
+                    notes.push(t.ai_auto_warn.to_owned());
+                }
+                if self.allows_nothing()
+                    || self.ai == AiMode::Auto && messages_on(self.msg, self.ai)
+                {
                     v.tone = Tone::Warn;
-                    if !v.note.is_empty() {
-                        v.note.push('\n');
-                    }
-                    v.note.push_str(t.ai_auto_warn);
                 }
+                v.note = notes.join("\n");
             }
             Page::Message(p) => {
                 v.screen = Screen::Message;
@@ -1120,12 +1204,7 @@ impl DialogFlow {
                         detail: if r.device_only {
                             t.device_auto_detail.to_owned()
                         } else {
-                            format!(
-                                "{} · {}: {}",
-                                way_text(t, r.way, &r.name),
-                                t.ai_label,
-                                r.ai_line(t)
-                            )
+                            r.detail(t)
                         },
                         badge: None,
                         badge_label: String::new(),
@@ -1227,6 +1306,31 @@ pub fn way_text(t: &Texts, way: LinkWay, name: &str) -> String {
         LinkWay::Both => t.way_both.to_owned(),
         LinkWay::SendOnly => fill(t.way_send, &[("name", name)]),
         LinkWay::RecvOnly => fill(t.way_recv, &[("name", name)]),
+        LinkWay::None => t.way_none.to_owned(),
+    }
+}
+
+/// The short label of a direction option ("Both ways", "Send only", …).
+pub fn option_text(t: &Texts, way: LinkWay) -> &'static str {
+    match way {
+        LinkWay::Both => t.opt_both,
+        LinkWay::SendOnly => t.opt_send,
+        LinkWay::RecvOnly => t.opt_recv,
+        LinkWay::None => t.opt_none,
+    }
+}
+
+/// Messages can travel on the link at all (a direction, and AI not off).
+pub fn messages_on(msg: LinkWay, ai: AiMode) -> bool {
+    msg != LinkWay::None && ai != AiMode::Off
+}
+
+/// The AI messages of a link: "None", or "Both ways · Ask each time" (spec §8.6).
+pub fn messages_text(t: &Texts, msg: LinkWay, ai: AiMode, name: &str) -> String {
+    if messages_on(msg, ai) {
+        format!("{} · {}", way_text(t, msg, name), ai_text(t, ai))
+    } else {
+        t.msg_none.to_owned()
     }
 }
 
@@ -1267,10 +1371,10 @@ pub fn link_request_fallback(s: &Strings, p: &LinkRequest) -> DialogView {
         text: format!(
             "{}\n\n{}: {}\n{}: {}\n{}: {}",
             t.req_text,
-            t.direction,
+            t.files_label,
             way_text(t, p.way, &p.name),
             t.ai_label,
-            ai_text(t, p.ai),
+            messages_text(t, p.msg, p.ai, &p.name),
             t.security,
             trust_text(t, p.trust)
         ),
@@ -1306,7 +1410,8 @@ fn static_emoji(text: &str) -> &'static str {
         .unwrap_or("?")
 }
 
-/// The native "open a link" question: only the defaults (both ways, AI asks) or Cancel.
+/// The native "open a link" question: only the defaults (files and messages both ways, AI
+/// asks) or Cancel.
 pub fn link_open_fallback(s: &Strings, p: &LinkOpen) -> DialogView {
     let t = texts(s.italian);
     DialogView {
@@ -1314,10 +1419,10 @@ pub fn link_open_fallback(s: &Strings, p: &LinkOpen) -> DialogView {
         text: format!(
             "{}\n\n{}: {}\n{}: {}",
             t.open_text,
-            t.direction,
+            t.files_label,
             way_text(t, p.way, &p.name),
             t.ai_label,
-            ai_text(t, p.ai)
+            messages_text(t, p.msg, p.ai, &p.name)
         ),
         buttons: vec![
             (LINK_CANCEL, s.cancel.to_owned()),
@@ -1372,16 +1477,7 @@ pub fn links_fallback(s: &Strings, rows: &[ActiveLink], done: &[bool]) -> Dialog
                 t.ask_again_aria,
             )
         } else {
-            (
-                format!(
-                    "{} · {}: {}",
-                    way_text(t, r.way, &r.name),
-                    t.ai_label,
-                    r.ai_line(t)
-                ),
-                t.unlinked,
-                t.unlink_aria,
-            )
+            (r.detail(t), t.unlinked, t.unlink_aria)
         };
         lines.push(format!(
             "• {} — {detail}{}",
@@ -1464,6 +1560,23 @@ pub struct Texts {
     pub way_send_hint: &'static str,
     pub way_recv_hint: &'static str,
     pub ai_label: &'static str,
+    /// Spec §8.6: the files direction ("Files"), its "none" texts, the short option labels,
+    /// the messages directions' hints, the AI mode group.
+    pub files_label: &'static str,
+    pub way_none: &'static str,
+    pub opt_both: &'static str,
+    pub opt_send: &'static str,
+    pub opt_recv: &'static str,
+    pub opt_none: &'static str,
+    pub files_none_hint: &'static str,
+    pub msg_both_hint: &'static str,
+    pub msg_send_hint: &'static str,
+    pub msg_recv_hint: &'static str,
+    pub msg_none_hint: &'static str,
+    pub msg_none: &'static str,
+    pub ai_mode_label: &'static str,
+    pub mode_ask: &'static str,
+    pub nothing_allowed: &'static str,
     pub ai_off: &'static str,
     pub ai_ask: &'static str,
     pub ai_auto: &'static str,
@@ -1538,7 +1651,7 @@ pub const IT: Texts = Texts {
     forget_aria: "Dimentica {name}",
     link_window: "collegamento",
     req_title: "{name} vuole collegarsi",
-    req_text: "Finché il collegamento è aperto, i file nelle direzioni indicate arrivano senza chiedere. Si chiude quando vuoi, o quando uno dei due si spegne o si riavvia.",
+    req_text: "Finché il collegamento è aperto, i file nelle direzioni indicate arrivano senza chiedere e i messaggi IA seguono la modalità indicata. Si chiude quando vuoi, o quando uno dei due si spegne o si riavvia.",
     direction: "Direzione",
     way_both: "In entrambe le direzioni",
     way_send: "Solo da te a {name}",
@@ -1547,6 +1660,21 @@ pub const IT: Texts = Texts {
     way_send_hint: "{name} riceve i tuoi file senza conferma",
     way_recv_hint: "Ricevi i file di {name} senza conferma",
     ai_label: "Messaggi IA",
+    files_label: "File",
+    way_none: "Nessun file",
+    opt_both: "Entrambe",
+    opt_send: "Solo invio",
+    opt_recv: "Solo ricezione",
+    opt_none: "Nessuno",
+    files_none_hint: "Il collegamento non porta file (solo messaggi IA)",
+    msg_both_hint: "Tu e {name} potete scambiarvi messaggi e prompt dell'IA",
+    msg_send_hint: "Solo i tuoi messaggi IA arrivano a {name}",
+    msg_recv_hint: "Ricevi solo i messaggi IA di {name}",
+    msg_none_hint: "Il collegamento non porta messaggi IA (solo file)",
+    msg_none: "Nessuno",
+    ai_mode_label: "Modalità IA",
+    mode_ask: "Chiedi",
+    nothing_allowed: "Scegli almeno i file o i messaggi IA: un collegamento senza nessuno dei due non serve.",
     ai_off: "No (solo file)",
     ai_ask: "Chiedi ogni volta",
     ai_auto: "Automatici (nessuna conferma)",
@@ -1576,7 +1704,7 @@ pub const IT: Texts = Texts {
     copied: "Copiato ✓",
     copy_hint: "Testo selezionato: premi Ctrl+C (⌘C su Mac) per copiarlo.",
     links_title: "Collegamenti attivi",
-    links_text: "Finché sono aperti, i file nelle direzioni indicate arrivano senza chiedere.",
+    links_text: "Finché sono aperti, i file nelle direzioni indicate arrivano senza chiedere; i messaggi IA seguono la modalità indicata.",
     links_none: "Nessun collegamento attivo.",
     unlink: "Scollega",
     unlink_aria: "Scollega {name}",
@@ -1620,7 +1748,7 @@ pub const EN: Texts = Texts {
     forget_aria: "Forget {name}",
     link_window: "link",
     req_title: "{name} wants to link",
-    req_text: "While the link is open, files in the directions below arrive without asking. It ends when you close it, or when either device shuts down or restarts.",
+    req_text: "While the link is open, files in the directions below arrive without asking and AI messages follow the mode shown. It ends when you close it, or when either device shuts down or restarts.",
     direction: "Direction",
     way_both: "Both ways",
     way_send: "Only from you to {name}",
@@ -1629,6 +1757,21 @@ pub const EN: Texts = Texts {
     way_send_hint: "{name} receives your files without asking",
     way_recv_hint: "You receive {name}'s files without asking",
     ai_label: "AI messages",
+    files_label: "Files",
+    way_none: "No files",
+    opt_both: "Both ways",
+    opt_send: "Send only",
+    opt_recv: "Receive only",
+    opt_none: "None",
+    files_none_hint: "The link carries no files (AI messages only)",
+    msg_both_hint: "You and {name} can exchange AI messages and prompts",
+    msg_send_hint: "Only your AI messages go to {name}",
+    msg_recv_hint: "You only receive {name}'s AI messages",
+    msg_none_hint: "The link carries no AI messages (files only)",
+    msg_none: "None",
+    ai_mode_label: "AI mode",
+    mode_ask: "Ask",
+    nothing_allowed: "Choose files or AI messages, or both: a link with neither is no use.",
     ai_off: "Off (files only)",
     ai_ask: "Ask each time",
     ai_auto: "Automatic (no confirmation)",
@@ -1658,7 +1801,7 @@ pub const EN: Texts = Texts {
     copied: "Copied ✓",
     copy_hint: "Text selected: press Ctrl+C (⌘C on a Mac) to copy it.",
     links_title: "Active links",
-    links_text: "While they are open, files in the directions shown arrive without asking.",
+    links_text: "While they are open, files in the directions shown arrive without asking; AI messages follow the mode shown.",
     links_none: "No active links.",
     unlink: "Unlink",
     unlink_aria: "Unlink {name}",
@@ -1783,6 +1926,7 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 name: "PC-Studio".into(),
                 platform: "Windows".into(),
                 way: LinkWay::Both,
+                msg: LinkWay::Both,
                 ai: AiMode::Ask,
                 trust: LinkTrust::Known,
                 name_clash: false,
@@ -1797,7 +1941,35 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 platform: "Windows".into(),
                 trust: LinkTrust::New,
                 way: LinkWay::Both,
+                msg: LinkWay::Both,
                 ai: AiMode::Ask,
+            }),
+        ),
+        (
+            // Spec §8.6: messages only, both ways, automatic (warning shown).
+            "link_open_messages",
+            Page::LinkOpen(LinkOpen {
+                name: "PC-Studio".into(),
+                platform: "Windows".into(),
+                trust: LinkTrust::Verified,
+                way: LinkWay::None,
+                msg: LinkWay::Both,
+                ai: AiMode::Auto,
+            }),
+        ),
+        (
+            // Spec §8.6: files only to the opener's peer, AI messages both ways.
+            "link_request_split",
+            Page::LinkRequest(LinkRequest {
+                name: "PC-Studio".into(),
+                platform: "Windows".into(),
+                way: LinkWay::RecvOnly,
+                msg: LinkWay::Both,
+                ai: AiMode::Ask,
+                trust: LinkTrust::Verified,
+                name_clash: false,
+                code: None,
+                timeout_secs: gui::ASK_TIMEOUT.as_secs(),
             }),
         ),
         (
@@ -1839,8 +2011,7 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 (&gui::ai_link_dialog(
                     s,
                     &sample_peer(),
-                    hoppy_core::LinkDir::Both,
-                    hoppy_core::LinkAi::Ask,
+                    crate::control::LinkTerms::DEFAULT,
                     "ai",
                     Some(TrustState::Known),
                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
@@ -1852,8 +2023,15 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
             "links",
             Page::Links {
                 rows: vec![
-                    ActiveLink::new("PC-Studio", LinkWay::Both, AiMode::Auto).until_exit(true),
-                    ActiveLink::new("Pixel di Marco", LinkWay::RecvOnly, AiMode::Off),
+                    ActiveLink::new("PC-Studio", LinkWay::Both, LinkWay::Both, AiMode::Auto)
+                        .until_exit(true),
+                    ActiveLink::new(
+                        "Pixel di Marco",
+                        LinkWay::RecvOnly,
+                        LinkWay::Both,
+                        AiMode::Ask,
+                    ),
+                    ActiveLink::new("MacBook Pro", LinkWay::None, LinkWay::SendOnly, AiMode::Auto),
                     ActiveLink::trusted_device("MacBook Air"),
                 ],
             },
@@ -2075,11 +2253,13 @@ mod tests {
                 platform: "windows".into(),
             },
             LinkWay::from_peer_open("send").unwrap(),
+            LinkWay::from_peer_open("both").unwrap(),
             AiMode::from_wire("auto").unwrap(),
             &session(Some(TrustState::New), true),
         )));
         let v = f.view(&EN);
         assert_eq!(v.facts[0].value, "Only from PC to you", "seen from here");
+        assert_eq!(v.facts[1].value, "Both ways · Automatic (no confirmation)");
         assert_eq!(v.tone, Tone::Warn, "automatic AI messages");
         assert!(v.note.contains("verify PC"));
         assert!(v.code.is_some());
@@ -2100,25 +2280,47 @@ mod tests {
             Some(TrustState::Verified),
         )));
         let v = o.view(&IT);
-        assert_eq!(v.groups.len(), 2);
+        assert_eq!(v.groups.len(), 3, "files, AI messages, AI mode");
+        let labels: Vec<&str> = v.groups[0]
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            ["Entrambe", "Solo invio", "Solo ricezione", "Nessuno"]
+        );
+        assert_eq!(v.groups[1].options.len(), 4);
+        assert_eq!(v.groups[2].options[0].label, "Chiedi");
         assert!(
-            v.groups[0].options[0].on && v.groups[1].options[1].on,
-            "defaults"
+            v.groups[0].options[0].on && v.groups[1].options[0].on && v.groups[2].options[0].on,
+            "defaults: both, both, ask"
         );
         assert!(v.note.is_empty(), "verified: no tip");
         assert!(o.action(Action::Opt { g: 0, v: 9 }, &IT).is_empty());
         assert!(o.action(Action::Opt { g: 7, v: 0 }, &IT).is_empty());
+        assert!(o.action(Action::Opt { g: 2, v: 2 }, &IT).is_empty());
+        // Files none + messages none: the Link button is disabled (spec §8.6).
+        o.action(Action::Opt { g: 0, v: 3 }, &IT);
+        o.action(Action::Opt { g: 1, v: 3 }, &IT);
+        let v = o.view(&IT);
+        let open = v.buttons.iter().find(|b| b.i == Some(LINK_OPEN)).unwrap();
+        assert!(open.disabled && v.note.contains("Scegli almeno"));
+        assert!(o.action(choose(LINK_OPEN), &IT).is_empty());
         o.action(Action::Opt { g: 0, v: 2 }, &IT);
-        o.action(Action::Opt { g: 1, v: 2 }, &IT);
+        o.action(Action::Opt { g: 1, v: 1 }, &IT);
+        o.action(Action::Opt { g: 2, v: 1 }, &IT);
         assert_eq!(o.view(&IT).tone, Tone::Warn);
         assert_eq!(
             o.action(choose(LINK_OPEN), &IT),
             [Step::Finish(Some(Reply::Link {
                 way: LinkWay::RecvOnly,
+                msg: LinkWay::SendOnly,
                 ai: AiMode::Auto
             }))]
         );
         assert_eq!(LinkWay::RecvOnly.wire(), "recv");
+        assert_eq!(LinkWay::from_peer_open("none"), Some(LinkWay::None));
         let mut c = DialogFlow::new(o.page().clone());
         assert_eq!(c.action(choose(LINK_CANCEL), &IT), [Step::Finish(None)]);
     }
@@ -2257,11 +2459,21 @@ mod tests {
     fn lists_emit_rows() {
         let mut f = DialogFlow::new(Page::Links {
             rows: vec![
-                ActiveLink::new("A", LinkWay::Both, AiMode::Off),
-                ActiveLink::new("B", LinkWay::SendOnly, AiMode::Ask),
+                ActiveLink::new("A", LinkWay::Both, LinkWay::Both, AiMode::Off),
+                ActiveLink::new("B", LinkWay::SendOnly, LinkWay::None, AiMode::Ask),
+                ActiveLink::new("C", LinkWay::None, LinkWay::RecvOnly, AiMode::Auto),
             ],
         });
         assert_eq!(f.view(&EN).focus, "row:0");
+        let details: Vec<String> = f.view(&EN).rows.into_iter().map(|r| r.detail).collect();
+        assert_eq!(
+            details,
+            [
+                "Files: Both ways · AI messages: None",
+                "Files: Only from you to B · AI messages: None",
+                "Files: No files · AI messages: Only from C to you · Automatic (no confirmation)",
+            ]
+        );
         assert_eq!(
             f.action(Action::Row { i: 0 }, &EN),
             [Step::Emit(Reply::Row { i: 0 })]
@@ -2319,7 +2531,8 @@ mod tests {
         assert!(!Page::Dialog(p.clone()).valid());
         p.buttons = vec![(0, "x".into())];
         assert!(!Page::Dialog(p).valid());
-        let rows = vec![ActiveLink::new("A", LinkWay::Both, AiMode::Off); MAX_ROWS + 1];
+        let rows =
+            vec![ActiveLink::new("A", LinkWay::Both, LinkWay::Both, AiMode::Off); MAX_ROWS + 1];
         assert!(!Page::Links { rows }.valid());
         assert_eq!(
             serde_json::from_str::<Page>(r#"{"page":"nope"}"#).ok(),
@@ -2365,7 +2578,7 @@ mod tests {
                     ),
                     "{name}"
                 );
-                if let Page::LinkRequest(_) = page {
+                if name == "link_request" {
                     let code = view.code.unwrap();
                     assert!(code.emoji.iter().all(|e| *e != "?"), "{name}");
                     assert!(code.names.iter().all(|e| *e != "?"), "{name}");

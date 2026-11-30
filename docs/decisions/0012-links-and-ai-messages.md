@@ -132,3 +132,24 @@ Implementation notes (channels):
   `get_channel`, `set_channel` (empty name = the default channel).
 - Tray: reads without taking; message balloons and windows add "· channel NAME" for a
   non-default channel; files notes are not shown as messages (the files balloon already is).
+- The MCP fallback channel (no `HOPPY_CHANNEL`, no usable folder name) is the default channel
+  `""`, not a channel literally named `default`, so messages from phones and older nodes reach it.
+
+## Amendment (2026-11-30): separate directions for files and messages
+The product owner wants an AI to request and set up a two-way connection valid for files and
+messages, and one-way or two-way connections for files and/or messages. Spec §8.6: `open`
+gains `msg` (messages direction, absent = `dir`) and `dir` may be `none`; a link must allow
+something. Only toward `links ≥ 2`; a `links:1` peer gets a single `dir`.
+
+Implementation notes:
+- Core: `LinkDir::None`, `LinkField::msg` (member order op, id, dir, ai, msg), `Link::msg`
+  (this device's view), `Verdict::AskLink { dir, msg, ai }`,
+  `ReceiveHandler::link_request(.., dir, msg, ai)`, `open_link_split(.., files, msg, ai, ..)`
+  and `link_open_field` (the `links:1` fallback; refuses what it cannot express).
+- Control channel / CLI / MCP: `link_open {device, files, messages, ai}`, defaults
+  both/both/ask (`dir` = `files`); `hoppy link open DEVICE --files .. --messages .. --ai ..`;
+  MCP `open_link {device, files, messages, ai_messages}` — "opens a two-way link for files and
+  messages by default". "Don't ask again" for `link_open` matches files, messages and AI mode.
+- Tray: the "open a link" page has *Files* and *AI messages* (Both ways / Send only / Receive
+  only / None) and *AI mode* (Ask / Automatic); the request page and *Active links* show both
+  directions. Python and Kotlin implement the same rules.

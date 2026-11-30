@@ -51,7 +51,11 @@ The protocol has **three implementations** that must agree byte for byte:
 
 ## Links, messages, channels (§8, ADR 0012)
 
-- Offer member order is `sender, files, link, channel, message`; every implementation
-  re-serializes `valid_offers` / `channel_valid_offers` byte for byte.
+- Offer member order is `sender, files, link, channel, message`; inside `link`: `op, id, dir,
+  ai, msg` (§8.6). Every implementation re-serializes `valid_offers` /
+  `channel_valid_offers` byte for byte.
+- §8.6: files (`dir`, may be `none`) and messages (`msg`, absent = `dir`) have their own
+  direction; receiver step 6 checks the one of the offer's kind; `msg`/`none` only toward
+  `links ≥ 2`. `receiver_cases` link tables may carry `msg` (receiver's view).
 - `python3 tools/hoppy_ref.py vectors --links` regenerates the `links` block; replace only
   that block in `docs/test-vectors.json` (do not re-dump the whole file).

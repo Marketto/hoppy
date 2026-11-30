@@ -21,8 +21,9 @@ use hoppy_core::transfer::{receive_one, serve};
 use hoppy_core::{
     DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, LinkOpenOutcome, LinkSendOutcome,
     Local, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo,
-    Sweep, TrustState, Warning, accept_callbacks, close_link, open_link, send_files,
-    send_files_on_channel, send_files_on_link, send_message, send_to_peer,
+    Sweep, TrustState, Warning, accept_callbacks, close_link, link_open_field, open_link,
+    open_link_split, send_files, send_files_on_channel, send_files_on_link, send_message,
+    send_to_peer,
 };
 
 fn device(id: &str, name: &str) -> DeviceInfo {
@@ -1385,7 +1386,8 @@ struct LinkRx {
     /// Accepted messages also tick "don't ask again until Hoppy closes".
     until_exit: bool,
     decide_calls: Mutex<usize>,
-    link_requests: Mutex<Vec<(LinkDir, LinkAi)>>,
+    /// (files, messages, ai) from the receiver's view.
+    link_requests: Mutex<Vec<(LinkDir, LinkDir, LinkAi)>>,
     message_requests: Mutex<Vec<String>>,
     received: Mutex<Vec<InboxEntry>>,
     finished: Mutex<Vec<Result<Vec<PathBuf>, String>>>,
@@ -1421,10 +1423,11 @@ impl ReceiveHandler for LinkRx {
         offer: &Offer,
         session: &SessionInfo,
         dir: LinkDir,
+        msg: LinkDir,
         ai: LinkAi,
     ) -> bool {
         assert!(session.encrypted && offer.files.is_empty());
-        self.link_requests.lock().unwrap().push((dir, ai));
+        self.link_requests.lock().unwrap().push((dir, msg, ai));
         self.accept_link
     }
     fn message_request(
@@ -1488,6 +1491,194 @@ fn open(peer: &Peer, me: &Local, dir: LinkDir, ai: LinkAi) -> Link {
     }
 }
 
+/// The peer as discovery lists a node with separate link directions (spec §8.6: `links ≥ 2`).
+fn link_peer2(me: &Local, addr: SocketAddr) -> Peer {
+    Peer {
+        links: Some(2),
+        ..peer_at(me, addr)
+    }
+}
+
+fn open_split(peer: &Peer, me: &Local, files: LinkDir, msg: LinkDir, ai: LinkAi) -> Link {
+    match open_link_split(peer, me, None, files, msg, ai, &mut |_| {}).unwrap() {
+        LinkOpenOutcome::Opened(link) => link,
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+/// Spec §8.6: a messages-only link (files `none`): messages delivered, files refused (locally
+/// first; the receiver answers `link_direction` when the sender's copy is wrong).
+#[test]
+fn messages_only_link() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer2(&r_local, addr);
+    let link = open_split(&peer, &me, LinkDir::None, LinkDir::Both, LinkAi::Auto);
+    assert_eq!(
+        (link.dir, link.msg, link.ai),
+        (LinkDir::None, LinkDir::Both, LinkAi::Auto)
+    );
+    assert_eq!(
+        rx.link_requests.lock().unwrap().as_slice(),
+        &[(LinkDir::None, LinkDir::Both, LinkAi::Auto)]
+    );
+    let theirs = links_of(&r_local).table.get(&link.id).unwrap();
+    assert_eq!((theirs.dir, theirs.msg), (LinkDir::None, LinkDir::Both));
+
+    let sent = send_message(
+        &peer,
+        &me,
+        None,
+        Some(&link.id),
+        None,
+        TextKind::Prompt,
+        "only words",
+        &mut |_| {},
+    );
+    assert_eq!(sent.unwrap(), LinkSendOutcome::Delivered);
+    assert!(rx.message_requests.lock().unwrap().is_empty(), "ai auto");
+
+    let (_src, file) = small_file("no.txt", b"x");
+    let files = std::slice::from_ref(&file);
+    let err = send_files_on_link(&link.id, &peer, &me, None, None, files, &mut |_| {});
+    assert!(
+        matches!(err, Err(Error::Input(_))),
+        "checked locally: {err:?}"
+    );
+    // A sender whose copy of the link says otherwise: the receiver refuses.
+    links_of(&me)
+        .table
+        .insert(Link {
+            dir: LinkDir::Both,
+            ..link.clone()
+        })
+        .unwrap();
+    let refused = send_files_on_link(&link.id, &peer, &me, None, None, files, &mut |_| {});
+    assert_eq!(
+        refused.unwrap(),
+        LinkSendOutcome::Declined(Some("link_direction".into()))
+    );
+    assert_eq!(*rx.decide_calls.lock().unwrap(), 0);
+    assert!(!out.path().join("no.txt").exists());
+    assert!(
+        links_of(&r_local).table.get(&link.id).is_some(),
+        "link stays"
+    );
+}
+
+/// Spec §8.6: files only opener → peer, messages both ways: the peer answers with messages
+/// on the link but cannot send files back.
+#[test]
+fn files_one_way_messages_both() {
+    let (rx_addr, rx_out, _rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let tx_me = local("tx", "Sender").with_links(Links::new());
+    let (tx_addr, _tx_out, tx_rx, t_local) =
+        start_link_receiver_as(LinkRx::new(true, false), tx_me);
+    let to_rx = link_peer2(&r_local, rx_addr);
+    let to_tx = link_peer2(&t_local, tx_addr);
+    let link = open_split(
+        &to_rx,
+        &t_local,
+        LinkDir::SendOnly,
+        LinkDir::Both,
+        LinkAi::Auto,
+    );
+    let theirs = links_of(&r_local).table.get(&link.id).unwrap();
+    assert_eq!((theirs.dir, theirs.msg), (LinkDir::RecvOnly, LinkDir::Both));
+
+    // The peer answers on the link: delivered to the opener without a question.
+    let reply = send_message(
+        &to_tx,
+        &r_local,
+        None,
+        Some(&link.id),
+        Some("work"),
+        TextKind::Prompt,
+        "done",
+        &mut |_| {},
+    );
+    assert_eq!(reply.unwrap(), LinkSendOutcome::Delivered);
+    let got = tx_rx.received.lock().unwrap().clone();
+    assert_eq!(
+        (got.len(), got[0].text.as_str(), got[0].channel.as_str()),
+        (1, "done", "work")
+    );
+    // Files only opener → peer.
+    let (_src, file) = small_file("one way.txt", b"files");
+    let files = std::slice::from_ref(&file);
+    let back = send_files_on_link(&link.id, &to_tx, &r_local, None, None, files, &mut |_| {});
+    assert!(matches!(back, Err(Error::Input(_))), "{back:?}");
+    let sent = send_files_on_link(&link.id, &to_rx, &t_local, None, None, files, &mut |_| {});
+    assert_eq!(sent.unwrap(), LinkSendOutcome::Delivered);
+    assert_eq!(
+        fs::read(rx_out.path().join("one way.txt")).unwrap(),
+        b"files"
+    );
+}
+
+/// Spec §8.6: `msg` only toward `links ≥ 2`; a `links:1` peer gets a single `dir` (messages
+/// off become `ai` `off`), and combinations it cannot express are refused before connecting.
+#[test]
+fn split_directions_toward_older_peers() {
+    use LinkDir::{Both, None as NoDir, RecvOnly, SendOnly};
+    let id = "0".repeat(32);
+    let field = |links, f, m, ai| link_open_field(&id, "Old", links, f, m, ai);
+    // links ≥ 2: `msg` only when it differs from `dir`.
+    let (f, terms) = field(Some(2), SendOnly, Both, LinkAi::Auto).unwrap();
+    assert_eq!(
+        (f.dir, f.msg, terms),
+        (Some(SendOnly), Some(Both), (SendOnly, Both, LinkAi::Auto))
+    );
+    let (f, _) = field(Some(2), Both, Both, LinkAi::Ask).unwrap();
+    assert_eq!(
+        serde_json::to_string(&f).unwrap(),
+        format!(r#"{{"op":"open","id":"{id}","dir":"both","ai":"ask"}}"#)
+    );
+    let (f, _) = field(Some(2), NoDir, RecvOnly, LinkAi::Ask).unwrap();
+    assert_eq!(
+        serde_json::to_string(&f).unwrap(),
+        format!(r#"{{"op":"open","id":"{id}","dir":"none","ai":"ask","msg":"recv"}}"#)
+    );
+    // links:1.
+    let (f, terms) = field(Some(1), Both, Both, LinkAi::Ask).unwrap();
+    assert_eq!((f.dir, f.msg, f.ai), (Some(Both), None, Some(LinkAi::Ask)));
+    assert_eq!(terms, (Both, Both, LinkAi::Ask));
+    let (f, terms) = field(Some(1), SendOnly, NoDir, LinkAi::Ask).unwrap();
+    assert_eq!(
+        (f.dir, f.msg, f.ai),
+        (Some(SendOnly), None, Some(LinkAi::Off))
+    );
+    assert_eq!(terms, (SendOnly, NoDir, LinkAi::Off));
+    for (f, m, ai) in [(NoDir, Both, LinkAi::Ask), (SendOnly, Both, LinkAi::Auto)] {
+        match field(Some(1), f, m, ai) {
+            Err(Error::Input(e)) => assert!(e.contains("older Hoppy"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Nothing allowed: refused for every peer.
+    for links in [Some(1), Some(2)] {
+        assert!(field(links, NoDir, NoDir, LinkAi::Ask).is_err());
+        assert!(field(links, NoDir, Both, LinkAi::Off).is_err());
+    }
+
+    // On the wire to a links:1 peer: files-only becomes ai off; messages-only never leaves.
+    let (addr, _out, rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let old = link_peer(&r_local, addr);
+    let link = open_split(&old, &me, SendOnly, NoDir, LinkAi::Ask);
+    assert_eq!(
+        (link.dir, link.msg, link.ai),
+        (SendOnly, NoDir, LinkAi::Off)
+    );
+    assert_eq!(
+        rx.link_requests.lock().unwrap().as_slice(),
+        &[(RecvOnly, RecvOnly, LinkAi::Off)]
+    );
+    let r = open_link_split(&old, &me, None, NoDir, Both, LinkAi::Auto, &mut |_| {});
+    assert!(matches!(r, Err(Error::Input(_))), "{r:?}");
+    assert_eq!(rx.link_requests.lock().unwrap().len(), 1, "nothing sent");
+}
+
 /// Spec §8.3–8.4: open (asked once, directions flipped for the receiver), files on the
 /// link without a question, a message per `ai`, close on both sides, then `link_unknown`.
 #[test]
@@ -1515,7 +1706,7 @@ fn link_open_use_message_close() {
     assert_eq!(link.peer_key, r_local.key.public());
     assert_eq!(
         rx.link_requests.lock().unwrap().as_slice(),
-        &[(LinkDir::RecvOnly, LinkAi::Ask)],
+        &[(LinkDir::RecvOnly, LinkDir::RecvOnly, LinkAi::Ask)],
         "the receiver sees the directions from its side"
     );
     let theirs = links_of(&r_local).table.get(&link.id).unwrap();
@@ -1777,6 +1968,7 @@ fn link_rules_on_the_receiver() {
         .table
         .insert(Link {
             dir: LinkDir::Both,
+            msg: LinkDir::Both,
             ..link.clone()
         })
         .unwrap();

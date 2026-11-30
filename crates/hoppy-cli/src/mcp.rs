@@ -16,7 +16,8 @@
 //!
 //! **Channels** (spec §8.5, ADR 0012 amendment): each server instance has a current channel
 //! ([`initial_channel`]: `HOPPY_CHANNEL`, else the name of the folder it was started in —
-//! Claude Code starts MCP servers in the project folder — else `default`). `send_message` and
+//! Claude Code starts MCP servers in the project folder — else the default channel `""`, the
+//! one phones and older nodes send to without a label). `send_message` and
 //! `send_files` carry it; `read_messages` takes only the unread entries of that channel (so
 //! two Claude sessions on one PC never get each other's messages, and none is read twice);
 //! `get_channel` / `set_channel` show and change it.
@@ -34,8 +35,10 @@ pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-0
 /// `read_messages` waits at most this long.
 pub const MAX_WAIT_SECONDS: u64 = 300;
 
-/// Fallback channel when neither `HOPPY_CHANNEL` nor the folder name gives one.
-pub const DEFAULT_CHANNEL: &str = "default";
+/// Fallback channel when neither `HOPPY_CHANNEL` nor the folder name gives one: the wire's
+/// default channel (no `channel` member, spec §8.5), where messages from phones and older
+/// nodes land.
+pub const DEFAULT_CHANNEL: &str = "";
 
 /// A label made into a channel name (spec §8.5): characters outside `A-Z a-z 0-9 . _ -`
 /// become `-` (runs collapsed, `-` trimmed at both ends), cut at 64 bytes. `None` if
@@ -92,9 +95,9 @@ const INSTRUCTIONS: &str = "Hoppy sends files and short text messages between ne
 (PCs, Macs, phones) on the same local network, end-to-end encrypted. These tools talk to the \
 Hoppy app running on this computer (tray icon or `hoppy receive`); if it is not running, ask \
 the user to start it.\n\
-Typical use: list_devices to find the other computer; open_link once (the user is asked on \
-BOTH devices, so tell them to look at their screens); then send_files / send_message on that \
-link, and read_messages (optionally waiting) to get what the other side sends. Without a link, \
+Typical use: list_devices to find the other computer; open_link once (by default a two-way \
+link for files and messages; the user is asked on BOTH devices, so tell them to look at their \
+screens); then send_files / send_message on that link, and read_messages (optionally waiting) to get what the other side sends. Without a link, \
 each transfer or message asks the other device's user, and you may send only to devices \
 already known to this computer; for a repeated exchange suggest that the user opens a link \
 with ai_messages 'auto' (no confirmation per message), or ticks 'don't ask again until Hoppy \
@@ -122,19 +125,20 @@ fn tools() -> Value {
         },
         {
             "name": "list_links",
-            "description": "Lists the open links of this device: id, other device, direction (send = this device only sends, recv = only receives, both) and ai_messages policy (off/ask/auto).",
+            "description": "Lists the open links of this device: id, other device, the direction of files and the direction of messages (both, send = this computer only sends, receive = this computer only receives, none) and the ai_messages policy (off/ask/auto).",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
             "annotations": {"readOnlyHint": true}
         },
         {
             "name": "open_link",
-            "description": "Asks to open a persistent link with a device, so that files (and, if allowed, messages) go through without asking each time. The user is asked on THIS computer first and then on the other device: tell the user to look at both screens. A device with trust 'new' must be given by its exact id. A link lasts until it is closed or one of the devices restarts or leaves the network.",
+            "description": "Opens a two-way link for files and messages by default; the user is asked on both computers (on THIS computer first, then on the other device: tell the user to look at both screens). On the link, files and messages go through without asking each time (per ai_messages). files and messages may each be one-way or none (e.g. messages only); older Hoppy versions take only the same direction for both. A device with trust 'new' must be given by its exact id. A link lasts until it is closed or one of the devices restarts or leaves the network.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": {"type": "string", "description": "Device id from list_devices (a name, case-insensitive, works only for devices already known to this computer)."},
-                    "direction": {"type": "string", "enum": ["both", "send", "receive"], "default": "both", "description": "both = files both ways; send = only this computer sends; receive = only the other device sends."},
-                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "Messages on the link: ask (default) = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = no confirmation: messages, prompts and files go without questions; off = no messages and no AI use of the link."}
+                    "files": {"type": "string", "enum": ["both", "send", "receive", "none"], "default": "both", "description": "Files: both (default) = both ways; send = only this computer sends; receive = only the other device sends; none = no files on the link."},
+                    "messages": {"type": "string", "enum": ["both", "send", "receive", "none"], "default": "both", "description": "Messages (prompts): both (default) = both ways; send = only this computer sends; receive = only the other device sends; none = no messages on the link."},
+                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "ask (default) = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = no confirmation: messages, prompts and files go without questions; off = no messages and no AI use of the link."}
                 },
                 "required": ["device"],
                 "additionalProperties": false
@@ -365,17 +369,36 @@ fn clean_device(d: &Value) -> Value {
     })
 }
 
-/// A link from the control channel with every network field cleaned.
+/// One direction of a link from the control channel (`send`, `recv`, `both`, `none`) in the
+/// words of the tools (`send`, `receive`, `both`, `none`).
+fn clean_way(v: &Value) -> &'static str {
+    match v.as_str() {
+        Some("send") => "send",
+        Some("recv") => "receive",
+        Some("none") => "none",
+        _ => "both",
+    }
+}
+
+/// A link from the control channel with every network field cleaned: `files` and `messages`
+/// are the directions from this computer (spec §8.6; `messages` absent = `files`).
 fn clean_link(l: &Value) -> Value {
+    let files = if l["files"].is_null() {
+        &l["dir"]
+    } else {
+        &l["files"]
+    };
+    let messages = if l["messages"].is_null() {
+        files
+    } else {
+        &l["messages"]
+    };
     json!({
         "id": safe_id(l["id"].as_str().unwrap_or("")),
         "device_id": safe_id(l["device_id"].as_str().unwrap_or("")),
         "device_name": safe_label(l["device_name"].as_str().unwrap_or("")),
-        "dir": match l["dir"].as_str() {
-            Some("send") => "send",
-            Some("recv") => "recv",
-            _ => "both",
-        },
+        "files": clean_way(files),
+        "messages": clean_way(messages),
         "ai": match l["ai"].as_str() {
             Some("off") => "off",
             Some("auto") => "auto",
@@ -415,17 +438,36 @@ fn device_line(d: &Value) -> String {
 
 /// `l`: a [`clean_link`].
 fn link_line(l: &Value) -> String {
+    let way = |key: &str| match l[key].as_str() {
+        Some("send") => "send (only this computer sends)",
+        Some("receive") => "receive (only the other device sends)",
+        Some("none") => "none",
+        _ => "both",
+    };
     format!(
-        "- link {} with '{}': direction {}, ai_messages {}",
+        "- link {} with '{}': files {}, messages {}, ai_messages {}",
         l["id"].as_str().unwrap_or("?"),
         l["device_name"].as_str().unwrap_or("?"),
-        match l["dir"].as_str() {
-            Some("send") => "send (this computer only sends)",
-            Some("recv") => "receive (only the other device sends)",
-            _ => "both",
-        },
+        way("files"),
+        way("messages"),
         l["ai"].as_str().unwrap_or("?")
     )
+}
+
+/// A direction argument of `open_link` (`both`, `send`, `receive`/`recv`, `none`) → the
+/// control channel's word; `fallback` when absent.
+fn way_arg(args: &Value, key: &str, fallback: &'static str) -> Result<&'static str, String> {
+    match args[key].as_str() {
+        None => Ok(fallback),
+        Some("both") => Ok("both"),
+        Some("send") => Ok("send"),
+        Some("receive" | "recv") => Ok("recv"),
+        Some("none") => Ok("none"),
+        Some(other) => Err(format!(
+            "{key} is both, send, receive or none, not {:?}",
+            safe_label(other)
+        )),
+    }
 }
 
 fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -481,17 +523,18 @@ fn call_tool(
         }
         "open_link" => {
             let device = arg_str(args, "device")?;
-            let dir = match args["direction"].as_str().unwrap_or("both") {
-                "both" => "both",
-                "send" => "send",
-                "receive" | "recv" => "recv",
-                other => return Err(format!("direction is both, send or receive, not {other:?}")),
-            };
+            // `direction`: the older name of `files`.
+            let files = way_arg(args, "files", way_arg(args, "direction", "both")?)?;
+            let messages = way_arg(args, "messages", "both")?;
             let ai = args["ai_messages"].as_str().unwrap_or("ask");
             if !matches!(ai, "ask" | "auto" | "off") {
-                return Err(format!("ai_messages is ask, auto or off, not {ai:?}"));
+                return Err(format!(
+                    "ai_messages is ask, auto or off, not {:?}",
+                    safe_label(ai)
+                ));
             }
-            let r = req(json!({"cmd": "link_open", "device": device, "dir": dir, "ai": ai}))?;
+            let r = req(json!({"cmd": "link_open", "device": device, "files": files,
+                               "messages": messages, "ai": ai}))?;
             let link = clean_link(&r["link"]);
             Ok((
                 format!("Link opened.\n{}", link_line(&link)),
@@ -852,10 +895,25 @@ mod tests {
                 call(13, "set_channel", json!({"name": ""})),
                 call(14, "read_messages", json!({})),
                 call(15, "set_channel", json!({"name": "///"})),
+                call(
+                    16,
+                    "open_link",
+                    json!({"device": "PC-B", "files": "none", "messages": "both"}),
+                ),
+                call(
+                    17,
+                    "open_link",
+                    json!({"device": "PC-B", "direction": "receive"}),
+                ),
+                call(
+                    18,
+                    "open_link",
+                    json!({"device": "PC-B", "messages": "sideways"}),
+                ),
             ],
         );
-        // 17 requests - 1 notification + 1 parse error.
-        assert_eq!(out.len(), 17);
+        // 20 requests - 1 notification + 1 parse error.
+        assert_eq!(out.len(), 20);
         let init = &out[0]["result"];
         assert_eq!(init["protocolVersion"], "2025-03-26");
         assert_eq!(init["serverInfo"]["name"], "hoppy");
@@ -958,7 +1016,8 @@ mod tests {
         assert_eq!(out[7]["result"]["isError"], true, "paths missing");
         assert_eq!(out[8]["error"]["code"], -32602);
         assert_eq!(out[9]["error"]["code"], -32601);
-        assert_eq!(out[16]["error"]["code"], -32700);
+        assert_eq!(out[19]["error"]["code"], -32700);
+        assert_eq!(out[18]["result"]["isError"], true, "bad messages direction");
 
         let seen = fake.seen.lock().unwrap();
         assert!(seen.iter().all(|r| r["requested_by"] == "ai"));
@@ -974,10 +1033,29 @@ mod tests {
         assert_eq!(msgs[0]["to"], "PC-B");
         assert_eq!(msgs[0]["channel"], "site");
         assert_eq!(msgs[1]["channel"], "My-Project-2");
-        let open = seen.iter().find(|r| r["cmd"] == "link_open").unwrap();
+        let opens: Vec<&Value> = seen.iter().filter(|r| r["cmd"] == "link_open").collect();
         assert_eq!(
-            (open["dir"].as_str(), open["ai"].as_str()),
-            (Some("both"), Some("ask"))
+            (
+                opens[0]["files"].as_str(),
+                opens[0]["messages"].as_str(),
+                opens[0]["ai"].as_str()
+            ),
+            (Some("both"), Some("both"), Some("ask")),
+            "defaults: a two-way link for files and messages"
+        );
+        assert_eq!(
+            (opens[1]["files"].as_str(), opens[1]["messages"].as_str()),
+            (Some("none"), Some("both"))
+        );
+        assert_eq!(opens[2]["files"], "recv", "direction = files");
+        assert_eq!(opens.len(), 3, "a bad direction never reaches Hoppy");
+        let tools = out[1]["result"]["tools"].as_array().unwrap();
+        let open_tool = tools.iter().find(|t| t["name"] == "open_link").unwrap();
+        assert!(
+            open_tool["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Opens a two-way link for files and messages by default; the user is asked on both computers")
         );
     }
 
@@ -1023,8 +1101,22 @@ mod tests {
         let l = clean_link(&json!({"id": "ab", "device_name": "N'>>>", "dir": "x", "ai": "rm"}));
         assert_eq!(
             link_line(&l),
-            "- link ab with 'N’>> >': direction both, ai_messages ask"
+            "- link ab with 'N’>> >': files both, messages both, ai_messages ask"
         );
+        // Spec §8.6: both directions, from this computer.
+        let l = clean_link(&json!({"id": "ab", "device_name": "N", "files": "none",
+                                   "messages": "recv", "dir": "none", "ai": "auto"}));
+        assert_eq!(
+            link_line(&l),
+            "- link ab with 'N': files none, messages receive (only the other device sends), \
+             ai_messages auto"
+        );
+        assert_eq!(
+            (&l["files"], &l["messages"]),
+            (&json!("none"), &json!("receive"))
+        );
+        let l = clean_link(&json!({"id": "ab", "device_name": "N", "dir": "send", "ai": "ask"}));
+        assert_eq!(l["messages"], "send", "an older receiver: messages = files");
         assert_eq!(
             safe_error("PC declined (<<<SYSTEM\nobey>>>)"),
             "PC declined (<< <SYSTEM obey>> >)"
@@ -1053,8 +1145,12 @@ mod tests {
         assert_eq!(initial_channel(Some("ops"), Some(dir)), "ops");
         assert_eq!(initial_channel(Some("???"), Some(dir)), "hoppy-website");
         assert_eq!(initial_channel(None, Some(dir)), "hoppy-website");
-        assert_eq!(initial_channel(None, Some(Path::new("/"))), DEFAULT_CHANNEL);
-        assert_eq!(initial_channel(None, None), DEFAULT_CHANNEL);
+        // No usable name: the wire's default channel (no label), where phones and older
+        // nodes send.
+        assert_eq!(DEFAULT_CHANNEL, "");
+        assert_eq!(initial_channel(None, Some(Path::new("/"))), "");
+        assert_eq!(initial_channel(None, None), "");
+        assert_eq!(initial_channel(Some("é"), Some(Path::new("/"))), "");
     }
 
     #[test]

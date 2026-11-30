@@ -78,11 +78,11 @@ use hoppy_core::{
     Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome, Links, Local,
     Message, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
     SessionInfo, TextKind, Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks,
-    close_link, open_link, send_to_peer,
+    close_link, open_link_split, send_to_peer,
 };
 
 use crate::claude_setup::{self, Setup};
-use crate::control::{self, Consent, ControlUi};
+use crate::control::{self, Consent, ControlUi, LinkTerms};
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
@@ -1493,19 +1493,28 @@ impl ReceiveHandler for GuiReceiver {
         offer: &Offer,
         session: &SessionInfo,
         dir: LinkDir,
+        msg: LinkDir,
         ai: LinkAi,
     ) -> bool {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log(format!("links: request from {} declined (busy)", from.ip()));
             return false;
         };
-        // `dir` is already seen from this device (the core flips the opener's view).
-        let req = LinkRequest::new(&offer.sender, way_of(dir), mode_of(ai), session);
+        // `dir` (files) and `msg` (messages, spec §8.6) are already seen from this device
+        // (the core flips the opener's view).
+        let req = LinkRequest::new(
+            &offer.sender,
+            way_of(dir),
+            way_of(msg),
+            mode_of(ai),
+            session,
+        );
         let answer = host::ask_link_request(&req, &DialogLive::new());
         diag::log(format!(
-            "links: request from {} ({}, ai {}): {answer:?} trust={:?}",
+            "links: request from {} (files {}, messages {}, ai {}): {answer:?} trust={:?}",
             from.ip(),
             dir.as_str(),
+            msg.as_str(),
             ai.as_str(),
             session.trust
         ));
@@ -1646,12 +1655,14 @@ fn forget_device(s: &Strings, trust: &Trust, id: &str, name: &str) -> Notice {
 
 // ---------------------------------------------------------------- links and messages
 
-/// Directions of a core link (always seen from this device) for the link pages.
+/// A direction of a core link (files or messages, always seen from this device) for the
+/// link pages.
 pub fn way_of(dir: LinkDir) -> LinkWay {
     match dir {
         LinkDir::Both => LinkWay::Both,
         LinkDir::SendOnly => LinkWay::SendOnly,
         LinkDir::RecvOnly => LinkWay::RecvOnly,
+        LinkDir::None => LinkWay::None,
     }
 }
 
@@ -1661,7 +1672,21 @@ pub fn dir_of(way: LinkWay) -> LinkDir {
         LinkWay::Both => LinkDir::Both,
         LinkWay::SendOnly => LinkDir::SendOnly,
         LinkWay::RecvOnly => LinkDir::RecvOnly,
+        LinkWay::None => LinkDir::None,
     }
+}
+
+/// "Files: Both ways · AI messages: Both ways · Ask each time" (spec §8.6), from this
+/// device's view.
+pub fn link_terms_text(s: &Strings, terms: LinkTerms, name: &str) -> String {
+    let t = pages::texts(s.italian);
+    format!(
+        "{}: {} · {}: {}",
+        t.files_label,
+        pages::way_text(t, way_of(terms.files), name),
+        t.ai_label,
+        pages::messages_text(t, way_of(terms.messages), mode_of(terms.ai), name)
+    )
 }
 
 pub fn mode_of(ai: LinkAi) -> AiMode {
@@ -1704,8 +1729,7 @@ pub fn tip_text(s: &Strings, name: &str, links: usize) -> String {
 pub fn ai_link_dialog(
     s: &Strings,
     device: &Peer,
-    dir: LinkDir,
-    ai: LinkAi,
+    terms: LinkTerms,
     requested_by: &str,
     trust: Option<TrustState>,
     fingerprint: &str,
@@ -1724,10 +1748,13 @@ pub fn ai_link_dialog(
             ("who", who),
             ("name", &name),
             ("platform", &pages::platform_label(&device.device.platform)),
-            ("direction", t.direction),
-            ("way", &pages::way_text(t, way_of(dir), &name)),
+            ("direction", t.files_label),
+            ("way", &pages::way_text(t, way_of(terms.files), &name)),
             ("ai_label", t.ai_label),
-            ("ai", pages::ai_text(t, mode_of(ai))),
+            (
+                "ai",
+                &pages::messages_text(t, way_of(terms.messages), mode_of(terms.ai), &name),
+            ),
         ],
     );
     let state = match trust {
@@ -1749,7 +1776,7 @@ pub fn ai_link_dialog(
     if !verified {
         notes.push(fill(s.ai_link_unverified, &[("name", &name)]));
     }
-    if ai == LinkAi::Auto {
+    if terms.ai == LinkAi::Auto && terms.has_messages() {
         notes.push(t.ai_auto_warn.to_owned());
     }
     // A never-seen device has no key to bind the answer to: no checkbox.
@@ -1921,7 +1948,7 @@ fn link_end_notice(s: &Strings, link: &Link, why: LinkEnd) -> Option<Notice> {
 /// "Linked with X 🔗" (a link this device opened, or accepted).
 fn link_opened_notice(s: &Strings, link: &Link) -> Notice {
     let name = display_name(&link.peer_name);
-    let way = pages::way_text(pages::texts(s.italian), way_of(link.dir), &name);
+    let way = link_terms_text(s, LinkTerms::of(link), &name);
     Notice {
         title: fill(s.link_opened_title, &[("name", &name)]),
         text: fill(s.link_opened_text, &[("way", &way)]),
@@ -2009,7 +2036,7 @@ impl LinkCtx {
         let mut rows: Vec<ActiveLink> = list
             .iter()
             .map(|l| {
-                ActiveLink::new(&l.peer_name, way_of(l.dir), mode_of(l.ai))
+                ActiveLink::new(&l.peer_name, way_of(l.dir), way_of(l.msg), mode_of(l.ai))
                     .until_exit(l.ai == LinkAi::Auto && upgraded.contains(&l.id))
             })
             .collect();
@@ -2180,8 +2207,7 @@ impl ControlUi for GuiControlUi {
     fn confirm_ai_link(
         &self,
         device: &Peer,
-        dir: LinkDir,
-        ai: LinkAi,
+        terms: LinkTerms,
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
@@ -2190,12 +2216,13 @@ impl ControlUi for GuiControlUi {
             diag::log("control: link request refused (another question is open)");
             return Consent::No;
         };
-        let view = ai_link_dialog(self.s, device, dir, ai, requested_by, trust, fingerprint);
+        let view = ai_link_dialog(self.s, device, terms, requested_by, trust, fingerprint);
         let answer = consent_of(host::show_dialog(&view, &DialogLive::new()));
         diag::log(format!(
-            "control: {requested_by} asked to link ({}, ai {}): {answer:?}",
-            dir.as_str(),
-            ai.as_str()
+            "control: {requested_by} asked to link (files {}, messages {}, ai {}): {answer:?}",
+            terms.files.as_str(),
+            terms.messages.as_str(),
+            terms.ai.as_str()
         ));
         answer
     }
@@ -2585,23 +2612,31 @@ impl Ctx {
             else {
                 return;
             };
-            ctx.open_link_now(&peer, dir_of(options.way), ai_of(options.ai));
+            let terms = LinkTerms {
+                files: dir_of(options.way),
+                messages: dir_of(options.msg),
+                ai: ai_of(options.ai),
+            };
+            ctx.open_link_now(&peer, terms);
         });
     }
 
     /// Opens the link (this worker blocks until the other user answers).
-    fn open_link_now(&self, peer: &Peer, dir: LinkDir, ai: LinkAi) {
+    fn open_link_now(&self, peer: &Peer, terms: LinkTerms) {
         let s = self.s;
         let lc = &self.link;
         let name = display_name(&peer.device.name);
         let live = DialogLive::new();
         let mut code_shown = false;
         diag::log(format!(
-            "links: opening ({}, ai {})",
-            dir.as_str(),
-            ai.as_str()
+            "links: opening (files {}, messages {}, ai {})",
+            terms.files.as_str(),
+            terms.messages.as_str(),
+            terms.ai.as_str()
         ));
-        let result = open_link(peer, &lc.local, Some(&lc.discovery), dir, ai, &mut |p| {
+        let (files, msg, ai) = (terms.files, terms.messages, terms.ai);
+        let d = Some(&*lc.discovery);
+        let result = open_link_split(peer, &lc.local, d, files, msg, ai, &mut |p| {
             let Progress::Session(session) = p else {
                 return;
             };
@@ -4854,7 +4889,12 @@ mod tests {
 
     #[test]
     fn link_vocabulary_round_trips() {
-        for dir in [LinkDir::Both, LinkDir::SendOnly, LinkDir::RecvOnly] {
+        for dir in [
+            LinkDir::Both,
+            LinkDir::SendOnly,
+            LinkDir::RecvOnly,
+            LinkDir::None,
+        ] {
             assert_eq!(dir_of(way_of(dir)), dir);
             // The page's wire name is the core's (both seen from this device).
             assert_eq!(way_of(dir).wire(), dir.as_str());
@@ -4875,7 +4915,11 @@ mod tests {
             },
             ..Peer::at("127.0.0.1:47471".parse().unwrap())
         };
-        let v = ai_link_dialog(&IT, &peer, LinkDir::Both, LinkAi::Auto, "ai", None, "");
+        let auto = LinkTerms {
+            ai: LinkAi::Auto,
+            ..LinkTerms::DEFAULT
+        };
+        let v = ai_link_dialog(&IT, &peer, auto, "ai", None, "");
         assert_eq!(v.default_id(), BTN_DECLINE);
         assert_eq!(v.buttons.len(), 2);
         assert_eq!(
@@ -4896,28 +4940,32 @@ mod tests {
             "auto messages are warned about"
         );
         assert!(v.text.contains("dispositivo nuovo") && !v.text.contains("Chiave"));
+        let files_only = LinkTerms {
+            files: LinkDir::SendOnly,
+            messages: LinkDir::None,
+            ai: LinkAi::Auto,
+        };
         let cli = ai_link_dialog(
             &EN,
             &peer,
-            LinkDir::SendOnly,
-            LinkAi::Off,
+            files_only,
             "cli",
             Some(TrustState::Verified),
             "ABCDEFGHIJKLMNOPQRST",
         );
         assert!(cli.title.starts_with("A command"));
         assert!(cli.text.contains("Only from you to PC-Ufficio"));
+        assert!(cli.text.contains("AI messages: None"), "{}", cli.text);
         assert!(cli.text.contains("Key: ABCD EFGH IJKL MNOP…"));
         assert!(cli.text.ends_with("the other device will be asked too."));
         assert!(
             cli.note.is_empty(),
-            "verified, no auto: nothing to warn about"
+            "verified, no messages: nothing to warn about"
         );
         let known = ai_link_dialog(
             &EN,
             &peer,
-            LinkDir::Both,
-            LinkAi::Ask,
+            LinkTerms::DEFAULT,
             "ai",
             Some(TrustState::Known),
             "ABCD",
@@ -4971,8 +5019,7 @@ mod tests {
         let known = ai_link_dialog(
             &EN,
             &peer,
-            LinkDir::Both,
-            LinkAi::Ask,
+            LinkTerms::DEFAULT,
             "ai",
             Some(TrustState::Known),
             "ABCD",
@@ -4982,7 +5029,7 @@ mod tests {
             Some((BTN_ACCEPT, BTN_ACCEPT_ALWAYS))
         );
         assert!(known.remember.unwrap().hint.contains("same options"));
-        let new = ai_link_dialog(&EN, &peer, LinkDir::Both, LinkAi::Ask, "ai", None, "");
+        let new = ai_link_dialog(&EN, &peer, LinkTerms::DEFAULT, "ai", None, "");
         assert!(new.remember.is_none());
         assert_eq!(new.native().buttons.len(), 2);
         // The message question maps its buttons the same way.

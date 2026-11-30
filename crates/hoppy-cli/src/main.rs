@@ -76,15 +76,28 @@ enum TrustAction {
     },
 }
 
-/// Link directions, from this device (spec §8.2).
+/// One direction of a link (files or messages), from this device (spec §8.2, §8.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum DirArg {
-    /// Files both ways.
+    /// Both ways.
     Both,
     /// Only this device sends.
     Send,
     /// Only the other device sends.
     Recv,
+    /// Neither (no files, or no messages, on this link).
+    None,
+}
+
+impl DirArg {
+    fn dir(self) -> LinkDir {
+        match self {
+            DirArg::Both => LinkDir::Both,
+            DirArg::Send => LinkDir::SendOnly,
+            DirArg::Recv => LinkDir::RecvOnly,
+            DirArg::None => LinkDir::None,
+        }
+    }
 }
 
 /// Messages on a link (spec §8.2).
@@ -100,12 +113,18 @@ enum AiArg {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 enum LinkAction {
-    /// Ask a device to open a link (you are asked here, then the other device's user).
+    /// Ask a device to open a link (you are asked here, then the other device's user). By
+    /// default files and messages go both ways and each message is confirmed.
     Open {
         /// Device name or id (`hoppy link devices`).
         device: String,
+        /// Direction of files, from this device (`--dir` is an older name for it).
+        #[arg(long, value_enum, default_value_t = DirArg::Both, alias = "dir")]
+        files: DirArg,
+        /// Direction of messages (prompts for an AI), from this device.
         #[arg(long, value_enum, default_value_t = DirArg::Both)]
-        dir: DirArg,
+        messages: DirArg,
+        /// What happens to messages on the other device.
         #[arg(long, value_enum, default_value_t = AiArg::Ask)]
         ai: AiArg,
         #[arg(long)]
@@ -833,16 +852,19 @@ fn print_reply(reply: &serde_json::Value, json: bool, human: impl FnOnce(&serde_
     }
 }
 
+/// "ID  NAME  (files both ways, messages only to this device, ai ask)" (spec §8.6: both
+/// directions, from this device).
 fn link_human(l: &serde_json::Value) -> String {
-    let dir = match l["dir"].as_str() {
-        Some("send") => "this device only sends",
-        Some("recv") => "this device only receives",
-        _ => "both ways",
+    let way = |key: &str| {
+        let wire = l[key].as_str().or(l["dir"].as_str()).unwrap_or("both");
+        LinkDir::parse(wire).map_or("?", control::way_words)
     };
     format!(
-        "{}  {}  ({dir}, messages: {})",
+        "{}  {}  (files {}, messages {}, ai {})",
         l["id"].as_str().unwrap_or(""),
         display_name(l["device_name"].as_str().unwrap_or("")),
+        way("files"),
+        way("messages"),
         l["ai"].as_str().unwrap_or("?")
     )
 }
@@ -852,20 +874,20 @@ fn link_request(action: &LinkAction) -> serde_json::Value {
     use serde_json::json;
     match action {
         LinkAction::Open {
-            device, dir, ai, ..
+            device,
+            files,
+            messages,
+            ai,
+            ..
         } => {
-            let dir = match dir {
-                DirArg::Both => LinkDir::Both,
-                DirArg::Send => LinkDir::SendOnly,
-                DirArg::Recv => LinkDir::RecvOnly,
-            };
             let ai = match ai {
                 AiArg::Off => LinkAi::Off,
                 AiArg::Ask => LinkAi::Ask,
                 AiArg::Auto => LinkAi::Auto,
             };
-            json!({"cmd": "link_open", "device": device, "dir": dir.as_str(),
-                   "ai": ai.as_str(), "requested_by": "cli"})
+            json!({"cmd": "link_open", "device": device, "files": files.dir().as_str(),
+                   "messages": messages.dir().as_str(), "ai": ai.as_str(),
+                   "requested_by": "cli"})
         }
         LinkAction::List { .. } => json!({"cmd": "links"}),
         LinkAction::Close { target, .. } => json!({"cmd": "link_close", "id": target}),
@@ -1303,23 +1325,20 @@ impl ReceiveHandler for CliReceiver {
         offer: &Offer,
         session: &SessionInfo,
         dir: LinkDir,
+        msg: LinkDir,
         ai: LinkAi,
     ) -> bool {
-        let directions = match dir {
-            LinkDir::RecvOnly => "only receive from it",
-            LinkDir::SendOnly => "only send to it",
-            LinkDir::Both => "send and receive",
-        };
-        let messages = match ai {
-            LinkAi::Off => "no messages",
-            LinkAi::Ask => "messages asked one by one",
-            LinkAi::Auto => "messages delivered without asking",
+        let terms = control::LinkTerms {
+            files: dir,
+            messages: msg,
+            ai,
         };
         let body = format!(
-            "{} ({}, {}) wants to open a link: {directions}, files without asking, {messages}.\n{}",
+            "{} ({}, {}) wants to open a link: {}.\n{}",
             display_name(&offer.sender.name),
             display_platform(&offer.sender.platform),
             from.ip(),
+            control::describe_link(terms),
             security_line(session)
         );
         if self.auto.links {
@@ -1338,7 +1357,7 @@ impl ReceiveHandler for CliReceiver {
             "🔗 Link {} opened with {} ({})",
             link.id,
             display_name(&link.peer_name),
-            link.dir.as_str()
+            control::describe_link(control::LinkTerms::of(link))
         );
     }
 
@@ -1459,16 +1478,39 @@ mod tests {
         };
         assert_eq!(
             link_request(&action),
-            serde_json::json!({"cmd": "link_open", "device": "PC-B", "dir": "both",
-                               "ai": "ask", "requested_by": "cli"})
+            serde_json::json!({"cmd": "link_open", "device": "PC-B", "files": "both",
+                               "messages": "both", "ai": "ask", "requested_by": "cli"})
         );
         let Command::Link { action } = parse(&[
             "link", "open", "PC-B", "--dir", "recv", "--ai", "auto", "--json",
         ]) else {
             panic!()
         };
-        assert_eq!(link_request(&action)["dir"], "recv");
+        assert_eq!(link_request(&action)["files"], "recv", "--dir = --files");
         assert_eq!(link_request(&action)["ai"], "auto");
+        // Spec §8.6: separate directions for files and messages.
+        let Command::Link { action } = parse(&[
+            "link",
+            "open",
+            "PC-B",
+            "--files",
+            "none",
+            "--messages",
+            "send",
+        ]) else {
+            panic!()
+        };
+        let req = link_request(&action);
+        assert_eq!(
+            (&req["files"], &req["messages"]),
+            (&"none".into(), &"send".into())
+        );
+        let shown = link_human(&serde_json::json!({"id": "i", "device_name": "PC",
+            "files": "send", "messages": "both", "ai": "auto"}));
+        assert_eq!(
+            shown,
+            "i  PC  (files only from this device, messages both ways, ai auto)"
+        );
         let Command::Link { action } = parse(&["link", "close", "abc"]) else {
             panic!()
         };

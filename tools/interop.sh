@@ -2,8 +2,9 @@
 # Cross-implementation test: Rust CLI <-> Python reference, both directions, plus discovery,
 # the callback fallback (spec §6), protocol v1 (spec §7: encryption, same SAS on both
 # ends, fallback to/from v0 nodes), links/messages (spec §8, legs L1–L5 and, with Kotlin,
-# KL1–KL4; the Rust sender side runs as the hoppy-core example `link_peer`) and channels
-# (spec §8.5, legs C1–C2 and, with Kotlin, KC1–KC3: two channels never mix). Run from the repo
+# KL1–KL4; the Rust sender side runs as the hoppy-core example `link_peer`), channels
+# (spec §8.5, legs C1–C2 and, with Kotlin, KC1–KC3: two channels never mix) and separate
+# directions for files and messages (spec §8.6, legs S1–S4, Python ↔ Rust). Run from the repo
 # root: tools/interop.sh
 #
 # The Python reference encrypts in pure Python (~1 MB/s): its encrypted legs use a 256 KB
@@ -227,6 +228,48 @@ chan_recv chan-b "$WORK/rs-chan-b.json"
 chan_check "$WORK/rs-chan-b.json" '[(x["channel"], x["text"]) for x in m] == [("chan-b", "py to chan-b")]'
 "$BIN" msg recv --channel chan-a --json >"$WORK/rs-chan-a3.json" || fail "msg recv again"
 chan_check "$WORK/rs-chan-a3.json" 'm == []'
+
+# Separate directions for files and messages (spec §8.6). Each open replaces the previous
+# link with the same device (one per peer).
+echo "S1/4 directions: Python opens a messages-only link with the Rust receiver (files refused)"
+$REF link-open 127.0.0.1:47681 --dir none --msg both --ai auto "${PYK[@]}" >"$WORK/py-split1.json" 2>/dev/null \
+  || fail "link-open --dir none --msg both: $(cat "$WORK/py-split1.json")"
+SLINK="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["link"]["id"])' "$WORK/py-split1.json")"
+wait_for "$WORK/rs-link.log" "Link $SLINK opened with InteropPyLink (no files; messages both ways, delivered without asking)"
+if $REF send 127.0.0.1:47681 "$WORK/nota 🐰.txt" --link "$SLINK" "${PYK[@]}" >"$WORK/py-split1-send.json" 2>/dev/null; then
+  fail "files went on a messages-only link"
+fi
+grep -q '"declined": "link_direction"' "$WORK/py-split1-send.json" || fail "no link_direction: $(cat "$WORK/py-split1-send.json")"
+$REF msg 127.0.0.1:47681 "only words" --link "$SLINK" --kind prompt "${PYK[@]}" >"$WORK/py-split1-msg.json" 2>/dev/null \
+  || fail "msg on a messages-only link: $(cat "$WORK/py-split1-msg.json")"
+wait_for "$WORK/rs-link.log" "prompt #[0-9]* from InteropPyLink: only words"
+
+echo "S2/4 directions: Python opens files-one-way + messages-both with the Rust receiver"
+$REF link-open 127.0.0.1:47681 --dir send --msg both --ai auto "${PYK[@]}" >"$WORK/py-split2.json" 2>/dev/null \
+  || fail "link-open --dir send --msg both: $(cat "$WORK/py-split2.json")"
+SLINK="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["link"]["id"])' "$WORK/py-split2.json")"
+wait_for "$WORK/rs-link.log" "Link $SLINK opened with InteropPyLink (files only to this device without a question per file; messages both ways"
+printf 'split' > "$WORK/split.txt"
+$REF send 127.0.0.1:47681 "$WORK/split.txt" --link "$SLINK" "${PYK[@]}" >"$WORK/py-split2-send.json" 2>/dev/null \
+  || fail "files on a files-one-way link: $(cat "$WORK/py-split2-send.json")"
+cmp "$WORK/split.txt" "$WORK/rs-link/split.txt"
+$REF msg 127.0.0.1:47681 "words too" --link "$SLINK" --kind prompt "${PYK[@]}" >"$WORK/py-split2-msg.json" 2>/dev/null \
+  || fail "msg on a files-one-way link: $(cat "$WORK/py-split2-msg.json")"
+wait_for "$WORK/rs-link.log" "prompt #[0-9]* from InteropPyLink: words too"
+
+echo "S3/4 directions: the Rust core opens a messages-only link with the Python receiver"
+"$LINK_PEER" 127.0.0.1:47691 InteropPyLinkRx "$WORK/split.txt" --dirs none,both >"$WORK/rs-split3.log" \
+  || fail "link_peer --dirs none,both: $(cat "$WORK/rs-split3.log")"
+wait_for "$WORK/py-link.log" '"event": "link_opened", .*"dir": "none", "msg": "both", "ai": "auto"'
+wait_for "$WORK/py-link.log" '"text": "split hello from rust"'
+# link_peer itself fails unless the receiver answered link_direction to the file.
+[[ ! -e "$WORK/py-link/split.txt" ]] || fail "a file arrived on a messages-only link"
+
+echo "S4/4 directions: the Rust core opens files-one-way + messages-both with the Python receiver"
+"$LINK_PEER" 127.0.0.1:47691 InteropPyLinkRx "$WORK/split.txt" --dirs send,both >"$WORK/rs-split4.log" \
+  || fail "link_peer --dirs send,both: $(cat "$WORK/rs-split4.log")"
+wait_for "$WORK/py-link.log" '"event": "link_opened", .*"dir": "recv", "msg": "both", "ai": "auto"'
+cmp "$WORK/split.txt" "$WORK/py-link/split.txt"
 
 if [[ -n "${HOPPY_KT_CP:-}" ]]; then
   # Classpath of the compiled Android :core module + its tests (CI sets this, see tools/dev.py).

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hoppy::control::{self, Client, Consent, ControlGuard, ControlState, ControlUi};
+use hoppy::control::{self, Client, Consent, ControlGuard, ControlState, ControlUi, LinkTerms};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
     DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message,
@@ -27,6 +27,7 @@ impl ReceiveHandler for Yes {
         _: SocketAddr,
         _: &Offer,
         _: &SessionInfo,
+        _: LinkDir,
         _: LinkDir,
         _: LinkAi,
     ) -> bool {
@@ -54,17 +55,17 @@ impl ControlUi for LocalUser {
     fn confirm_ai_link(
         &self,
         d: &Peer,
-        dir: LinkDir,
-        ai: LinkAi,
+        terms: LinkTerms,
         by: &str,
         trust: Option<TrustState>,
         _: &str,
     ) -> Consent {
         self.asked.lock().unwrap().push(format!(
-            "{}/{}/{}/{by}/{trust:?}",
+            "{}/{}/{}/{}/{by}/{trust:?}",
             d.device.name,
-            dir.as_str(),
-            ai.as_str()
+            terms.files.as_str(),
+            terms.messages.as_str(),
+            terms.ai.as_str()
         ));
         (*self.answer.lock().unwrap()).into()
     }
@@ -187,7 +188,7 @@ fn control_channel_end_to_end() {
     assert_eq!(opened["link"]["dir"], "both");
     assert_eq!(
         a.user.asked.lock().unwrap().last().unwrap(),
-        "PC-B/both/off/ai/None",
+        "PC-B/both/both/off/ai/None",
         "the local user saw who asked"
     );
     let b_links = b.client.request(json!({"cmd": "links"})).unwrap();
@@ -218,7 +219,8 @@ fn control_channel_end_to_end() {
     let opened = a
         .client
         .request(ai(
-            json!({"cmd": "link_open", "device": "id-b", "dir": "send", "ai": "auto"}),
+            json!({"cmd": "link_open", "device": "id-b", "dir": "send", "messages": "send",
+                   "ai": "auto"}),
         ))
         .unwrap();
     let link_id = opened["link"]["id"].as_str().unwrap().to_string();
@@ -333,7 +335,7 @@ fn control_channel_end_to_end() {
     );
     assert_eq!(m["link_id"], link_id.as_str());
 
-    // dir send (from A): B may not send on it, so B's message goes as a normal offer
+    // Messages send (from A): B may not send on it, so B's message goes as a normal offer
     // (asked on A — A's handler says yes to messages).
     let back = b
         .client
@@ -353,7 +355,83 @@ fn control_channel_end_to_end() {
         .client
         .request(json!({"cmd": "send_message", "link": link_id, "text": "x"}))
         .unwrap_err();
-    assert!(e.to_string().contains("only lets"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("does not let this device send messages"),
+        "{e}"
+    );
+
+    // Spec §8.6: files only A → B, messages both ways. B's reply goes on the link; B's files
+    // cannot (a normal offer, which A's user declines here).
+    let opened = a
+        .client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "send",
+                        "messages": "both", "ai": "auto"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&opened["link"]["files"], &opened["link"]["messages"]),
+        (&json!("send"), &json!("both"))
+    );
+    assert_eq!(
+        a.user.asked.lock().unwrap().last().unwrap(),
+        "PC-B/send/both/auto/cli/Some(Known)"
+    );
+    let theirs = &b.client.request(json!({"cmd": "links"})).unwrap()["links"][0];
+    assert_eq!(
+        (&theirs["files"], &theirs["messages"], &theirs["dir"]),
+        (&json!("recv"), &json!("both"), &json!("recv"))
+    );
+    assert_eq!(
+        (&theirs["can_send"], &theirs["can_send_messages"]),
+        (&json!(false), &json!(true))
+    );
+    let back = b
+        .client
+        .request(ai(
+            json!({"cmd": "send_message", "to": "PC-A", "text": "on the link"}),
+        ))
+        .unwrap();
+    assert_eq!(back["via"], "link");
+    let reply_file = src.path().join("reply.txt");
+    std::fs::write(&reply_file, b"reply").unwrap();
+    let e = b
+        .client
+        .request(json!({"cmd": "send_files", "to": "PC-A",
+                        "paths": [reply_file.to_str().unwrap()]}))
+        .unwrap_err();
+    assert!(e.to_string().contains("declined"), "a normal offer: {e}");
+
+    // Messages only: files never go on the link.
+    a.client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "none",
+                        "messages": "both", "ai": "auto"}),
+        )
+        .unwrap();
+    let only = b.client.request(json!({"cmd": "links"})).unwrap()["links"][0].clone();
+    assert_eq!(
+        (&only["files"], &only["messages"]),
+        (&json!("none"), &json!("both"))
+    );
+    let e = a
+        .client
+        .request(json!({"cmd": "send_files", "link": only["id"], "paths": [reply_file.to_str().unwrap()]}))
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("does not let this device send files"),
+        "{e}"
+    );
+    let e = a
+        .client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "none",
+                        "messages": "none"}),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("files or messages"), "{e}");
 
     // Close by device name: gone on both sides.
     let closed = a
