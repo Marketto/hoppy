@@ -19,6 +19,11 @@ import app.hoppy.Prefs
 import app.hoppy.legal.Legal
 import app.hoppy.R
 import app.hoppy.core.CallbackReceiver
+import app.hoppy.core.InboxMessage
+import app.hoppy.core.Link
+import app.hoppy.core.LinkAi
+import app.hoppy.core.LinkDir
+import app.hoppy.core.Message
 import app.hoppy.core.Offer
 import app.hoppy.core.Protocol
 import app.hoppy.core.ReceiveHandler
@@ -30,6 +35,7 @@ import app.hoppy.security.PendingVerifications
 import app.hoppy.security.Security
 import app.hoppy.ui.MainActivity
 import app.hoppy.ui.Format
+import app.hoppy.ui.LinkUi
 import app.hoppy.ui.SafeText
 import app.hoppy.ui.VerifyActivity
 import java.net.InetAddress
@@ -186,7 +192,7 @@ class ReceiveService : Service() {
 
         override fun decide(offer: Offer, from: InetAddress, session: SessionInfo): Boolean {
             auto = Prefs.autoAccept(this@ReceiveService)
-            val ok = auto || askOneAtATime(offer, session)
+            val ok = auto || askOneAtATime { askFiles(offer, session) }
             if (ok) {
                 accepted = true
                 receiveStarted()
@@ -195,6 +201,30 @@ class ReceiveService : Service() {
         }
 
         override fun autoAccepts(): Boolean = auto
+
+        /** Opening a link always asks a person (protocol §8.3), auto-accept or not. */
+        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+            auto = false
+            val name = SafeText.label(offer.sender.name)
+            val text = LinkUi.direction(this@ReceiveService, dir, name) + "\n" + LinkUi.ai(this@ReceiveService, ai)
+            return askOneAtATime { askUser(getString(R.string.link_request_title, name), text, session) }
+        }
+
+        /** A message without a link, or on a link whose AI mode is "ask": shows the text. */
+        override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean {
+            auto = false
+            val name = SafeText.label(offer.sender.name)
+            val text = SafeText.messagePreview(message.text, 600) + "\n" + getString(R.string.message_untrusted)
+            return askOneAtATime { askUser(getString(R.string.message_request_title, name), text, session) }
+        }
+
+        /** Files on a link: accepted without asking (protocol §8.3), notified when done as usual. */
+        override fun onLinkFiles(offer: Offer, from: InetAddress, session: SessionInfo, link: Link) {
+            accepted = true
+            receiveStarted()
+        }
+
+        override fun onMessage(from: InetAddress, message: InboxMessage) = notifyMessage(message)
 
         override fun onBlocked(from: InetAddress, offer: Offer, session: SessionInfo, reason: String) {
             val name = SafeText.label(offer.sender.name)
@@ -310,20 +340,63 @@ class ReceiveService : Service() {
     }
 
     /** One prompt at a time: an offer arriving while another awaits a decision is declined. */
-    private fun askOneAtATime(offer: Offer, session: SessionInfo): Boolean {
+    private fun askOneAtATime(ask: () -> Boolean): Boolean {
         if (!deciding.compareAndSet(false, true)) return false
         try {
-            return askUser(offer, session)
+            return ask()
         } finally {
             deciding.set(false)
         }
     }
 
+    private fun askFiles(offer: Offer, session: SessionInfo): Boolean {
+        // Peer-supplied: show names as they would be saved (§4) and without bidi tricks.
+        val names = offer.files.take(3).joinToString(", ") { SafeText.offeredFileName(it.name) } +
+            if (offer.files.size > 3) " +${offer.files.size - 3}" else ""
+        val title = resources.getQuantityString(
+            R.plurals.incoming_title, offer.files.size, SafeText.label(offer.sender.name), offer.files.size,
+            Format.size(offer.totalSize),
+        )
+        return askUser(title, names, session)
+    }
+
     /**
-     * Shows Accept/Decline (+ "Verify" for an unverified encrypted sender, which opens the
-     * code full screen) and blocks this connection's thread for up to 60 s (then: decline).
+     * A received message (protocol §8.3): own notification on the "Messages" channel, with
+     * *Copy* (the text stays in memory, the intent carries only its number); tap opens the
+     * list on the home screen.
      */
-    private fun askUser(offer: Offer, session: SessionInfo): Boolean {
+    private fun notifyMessage(m: InboxMessage) {
+        val id = nextId.incrementAndGet()
+        val copy = PendingIntent.getBroadcast(
+            this, id,
+            Intent(this, MessageReceiver::class.java).putExtra(MessageReceiver.EXTRA_SEQ, m.seq),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = PendingIntent.getActivity(
+            this, id, MainActivity.messagesIntent(this),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val text = SafeText.messagePreview(m.text, 1_000)
+        notify(
+            id,
+            base(HoppyApp.CH_MESSAGES)
+                .setContentTitle(LinkUi.title(this, m))
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentIntent(open)
+                .addAction(0, getString(R.string.message_copy), copy)
+                .setAutoCancel(true)
+                .build(),
+        )
+    }
+
+    /**
+     * Shows [title] + the session line + [detail] with Accept/Decline (+ "Verify" for an
+     * unverified encrypted sender, which opens the code full screen) and blocks this
+     * connection's thread for up to 60 s (then: decline).
+     */
+    private fun askUser(title: String, detail: String, session: SessionInfo): Boolean {
         if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return false
         val id = nextId.incrementAndGet()
         val future = CompletableFuture<Boolean>()
@@ -335,24 +408,15 @@ class ReceiveService : Service() {
                 .putExtra(DecisionReceiver.EXTRA_ACCEPT, accept),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        // Peer-supplied: show names as they would be saved (§4) and without bidi tricks.
-        val names = offer.files.take(3).joinToString(", ") { SafeText.offeredFileName(it.name) } +
-            if (offer.files.size > 3) " +${offer.files.size - 3}" else ""
-        val sender = SafeText.label(offer.sender.name)
         val canVerify = session.encrypted && session.sas != null && session.peer != null &&
             (session.trust == TrustState.NEW || session.trust == TrustState.KNOWN)
         val postedAt = System.currentTimeMillis()
         fun show(verifiedNow: Boolean) {
-            val text = securityLine(session, verifiedNow) + "\n" + names +
+            val text = securityLine(session, verifiedNow) + "\n" + detail +
                 if (session.nameMatchesKnown && !verifiedNow) "\n" + getString(R.string.verify_name_warning) else ""
             val left = DECISION_TIMEOUT_S * 1000 - (System.currentTimeMillis() - postedAt)
             val n = base(HoppyApp.CH_INCOMING)
-                .setContentTitle(
-                    resources.getQuantityString(
-                        R.plurals.incoming_title, offer.files.size, sender, offer.files.size,
-                        Format.size(offer.totalSize),
-                    ),
-                )
+                .setContentTitle(title)
                 .setContentText(securityLine(session, verifiedNow))
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)

@@ -98,11 +98,122 @@
     return wrap;
   }
 
+  // Bulleted list (the offered files), "label: value" facts, radio groups, the received
+  // message, list rows with one button each: the dialogs of `hoppyw dialog` (dialog.rs).
+  function itemList(v) {
+    const list = el('ul', 'items');
+    if (v.items_label) list.setAttribute('aria-label', v.items_label);
+    v.items.forEach((t) => list.append(el('li', null, t)));
+    return list;
+  }
+
+  function facts(v) {
+    const dl = el('dl', 'facts');
+    v.facts.forEach((f) => {
+      const row = el('div', 'fact');
+      row.append(el('dt', null, f.label), el('dd', null, f.value));
+      dl.append(row);
+    });
+    return dl;
+  }
+
+  function groups(v) {
+    const wrap = el('div', 'groups');
+    v.groups.forEach((g, gi) => {
+      const set = el('fieldset', 'group');
+      set.append(el('legend', null, g.label));
+      g.options.forEach((o, oi) => {
+        const label = el('label', 'option');
+        const box = el('input');
+        box.type = 'radio';
+        box.name = 'g' + gi;
+        box.checked = !!o.on;
+        box.dataset.key = 'opt:' + gi + ':' + oi;
+        box.addEventListener('change', () => { if (box.checked) send({ t: 'opt', g: gi, v: oi }); });
+        const text = el('span', 'option-text');
+        text.append(el('span', 'option-label', o.label));
+        if (o.hint) text.append(el('span', 'option-hint', o.hint));
+        label.append(box, text);
+        set.append(label);
+      });
+      wrap.append(set);
+    });
+    return wrap;
+  }
+
+  // The text is network data: textContent only, selectable, scrollable. Copy uses the
+  // async clipboard (a user gesture), else the old selection + copy command; when both
+  // fail the text stays selected and the hint says how to copy it by hand.
+  function messageBox(m) {
+    const wrap = el('div', 'message');
+    const text = el('div', 'msg-text', m.text);
+    text.setAttribute('role', 'document');
+    text.setAttribute('aria-label', m.label);
+    text.tabIndex = 0;
+    text.dataset.key = 'msg:text';
+    const hint = el('p', 'msg-hint');
+    hint.setAttribute('role', 'status');
+    const copy = el('button', 'btn copy', m.copied ? m.copied_label : m.copy_label);
+    copy.type = 'button';
+    copy.dataset.key = 'msg:copy';
+    const select = () => {
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+    copy.addEventListener('click', () => {
+      const fallback = () => {
+        select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        if (ok) send({ t: 'copy' }); else hint.textContent = m.copy_hint;
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(m.text).then(() => send({ t: 'copy' }), fallback);
+      } else {
+        fallback();
+      }
+    });
+    wrap.append(text, copy, hint);
+    return wrap;
+  }
+
+  function rows(v) {
+    const list = el('ul', 'rows');
+    if (v.rows_label) list.setAttribute('aria-label', v.rows_label);
+    v.rows.forEach((r, i) => {
+      const li = el('li', 'row');
+      const info = el('span', 'info');
+      info.append(el('span', 'name', r.name), el('span', 'platform', r.detail));
+      li.append(info);
+      if (r.badge) {
+        const badge = el('span', 'badge badge-' + r.badge);
+        badge.append(el('span', 'badge-icon', BADGE_ICON[r.badge] || ''), el('span', 'badge-text', r.badge_label));
+        li.append(badge);
+      }
+      if (r.done) {
+        li.classList.add('done');
+        li.append(el('span', 'row-done', r.done_label));
+      } else {
+        const b = el('button', 'btn small', r.button);
+        b.type = 'button';
+        b.dataset.key = 'row:' + i;
+        b.setAttribute('aria-label', r.aria);
+        b.addEventListener('click', () => { b.disabled = true; send({ t: 'row', i }); });
+        li.append(b);
+      }
+      list.append(li);
+    });
+    return list;
+  }
+
   function codePanel(c) {
     const box = el('div', 'code code-' + c.state);
     box.setAttribute('role', 'group');
     box.setAttribute('aria-label', c.label);
-    box.append(el('p', 'code-intro', c.intro));
+    if (c.intro) box.append(el('p', 'code-intro', c.intro));
     const row = el('div', 'emoji-row');
     c.emoji.forEach((x) => {
       const cell = el('div', 'emoji-cell');
@@ -183,6 +294,7 @@
 
     const body = $('body');
     const parts = [];
+    if (v.facts && v.facts.length) parts.push(facts(v));
     if (v.text) parts.push(el('p', 'text', v.text));
     if (v.tips.length) {
       const tips = el('ol', 'tips');
@@ -193,26 +305,34 @@
     if (v.progress) parts.push(progress(v));
     if (v.note) parts.push(el('p', 'note', v.note));
     if (v.code) parts.push(codePanel(v.code));
+    // Dialogs: the offered files after the security line and the code.
+    if (v.items && v.items.length) parts.push(itemList(v));
     if (v.legal) parts.push(legalBlock(v.legal));
+    if (v.groups && v.groups.length) parts.push(groups(v));
+    if (v.message) parts.push(messageBox(v.message));
+    if (v.rows && v.rows.length) parts.push(rows(v));
+    if (v.footnote) parts.push(el('p', 'footnote', v.footnote));
     body.replaceChildren(...parts);
-    // Long text (key changed, firewall hint) scrolls: then keyboard users can focus and
-    // scroll it too (WCAG 2.1.1).
-    if (body.scrollHeight > body.clientHeight + 1) {
-      body.tabIndex = 0;
-    } else {
-      body.removeAttribute('tabindex');
-    }
 
     const footer = $('footer');
     const buttons = v.buttons.map((b) => {
       const x = el('button', b.primary ? 'btn primary' : 'btn', b.label);
       x.type = 'button';
       x.disabled = !!b.disabled;
-      x.dataset.key = 'btn:' + b.action;
-      x.addEventListener('click', () => send({ t: b.action }));
+      const msg = { t: b.action };
+      if (typeof b.i === 'number') msg.i = b.i;
+      x.dataset.key = 'btn:' + b.action + (typeof b.i === 'number' ? ':' + b.i : '');
+      x.addEventListener('click', () => send(msg));
       return x;
     });
     footer.replaceChildren(...buttons);
+    // Long text (key changed, firewall hint) scrolls: then keyboard users can focus and
+    // scroll it too (WCAG 2.1.1). Measured once the footer has its final height.
+    if (body.scrollHeight > body.clientHeight + 1) {
+      body.tabIndex = 0;
+    } else {
+      body.removeAttribute('tabindex');
+    }
 
     // Screen readers: announce the new title (and the panel's result) once per change.
     if (screenChanged || (v.code && v.code.result)) {
@@ -222,6 +342,10 @@
 
     let target = null;
     if (!screenChanged && focusedKey) target = document.querySelector('[data-key="' + focusedKey + '"]');
+    // Dialogs name their first focus (the accept question: Decline, never Accept).
+    if (!target && screenChanged && /^[a-z]+(:[a-z0-9]+)*$/.test(v.focus || '')) {
+      target = document.querySelector('[data-key="' + v.focus + '"]');
+    }
     // Legal screen: the first empty checkbox, then "Accept and continue" once enabled.
     if (!target && (screenChanged || !document.activeElement || document.activeElement === document.body)) {
       target = document.querySelector('button.device') ||

@@ -6,6 +6,7 @@ import app.hoppy.Prefs
 import app.hoppy.R
 import app.hoppy.core.DeviceKey
 import app.hoppy.core.HandshakeGuard
+import app.hoppy.core.Links
 import app.hoppy.core.Local
 import app.hoppy.core.SessionInfo
 import app.hoppy.core.Trust
@@ -34,11 +35,17 @@ object Security {
     @Volatile private var keyProblem: Int? = null
     private val guard = HandshakeGuard()
 
+    /**
+     * Links and received messages (docs/protocol.md §8, ADR 0012): one table + inbox for the
+     * whole process, in memory only (never written anywhere: they end with the process).
+     */
+    val links = Links()
+
     /** This device for sessions: current id/name from [Prefs] + the persistent key and trust store. */
     fun local(ctx: Context): Local {
         val app = ctx.applicationContext
         val key = key(app) // first: a new key re-generates the id read below
-        return Local(Prefs.device(app), key, trust(app), guard = guard)
+        return Local(Prefs.device(app), key, trust(app), guard = guard, links = links)
     }
 
     /** Files of versions before 2026-10 lived in filesDir (backed up / transferred): move them once. */

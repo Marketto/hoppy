@@ -1,5 +1,6 @@
 //! The send window itself: a `tao` window holding a `wry` webview (WebView2 on Windows,
-//! WKWebView on macOS, WebKitGTK on Linux) that shows [`super::web`]'s page.
+//! WKWebView on macOS, WebKitGTK on Linux) that shows [`super::web`]'s page. The dialogs of
+//! `hoppyw dialog` (`super::host`) use the same window through [`run_with`].
 //!
 //! Main thread only (macOS and GTK require it). [`run`] owns the event loop until the
 //! window closes; `gui.rs` passes a handler that gets [`Input`]s (the page is ready, a
@@ -35,9 +36,33 @@ use crate::theme::Theme;
 
 /// The page must say "ready" within this, else [`run`] gives up (native picker instead).
 pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Logical size of the window (points / DIPs).
+/// Logical size of the send window (points / DIPs).
 pub const WIDTH: f64 = 420.0;
 pub const HEIGHT: f64 = 580.0;
+
+/// How a window opens ([`run_with`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Options {
+    /// Logical size (points / DIPs).
+    pub width: f64,
+    pub height: f64,
+    /// Bring the window to the front with the keyboard focus when it appears. `false` for
+    /// windows that arrive while the user works (the accept question): they appear on top
+    /// but keystrokes keep going where they went, so a stray Enter answers nothing.
+    pub take_focus: bool,
+    /// Let the page write to the clipboard (the "Copy" of a received message only).
+    pub clipboard: bool,
+}
+
+impl Options {
+    /// The send window and `hoppyw legal`.
+    pub const SEND: Options = Options {
+        width: WIDTH,
+        height: HEIGHT,
+        take_focus: true,
+        clipboard: false,
+    };
+}
 
 #[cfg(not(target_os = "macos"))]
 static ICON_PNG: &[u8] = include_bytes!("../../../../assets/brand/linux/hoppy-128.png");
@@ -147,6 +172,17 @@ pub fn run(
     title: &str,
     theme: Theme,
     init: &Init,
+    handler: impl FnMut(&mut Control<'_>, Input),
+) -> Result<(), Unavailable> {
+    run_with(&Options::SEND, title, theme, init, handler)
+}
+
+/// [`run`] with another size / focus behaviour (the dialogs, `dialog.rs`).
+pub fn run_with(
+    options: &Options,
+    title: &str,
+    theme: Theme,
+    init: &Init,
     mut handler: impl FnMut(&mut Control<'_>, Input),
 ) -> Result<(), Unavailable> {
     precheck()?;
@@ -162,9 +198,9 @@ pub fn run(
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
     let waker = Waker(event_loop.create_proxy());
-    let window = build_window(&event_loop, title, theme)?;
+    let window = build_window(&event_loop, options, title, theme)?;
     let mut context = web_context();
-    let webview = build_webview(&window, &mut context, theme, waker.clone())?;
+    let webview = build_webview(&window, &mut context, options, theme, waker.clone())?;
     diag::log(format!(
         "send window: webview created, theme {}",
         theme.id()
@@ -206,7 +242,7 @@ pub fn run(
                     if !ctl.flags.ready {
                         ctl.flags.ready = true;
                         handler(&mut ctl, Input::Ready);
-                        show(&window);
+                        show(&window, options.take_focus);
                         diag::log(format!(
                             "send window: shown after {} ms",
                             started.elapsed().as_millis()
@@ -278,14 +314,16 @@ fn precheck() -> Result<(), Unavailable> {
 
 fn build_window(
     event_loop: &EventLoop<UserEvent>,
+    options: &Options,
     title: &str,
     theme: Theme,
 ) -> Result<Window, Unavailable> {
     let (r, g, b) = theme.background_rgb();
     let builder = WindowBuilder::new()
         .with_title(title)
-        .with_inner_size(LogicalSize::new(WIDTH, HEIGHT))
-        .with_min_inner_size(LogicalSize::new(WIDTH, HEIGHT * 0.8))
+        .with_inner_size(LogicalSize::new(options.width, options.height))
+        .with_min_inner_size(LogicalSize::new(options.width, options.height * 0.8))
+        .with_focused(options.take_focus)
         .with_resizable(false)
         .with_visible(false)
         .with_always_on_top(true)
@@ -299,13 +337,13 @@ fn build_window(
     let window = builder
         .build(event_loop)
         .map_err(|e| Unavailable(format!("window: {e}")))?;
-    place_near_pointer(event_loop, &window);
+    place_near_pointer(event_loop, &window, options);
     Ok(window)
 }
 
 /// Centres the window on the screen that has the mouse pointer (where the user just
 /// right-clicked the files). Wayland does not let apps place windows: ignored there.
-fn place_near_pointer(event_loop: &EventLoop<UserEvent>, window: &Window) {
+fn place_near_pointer(event_loop: &EventLoop<UserEvent>, window: &Window, options: &Options) {
     let Ok(pointer) = event_loop.cursor_position() else {
         return;
     };
@@ -325,7 +363,7 @@ fn place_near_pointer(event_loop: &EventLoop<UserEvent>, window: &Window) {
     // A hidden GTK window reports a 0×0 size: use ours (plus the title bar, roughly).
     let reported = window.outer_size();
     let ours: tao::dpi::PhysicalSize<u32> =
-        LogicalSize::new(WIDTH, HEIGHT + 32.0).to_physical(monitor.scale_factor());
+        LogicalSize::new(options.width, options.height + 32.0).to_physical(monitor.scale_factor());
     let w = if reported.width < ours.width / 2 {
         ours
     } else {
@@ -371,6 +409,7 @@ fn web_context() -> WebContext {
 fn build_webview(
     window: &Window,
     context: &mut WebContext,
+    options: &Options,
     theme: Theme,
     waker: Waker,
 ) -> Result<WebView, Unavailable> {
@@ -382,7 +421,7 @@ fn build_webview(
         .with_incognito(true)
         .with_devtools(false)
         .with_hotkeys_zoom(false)
-        .with_clipboard(false)
+        .with_clipboard(options.clipboard)
         .with_autoplay(false)
         .with_back_forward_navigation_gestures(false)
         .with_navigation_handler(|url| {
@@ -448,9 +487,14 @@ fn serve(request: &Request<Vec<u8>>) -> Response<std::borrow::Cow<'static, [u8]>
 }
 
 /// Shows the window and brings it to the front (Explorer/Finder started us in the
-/// background; macOS also needs the app activated, `ui::activate_app`).
-fn show(window: &Window) {
+/// background; macOS also needs the app activated, `ui::activate_app`). Without
+/// `take_focus` it only appears, on top (always-on-top), and the keyboard stays where it
+/// was: Windows shows it without activating it when we do not force the foreground, macOS
+/// leaves the app inactive.
+fn show(window: &Window, take_focus: bool) {
     window.set_visible(true);
-    window.set_focus();
-    crate::platform::ui::activate_app();
+    if take_focus {
+        window.set_focus();
+        crate::platform::ui::activate_app();
+    }
 }

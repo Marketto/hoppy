@@ -19,8 +19,15 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * A device to send to. [crypto]: `crypto` of its last datagram — 1 = speaks encrypted
  * sessions (v1), 0 = an old v0 app, null = not discovered (an address typed by the user).
+ * [links]: `links` of its last datagram (spec §8.1), null when absent.
  */
-data class Peer(val device: DeviceInfo, val address: InetAddress, val port: Int, val crypto: Int? = null) {
+data class Peer(
+    val device: DeviceInfo,
+    val address: InetAddress,
+    val port: Int,
+    val crypto: Int? = null,
+    val links: Int? = null,
+) {
     /** Advertised encrypted sessions (spec §7.1). */
     val encrypts: Boolean get() = (crypto ?: 0) >= Protocol.CRYPTO_VERSION
 
@@ -58,7 +65,8 @@ interface CallbackTicket : AutoCloseable {
 }
 
 /**
- * LAN discovery (spec §2), pure java.net. Every datagram carries `"crypto":1` (spec §7.1). On Android the caller must hold a
+ * LAN discovery (spec §2), pure java.net. Every datagram carries `"crypto":1` (spec §7.1),
+ * and `"links":1` while [links] is set (spec §8.1). On Android the caller must hold a
  * WifiManager.MulticastLock while this runs.
  *
  * [transferPort] can change at runtime: 0 = send-only node (queries, never announces).
@@ -92,6 +100,15 @@ class DiscoveryNode(
      * [CallbackReceiver.install]. May block for the whole transfer.
      */
     @Volatile var callbackHandler: ((CallbackRequest) -> Unit)? = null
+
+    /**
+     * The process's link table (spec §8): when set, datagrams advertise `"links":1`, and
+     * every announce/query/callback keeps the sender's links alive, `bye` ends them, and links idle
+     * for 60 s end (checked every announce interval).
+     */
+    @Volatile var links: Links? = null
+
+    private val linksField: Int? get() = if (links != null) LinkRules.LINKS_VERSION else null
     private val listeners = CopyOnWriteArraySet<(List<Peer>) -> Unit>()
     @Volatile private var running = false
     @Volatile private var socket: MulticastSocket? = null
@@ -169,7 +186,7 @@ class DiscoveryNode(
      */
     fun requestCallback(peer: Peer, port: Int, token: String): CallbackTicket {
         val key = nextTicket.getAndIncrement()
-        val data = DiscoveryMessage(DiscoveryMessage.CALLBACK, me, port, token, peer.device.id, Protocol.CRYPTO_VERSION).encode()
+        val data = DiscoveryMessage(DiscoveryMessage.CALLBACK, me, port, token, peer.device.id, Protocol.CRYPTO_VERSION, linksField).encode()
         pending[key] = Pending(peer.device.id, peer.address, data)
         val fallback = InetSocketAddress(peer.address, Protocol.DISCOVERY_PORT)
         val ticket = object : CallbackTicket {
@@ -198,6 +215,7 @@ class DiscoveryNode(
             val before = peers.size
             peers()
             if (peers.size != before) notifyListeners()
+            links?.expire()
             try { Thread.sleep(ANNOUNCE_INTERVAL_MS) } catch (e: InterruptedException) { return }
         }
     }
@@ -217,16 +235,21 @@ class DiscoveryNode(
             if (msg.device.id == me.id) continue
             when (msg.type) {
                 DiscoveryMessage.BYE -> {
+                    links?.peerGone(msg.device.id)
                     udpSources.remove(msg.device.id)
                     if (peers.remove(msg.device.id) != null) notifyListeners()
                 }
-                DiscoveryMessage.CALLBACK -> handleCallback(msg, packet.address)
+                DiscoveryMessage.CALLBACK -> {
+                    links?.seen(msg.device.id) // any valid datagram from the id keeps its link alive (spec §8.4)
+                    handleCallback(msg, packet.address)
+                }
                 else -> {
                     val source = packet.socketAddress as InetSocketAddress
                     // While we wait for this id to connect back, only its known IP may speak
                     // for it: a claim from elsewhere would collect the token (spec §6 step 2).
                     if (pending.values.any { it.peerId == msg.device.id && !trustedSource(it.peerIp, packet.address) }) continue
                     if (msg.port != 0) udpSources[msg.device.id] = source
+                    links?.seen(msg.device.id)
                     // A firewalled receiver accepts unicast replies to its announces for a few
                     // seconds only: answer pending callback requests right now (spec §6).
                     for (p in pending.values) {
@@ -236,12 +259,14 @@ class DiscoveryNode(
                     }
                     if (msg.port != 0) {
                         val isNew = !peers.containsKey(msg.device.id)
-                        val peer = Peer(msg.device, packet.address, msg.port, msg.crypto ?: 0)
+                        val peer = Peer(msg.device, packet.address, msg.port, msg.crypto ?: 0, msg.links)
                         val old = peers.put(msg.device.id, peer to System.currentTimeMillis())
                         if (isNew || old?.first != peer) notifyListeners()
                     }
                     if (msg.type == DiscoveryMessage.QUERY && transferPort != 0) {
-                        val reply = DiscoveryMessage(DiscoveryMessage.ANNOUNCE, me, transferPort, crypto = Protocol.CRYPTO_VERSION).encode()
+                        val reply = DiscoveryMessage(
+                            DiscoveryMessage.ANNOUNCE, me, transferPort, crypto = Protocol.CRYPTO_VERSION, links = linksField,
+                        ).encode()
                         val to = packet.socketAddress
                         runCatching { io?.execute { runCatching { s.send(DatagramPacket(reply, reply.size, to)) } } }
                     }
@@ -274,7 +299,7 @@ class DiscoveryNode(
     }
 
     private fun sendNow(s: MulticastSocket, type: String) {
-        val data = DiscoveryMessage(type, me, transferPort, crypto = Protocol.CRYPTO_VERSION).encode()
+        val data = DiscoveryMessage(type, me, transferPort, crypto = Protocol.CRYPTO_VERSION, links = linksField).encode()
         val targets = ArrayList<InetSocketAddress>(seeds)
         if (useMulticast) {
             targets += InetSocketAddress(InetAddress.getByName(Protocol.MULTICAST_GROUP), Protocol.DISCOVERY_PORT)

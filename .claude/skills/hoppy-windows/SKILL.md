@@ -7,9 +7,10 @@ description: Use for the Windows experience - the hoppyw tray receiver, the "Sen
 
 PoC UX (no console windows):
 - **Receive**: `hoppyw.exe` starts at login as an icon in the notification area (near the
-  clock). Each incoming offer asks with Hoppy's own dialog (`win::show_dialog`: Rifiuta
-  default / Accetta / "Coincide, accetta" + the 4-emoji code with names, compared by eye:
-  no digits, no QR code; 110 s timeout = declined); files go to `Downloads\Hoppy`; a
+  clock). Each incoming offer asks with the themed accept window (`sendui::host::ask_offer`,
+  a `hoppyw dialog` child: on top, not activated, Rifiuta focused / Accetta / "Coincide,
+  accetta" armed after 1.2 s + the 4-emoji code with names, compared by eye: no digits, no
+  QR code; 110 s timeout = declined; without WebView2 `win::show_dialog`, Rifiuta default); files go to `Downloads\Hoppy`; a
   balloon/toast says "Ricevuti N file da …", clicking it opens the folder. Verification UI:
   docs/platforms/windows.md "Device verification".
 - **Send**: Explorer → select files → right click → **Send with Hoppy** (HKCU verb; on Win11
@@ -38,6 +39,30 @@ PoC UX (no console windows):
   [--restart-explorer]`, `log [--lines N]`, `firewall [--fix|--remove]` (these three run
   before `config::load_or_create`; for `firewall` the elevated copy may be another user). The CLI itself never plays sound. Kept intact for scripts, tests, Linux/macOS, and as a
   fallback (`send --pause` when `hoppyw.exe` is missing).
+- `crates/hoppy-cli/src/control.rs` — local control channel of the running receiver (ADR 0012
+  §4): `127.0.0.1:0` + `control.json` (port, token, pid; 0600 / user-only folder) next to
+  `device.json`; JSON lines; `start_for(discovery, local_with_links, Arc<dyn ControlUi>)` returns
+  the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` with
+  `gui::GuiControlUi` (themed "an AI wants to link" warning, No first; `link_opened`/
+  `link_closed` balloons). `Client` is used by `hoppy link
+  open|list|close|devices`, `hoppy msg send|recv`, `hoppy send --link` (all handled before
+  `config::load_or_create`). Link openings asked through it ALWAYS get a local question.
+- `crates/hoppy-cli/src/mcp.rs` — `hoppy mcp`: MCP server on stdio (JSON-RPC 2.0, tools
+  only) over the control client (`requested_by: "ai"`); stdout is JSON-RPC only.
+  `claude_setup.rs` — `hoppy mcp --install` / `register_with_claude_code()` (tray: the
+  structured `setup_claude_code()` → `gui::claude_setup_page`, Copy box) runs
+  `claude mcp add --scope user hoppy -- <hoppy CLI next to this exe> mcp`. Hidden consent
+  bypasses of `hoppy receive` (`--accept-links`, `--accept-messages`, `--accept-control-links`)
+  need `HOPPY_TEST=1`. How-to: `docs/platforms/desktop-links-mcp.md`.
+- Tray links (spec §8, `gui.rs`): `tray_mode` builds `Local::with_links`, announces links
+  (`start_discovery_links(.., true)`), `table.watch` + `on_end` (balloon unless closed here),
+  `LinkCtx` (counts in atomics refreshed by a 2 s poller: the UI thread never takes the link
+  table/inbox locks), `GuiReceiver::{link_request, link_opened, message_request,
+  message_received}` (shared `asking` guard with offers and `GuiControlUi`), menu items
+  `ID_LINK`/`ID_LINKS`/`ID_MESSAGES`/`ID_CLAUDE`, tooltip `tip_text`, `end_links_on_exit`
+  (parallel `close`, 1.5 s, then `set_transfer_port(0)` = bye: the `Arc<Discovery>` is not
+  dropped). Pages: `host::pick_device` (`Page::Devices`), `host::show_page` (a `DialogPage`
+  with `copy`).
 - `crates/hoppy-cli/src/bin/hoppyw.rs` — GUI-subsystem binary; calls `hoppy::gui::run`
   (also on Linux: `.claude/skills/hoppy-linux/SKILL.md`, and macOS:
   `.claude/skills/hoppy-macos/SKILL.md`; elsewhere exits 1).
@@ -64,6 +89,19 @@ PoC UX (no console windows):
   (no-op on Windows: tao's `set_focus` forces the foreground). Theme: `crate::theme` +
   `platform::system_look` (Windows: `AppsUseLightTheme`, `SPI_GETHIGHCONTRAST`) and the
   tray's *Theme* submenu (`MenuItem::Sub`, `build_popup` with `MF_POPUP`).
+- **Themed dialogs** (ADR 0011 amendment): `sendui/dialog.rs` (pure: `Page` = the data of
+  one dialog, `DialogFlow` state machine + `View`, `Texts` IT/EN, native fallback builders,
+  samples for smoke/audit) and `sendui/host.rs` (the API, all blocking, workers only:
+  `show_dialog(&DialogView, &live)`, `ask_offer`, `show_about`, `show_error`,
+  `pick_trusted`, and for links `ask_link_request`, `choose_link_options`, `ask_message`,
+  `show_message`, `show_links`; child side `child_main` = `hoppyw dialog`). Each call
+  spawns `hoppyw dialog` (JSON page on stdin, JSON reply lines on stdout; exit 2 before
+  `shown` = native fallback with the remaining timeout). `DialogView::kind` (`DialogKind`:
+  Info / Error / Warning / Confirm) picks mascot, sticker, tone and the primary button
+  (none for Warning/Confirm). Unrequested pages (offer, link request, message, key-changed
+  warning) use `window::Options { take_focus: false }` and `ARM_DELAY`. `View::focus` names
+  the first focused element (`btn:choose:<id>`, `row:<i>`, `msg:copy`). Kana-only stickers
+  (the WOFF2 subsets have all kana; kanji need `tools/fonts.py --desktop`).
 - `crates/hoppy-cli/src/legal.rs` — pure: bundled `legal.json` (`include_str!` of
   `sendui/web/legal/`, generated by `tools/legal.py`, never edited), `needed` (First /
   Updated), `Acceptance` (device.json `legal`, `config::set_legal`), the six pages
@@ -88,10 +126,12 @@ PoC UX (no console windows):
   Notepad.
 - `crates/hoppy-cli/src/verify.rs` — what the verification dialogs show (`DialogView`:
   text, `CodeView` = the 4 emoji + their names, buttons — the first is the default and the
-  answer on close/timeout), `DialogLive` (close when the transfer ends). Sender code window:
+  answer on close/timeout, `kind` for the themed look), `DialogLive` (close when the
+  transfer ends). Sender code window:
   "Più tardi"/"Later" (default) + "Coincide"/"They match". Built by `gui.rs` (`offer_dialog`, `code_dialog`, `key_changed_dialog`,
-  `forget_dialog`, `device_label`, `trusted_devices`, all unit-tested), drawn by
-  `ui::show_dialog` / `ui::ask_offer` on each platform.
+  `forget_dialog`, `restart_explorer_dialog`, `device_label`, `trusted_devices`, all
+  unit-tested), drawn by `sendui::host` (themed) or, as fallback, `ui::show_dialog` /
+  `ui::ask_offer` on each platform.
 - `crates/hoppy-cli/src/update.rs` — tray update check, pure and Linux-tested: semver
   compare with `CARGO_PKG_VERSION`, `releases/latest` JSON, `SHA256SUMS.txt`, install
   location (`%LOCALAPPDATA%\Programs\Hoppy` = setup, else portable → portal link;
@@ -227,7 +267,12 @@ browser; no-WebView2 dialog), installer licence page in IT/EN (accents shown rig
 read), tray left/right click opens the menu at once at
 the icon (check `hoppy log`: `delivery=notify`, no "waited" lines), right-click → Send with
 Hoppy on 1 and 20 files (one menu), classic-menu task/toggle + Explorer restart, desktop
-shortcut drop/double-click, accept dialog, balloon click, Send to menu,
+shortcut drop/double-click, accept dialog (themed: appears Topmost while typing in
+Notepad without stealing the keys, Enter typed in Notepad stays there, Accept greyed for
+~1 s, Tab/Enter in the window = Decline, Narrator reads title/files/emoji names; with
+`HOPPY_NATIVE_DIALOGS=1` the native one), themed About / Trusted devices / key-changed /
+"Restart File Explorer" / too-many-files windows in each theme and at 100/150/200 %,
+balloon click, Send to menu,
 send sound (silent until delivery, then the jingle once; "♪ Sound when delivered" toggle), installer music + checkbox, update flow
 (balloon → download % → silent install → tray back; portable → portal; *About…* dialog (4 buttons fit at 100/150/200 %, Enter = Close,
 GitHub page opens the browser, Diagnostics opens Notepad); *About… → Check for updates*
@@ -240,4 +285,7 @@ verification dialogs (receiver: emoji + names legible at 100/150/200 % scaling, 
 or QR code, Tab/Enter/Esc, Enter declines, Narrator reads the names, high-contrast theme;
 sender code window "Later"/"They match", closes when the send ends (fallback only; the send
 window shows it inline);
-key-change warning + "Forget device"; "Trusted devices…").
+key-change warning + "Forget device"; "Trusted devices…"); links (docs/platforms/windows.md
+"Links and messages": request from a phone/PC, *Link to a device…* with code, unlink,
+messages + Copy, tooltip count, AI confirmation via `hoppy link open`, *Connect to Claude
+Code…* with/without `claude`, Quit ends links on the other side).

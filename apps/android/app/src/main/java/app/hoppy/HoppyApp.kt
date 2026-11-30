@@ -38,6 +38,8 @@ class HoppyApp : Application() {
                 // "Security warnings": refused senders (changed key, plaintext from a device that
                 // encrypts), possible code guessing (docs/protocol.md §7).
                 NotificationChannel(CH_SECURITY, getString(R.string.channel_security), NotificationManager.IMPORTANCE_HIGH),
+                // "Messages": text received from linked or other devices (docs/protocol.md §8).
+                NotificationChannel(CH_MESSAGES, getString(R.string.channel_messages), NotificationManager.IMPORTANCE_DEFAULT),
             ),
         )
         // Before anything reads the device id: a new key comes with a new id (Security).
@@ -58,6 +60,7 @@ class HoppyApp : Application() {
         const val CH_DONE = "done"
         const val CH_UPDATES = "updates"
         const val CH_SECURITY = "security"
+        const val CH_MESSAGES = "messages"
     }
 }
 
@@ -268,6 +271,7 @@ object Node {
         DiscoveryNode(Prefs.device(app)).also {
             it.transferPort = receivePort
             it.callbackHandler = callbackHandler
+            it.links = Security.links // advertises `links`, keeps links alive / ends them (§8.4)
             it.addListener(forward)
             it.start()
         }

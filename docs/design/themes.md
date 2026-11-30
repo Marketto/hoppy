@@ -40,7 +40,11 @@ bob/hop per theme, looking around when nobody is found, the happy mascot jumping
 delivery), the file line, device cards with an initial avatar and ✓/🔒/⚠ badges, a
 progress bar, the inline 4-emoji verification panel, and one Japanese decor sticker per
 screen (だれかいる？ searching / nobody, 近くにいるよ devices, 送信中 sending, とどいた！
-delivered).
+delivered). The other `hoppyw` windows (ADR 0011 amendment: accept question, warnings,
+About, trusted devices, link pages) use the same page with a smaller mascot and kana-only
+stickers: おとどけ！ (a delivery!) incoming files, おしらせ notice, あれれ？ error,
+ちゅうい！ warning, どうする？ confirm, ホッピー About, なかよし trusted devices,
+つながる？ link request, つなごう！ open a link, メッセージ message, つながり active links.
 
 - **Choosing**: tray menu *Theme* ▸ / *Tema* ▸ (device.json `theme`). Never chosen: the same
   rule as `ThemeSuggestion` (high contrast → Manga, else dark → Night, else Purikura), from

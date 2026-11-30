@@ -35,7 +35,7 @@ UX (`docs/platforms/macos-ios.md`, ADR 0008).
 | **Send (Dolphin, Nemo)** | right-click → **Send with Hoppy** (top level). |
 | **Send (launcher)** | *Open with → Hoppy*, drop files on the Hoppy icon in the dock, the launcher's *Send files…* action, or tray menu → *Send files…* (file picker). |
 | **Then** | the **send window** (ADR 0011; WebKitGTK): mascot, device cards (✓ verified, 🔒 encrypted, ⚠ not encrypted), *Search again* / *Cancel*; nobody found → tips (open Hoppy on the other device, same Wi-Fi, Windows firewall) + *Search again*; for a device not verified yet the 4 emoji inline (**Later** / **They match**) while it decides; progress bar; "Delivered to X ✓" + jingle (unless muted), closes after ~3 s. Without a display or WebKitGTK failing: the previous zenity list + notifications. |
-| **Tray menu** | header "Hoppy · receiving as NAME", *Send files…*, *Open received folder*, *♪ Sound when delivered* (check), *Theme* ▸ (Purikura, Showa, Manga, Yume, Night: the send window's look), *Trusted devices…*, *About…* (dialog: "Hoppy", "Version X.Y.Z" (+ " · development" in dev builds), "by Marco Ricupero", https://github.com/Marketto/hoppy; buttons *Close* (default), *Check for updates* (not in dev builds), *GitHub page*, *Legal…* = the terms in the browser (linking to privacy and licences), *Diagnostics* = the log in the text editor), *Quit*; a bold *Update to X…* (installed from the .deb) or *Download Hoppy X…* (other copies) entry on top when an update exists. Left click opens it too. |
+| **Tray menu** | header "Hoppy · receiving as NAME", *Send files…*, *Link to a device…*, *Active links (N)…* / *Messages (N)…* (while there are some; [Links and messages](windows.md#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check), *Theme* ▸ (Purikura, Showa, Manga, Yume, Night: the send window's look), *Connect to Claude Code…*, *Trusted devices…*, *About…* (dialog: "Hoppy", "Version X.Y.Z" (+ " · development" in dev builds), "by Marco Ricupero", https://github.com/Marketto/hoppy; buttons *Close* (default), *Check for updates* (not in dev builds), *GitHub page*, *Legal…* = the terms in the browser (linking to privacy and licences), *Diagnostics* = the log in the text editor), *Quit*; a bold *Update to X…* (installed from the .deb) or *Download Hoppy X…* (other copies) entry on top when an update exists. Left click opens it too. |
 
 Strings: Italian when the message locale is Italian (`LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG`),
 else English (`gui.rs` string table, shared with Windows).
@@ -63,8 +63,12 @@ two places where the UIs differ). Pure Rust except the send window, which links 
 ## Device verification
 
 Protocol v1 (docs/protocol.md §7, ADR 0010); the dialogs are described by
-`verify::DialogView` (shared with Windows and macOS) and drawn by zenity
-(`ui::show_dialog`, `dialog::dialog_args`):
+`verify::DialogView` (shared with Windows and macOS) and drawn as themed WebKitGTK windows
+(`hoppyw dialog` children, `sendui::host`, ADR 0011 amendment: theme, mascot, Decline focused,
+accepting buttons armed after 1.2 s, the accept question opened on top without taking the
+keyboard), like *About…*, *Trusted devices…* and errors. When WebKitGTK cannot start
+(or `HOPPY_NATIVE_DIALOGS=1`), the native path below runs: the accept question as a
+notification with buttons, the rest with zenity (`ui::show_dialog`, `dialog::dialog_args`):
 
 - **Code**: the 4 emoji large (Noto Color Emoji renders them in colour), their names under
   them. That is the only form of the code: people compare the 4 emoji by eye with the other

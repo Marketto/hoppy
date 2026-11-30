@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Accessibility audit + screenshots of the desktop send window (crates/hoppy-cli/src/sendui).
+"""Accessibility audit + screenshots of the desktop send window and of the themed dialogs
+(crates/hoppy-cli/src/sendui: accept question, warnings, About, trusted devices, link pages).
 
     python3 tools/sendui_audit.py [--shots DIR] [--lang it|en]
 
@@ -7,7 +8,9 @@ Renders the real page (index.html with the mascots inlined, app.css, app.js, fon
 Playwright Chromium at the window's size, feeds it every sample view produced by Rust
 (`hoppyw --dump-views`, built with cargo), in every theme, and runs axe-core (WCAG 2.2 AA +
 best practice) on each; with reduced motion so nothing moves. The screens include the legal
-(terms acceptance) screen; the six legal pages are audited too, as the window serves them
+(terms acceptance) screen and every `hoppyw dialog` page (`sendui::dialog::sample_views`); the
+keyboard checks cover the device list, the legal boxes, Enter = Decline on the accept question
+and the radio groups of "open a link"; the six legal pages are audited too, as the window serves them
 (with the "back" link and their own CSP), in light and dark. `--shots DIR` also saves
 `send-ui-chromium-<lang>-<theme>-<screen>.png` (and `legal-page-<lang>-<page>-<scheme>.png`).
 Exits 1 on any violation.
@@ -142,6 +145,33 @@ def main() -> int:
             failures += 1
         else:
             print("✓ keyboard (legal): Space ticks the first box, Accept stays disabled")
+        # Accept question (dialog.rs): Decline has the focus, so Enter / Space decline and
+        # never accept (invariant 3); Esc = closed (= declined).
+        offer = next(i for i in data["views"] if i["name"] == "offer")
+        page.evaluate("v => { window.__sent = []; hoppy.render({...v, screen: 'dialog'}); hoppy.render(v); }",
+                      offer["view"])
+        page.keyboard.press("Enter")
+        page.keyboard.press("Escape")
+        sent = page.evaluate("window.__sent")
+        if sent != ['{"t":"choose","i":1}', '{"t":"escape"}']:
+            print(f"✗ keyboard (offer): sent {sent}")
+            failures += 1
+        else:
+            print("✓ keyboard (offer): Enter declines, Esc closes")
+        # Open a link: arrows move the radio choice; the primary button opens.
+        link = next(i for i in data["views"] if i["name"] == "link_open")
+        page.evaluate("v => { window.__sent = []; hoppy.render({...v, screen: 'dialog'}); hoppy.render(v); }",
+                      link["view"])
+        page.focus('[data-key="opt:0:0"]')
+        page.keyboard.press("ArrowDown")
+        page.focus('[data-key="btn:choose:105"]')
+        page.keyboard.press("Enter")
+        sent = page.evaluate("window.__sent")
+        if sent != ['{"t":"opt","g":0,"v":1}', '{"t":"choose","i":105}']:
+            print(f"✗ keyboard (link_open): sent {sent}")
+            failures += 1
+        else:
+            print("✓ keyboard (link_open): ↓ picks the next direction, Enter on Link opens")
         # The legal pages as served in the window (no theme: light/dark from the system).
         for path, item in pages.items():
             for scheme in ("light", "dark"):

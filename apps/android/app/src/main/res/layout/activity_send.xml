@@ -86,6 +86,17 @@
             android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="14sp" />
 
+        <!-- Switches the list to "link" (docs/protocol.md §8): a tap then opens the link options. -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/linkModeButton"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/link_mode_button"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="14sp" />
+
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"

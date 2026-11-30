@@ -30,6 +30,29 @@ object SafeText {
     }
 
     /**
+     * A received message (docs/protocol.md §8) for display: line breaks kept (tabs become
+     * spaces, at most two blank lines in a row), every other [isInvisible] code point
+     * dropped, at most [max] code points ("…" when cut), never empty. The clipboard gets the
+     * original text, never this.
+     */
+    fun messagePreview(text: String, max: Int = 2_000): String {
+        val sb = StringBuilder()
+        var newlines = 0
+        for (cp in text.codePoints().toArray()) {
+            when {
+                cp == '\n'.code -> if (++newlines <= 3) sb.append('\n')
+                cp == '\t'.code -> { newlines = 0; sb.append(' ') }
+                isInvisible(cp) -> {}
+                else -> { newlines = 0; sb.appendCodePoint(cp) }
+            }
+        }
+        val clean = sb.toString().trim()
+        val count = clean.codePointCount(0, clean.length)
+        if (count <= max) return clean.ifEmpty { "?" }
+        return clean.substring(0, clean.offsetByCodePoints(0, max)).trimEnd() + "…"
+    }
+
+    /**
      * Name of a file offered to us (incoming notification): the protocol §4 sanitizer
      * (same as what gets written), then [label] so bidi tricks cannot disguise the extension.
      */

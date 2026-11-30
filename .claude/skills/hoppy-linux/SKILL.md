@@ -21,6 +21,7 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 | Verification dialog model (shared) | `crates/hoppy-cli/src/verify.rs` |
 | Self-update (.deb via pkexec, Mac app swap, relaunch helper) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`: 30 s, every 3 h, after wake-up, on menu open with a 10-min throttle) + `gui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
+| Links, messages, control channel, *Connect to Claude Code…* in the tray (shared, all desktops; ADR 0012) | `crates/hoppy-cli/src/gui.rs` (`LinkCtx`, `GuiControlUi`, `GuiReceiver` link hooks), `control.rs`, `claude_setup.rs`; how-to `docs/platforms/windows.md` "Links and messages" |
 | Per-user right-click entries, launcher, autostart | `crates/hoppy-cli/src/linux/integration.rs` |
 | Jingle players / curl+wget | `crates/hoppy-cli/src/linux/sound.rs`, `crates/hoppy-cli/src/unix/http.rs` (shared with macOS) |
 | Package launcher (kept equal to `integration::launcher_entry` by a test) | `apps/linux/hoppy.desktop` |
@@ -43,6 +44,10 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 - `hoppyw` links WebKitGTK 4.1 + GTK 3 for the send window (build: `libwebkit2gtk-4.1-dev
   libgtk-3-dev`; .deb Depends `libwebkit2gtk-4.1-0`); the `hoppy` CLI must not (check with
   `readelf -d target/release/hoppy`). The window falls back to zenity when it cannot start.
+- The other windows (accept question, warnings, About, trusted devices, link pages) are
+  themed `hoppyw dialog` children (`sendui::host`, ADR 0011 amendment); the notification
+  with Accept/Decline and the zenity dialogs below are their fallback (no WebKitGTK, no
+  display, `HOPPY_NATIVE_DIALOGS=1`).
 - Network text in notifications: `display_*` first; `notify.rs` escapes markup; zenity gets
   `--no-markup`, kdialog look-alikes for `<`/`>`; dialog list entries never start with `-`
   and never follow a bare `--` (zenity shows it as a row).

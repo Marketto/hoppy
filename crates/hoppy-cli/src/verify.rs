@@ -1,8 +1,10 @@
 //! What the desktop verification dialogs show (spec §7.6–7.7), independent of the toolkit.
 //!
 //! `gui.rs` describes a dialog with a [`DialogView`] (text, the 4-emoji code with its names,
-//! buttons) and hands it to `ui::show_dialog` / `ui::ask_offer`: a custom Win32 window on
-//! Windows, an `NSAlert` with an accessory view on macOS, zenity on Linux. People compare the
+//! buttons) and hands it to `sendui::dialog`, which shows it as a themed page in the system
+//! webview (ADR 0011) or, when that cannot start, to `ui::show_dialog` / `ui::ask_offer`: a
+//! custom Win32 window on Windows, an `NSAlert` with an accessory view on macOS, zenity on
+//! Linux. People compare the
 //! 4 emoji by eye with the other screen; there is no other form of the code. While a dialog
 //! is open, workers can close it through a [`DialogLive`] (the transfer ended).
 //!
@@ -33,6 +35,25 @@ pub struct DialogView {
     pub details: Option<String>,
     /// No answer within this = the default button.
     pub timeout: Option<Duration>,
+    /// What kind of dialog it is: the themed window (`sendui::dialog`) picks its mascot,
+    /// colours, sticker and primary button from it; the native dialogs ignore it.
+    pub kind: DialogKind,
+}
+
+/// The look of a themed dialog (`sendui::dialog`). Never changes the buttons or the answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogKind {
+    /// A notice; the first button is the primary one.
+    #[default]
+    Info,
+    /// Something failed; the first button is the primary one.
+    Error,
+    /// A blocking security warning (key changed): no primary button.
+    Warning,
+    /// "Are you sure?" (forget a device, restart Explorer): no primary button, so neither
+    /// choice looks recommended.
+    Confirm,
 }
 
 impl DialogView {

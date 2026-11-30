@@ -9,21 +9,24 @@
 - Two binaries: `hoppyw.exe` (GUI, never opens a console) is what users see; `hoppy.exe` is
   the CLI for scripts and tests. Without `hoppyw.exe`, `hoppy install` falls back to the
   console flow (`hoppy send --pause`, `hoppy receive` minimized).
-- Receive: the tray icon (tooltip "Hoppy · *device name*") means Hoppy is ready. A Hoppy
-  dialog appears for each incoming transfer: who sends what, how the connection is
-  protected and, for a device not verified yet, the 4-emoji code to compare (see
-  [Device verification](#device-verification)); buttons **Decline** (default, so a stray
-  Enter or Esc does not accept), **Accept** and, with a code, **They match, accept**. No
-  answer within 110 s = declined; while it is open, further offers are declined. It shows
+- Receive: the tray icon (tooltip "Hoppy · *device name*") means Hoppy is ready. A themed
+  Hoppy window (see [Themed dialogs](#themed-dialogs)) appears on top for each incoming
+  transfer, without taking the keyboard from the app in use: who sends what, how the
+  connection is protected and, for a device not verified yet, the 4-emoji code to compare
+  (see [Device verification](#device-verification)); buttons **Decline** (focused, so a
+  stray Enter, Space or Esc does not accept), **Accept** and, with a code, **They match,
+  accept** (the main button), both disabled for the first 1.2 s. No answer within 110 s =
+  declined; while it is open, further offers are declined. It shows
   file names as they will be saved (§4 sanitizer) and strips control/bidi characters from
   names. Files go to `Downloads\Hoppy`; a notification says what arrived and opens the
   folder when clicked. `hoppy receive --yes` (CLI) skips the question (trusted networks
   only).
 - Tray menu (left or right click; it opens at the point Windows reports for the click):
-  *Send files…*, *Open received folder*, *♪ Sound when delivered* (check mark = on),
+  *Send files…*, *Link to a device…*, *Active links (N)…* and *Messages (N)…* (only while
+  there are some; see [Links and messages](#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check mark = on),
   *Theme* ▸ (the send window's look; check mark = in use), on
   Windows 11 *"Send with Hoppy" directly on right-click (classic menu)* (check mark = on),
-  *Trusted devices…*, *About…* (dialog: "Hoppy", "Version X.Y.Z" (+ " · development" in dev builds), "by Marco Ricupero", https://github.com/Marketto/hoppy; buttons *Close* (default), *Check for updates* (not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences; the text says "Legal: Terms · Privacy · Licences"), *Diagnostics* = the log), *Quit*. When an update
+  *Connect to Claude Code…*, *Trusted devices…* (themed list, *Forget…* per device), *About…* (themed window: mascot, version X.Y.Z (+ " · development" in dev builds), author Marco Ricupero, github.com/Marketto/hoppy, "Legal: Terms · Privacy · Licences"; buttons *Check for updates* (the main one; not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences), *Diagnostics* = the log, *Close*; the native fallback keeps *Close* as default), *Quit*. When an update
   is available, a bold
   *Update to X.Y.Z…* comes first.
 - The tray's UI thread never does file, registry or network I/O: `device.json` (roaming
@@ -239,15 +242,67 @@ the transfer fails with a connect timeout to port 47471.
   `netsh advfirewall firewall add rule name="Hoppy (hoppyw)" dir=in action=allow program="<path>\hoppyw.exe" profile=private,domain protocol=TCP localport=47471`
   (and the same with `protocol=UDP localport=47470`).
 
+## Themed dialogs
+
+Every `hoppyw` window uses the send window's page (ADR 0011 amendment,
+`crates/hoppy-cli/src/sendui/dialog.rs` + `host.rs`): current theme, mascot, fonts,
+reduced motion, WCAG AA, keyboard and Narrator. Each runs as a `hoppyw dialog` child of the
+tray (the dialog as JSON on its stdin, the answer as JSON lines on its stdout), so the tray's
+message loop never hosts WebView2. Converted: the accept question, the key-changed warning,
+"Forget X?", *Trusted devices…*, *About…*, "Restart File Explorer now?" (classic menu),
+"Too many files" and the error shown when `hoppyw` stops on an error, and the link pages
+(ADR 0012): link request, pick a device, open a link, message, active links, the local
+"an AI wants to link" confirmation and the Claude Code setup notice (with a Copy box).
+
+- **Without WebView2** (or the page not ready in 10 s, or `HOPPY_NATIVE_DIALOGS=1`) the
+  native dialog below opens instead, with the same buttons, default and remaining timeout.
+- **Focus**: windows that arrive by themselves (accept question, link request, message,
+  key-changed warning) appear Topmost but are not activated (no `SetForegroundWindow`), so
+  typing goes on in the current app; their safe button has the page focus and accepting
+  buttons are armed after 1.2 s. Windows opened from the menu come to the front.
+- The page gets only cleaned names, sizes and our strings: no paths, no IP address (the
+  native accept dialog still shows the IP).
+
+## Links and messages
+
+ADR 0012, spec §8; same on Ubuntu and macOS (`gui.rs`). Everything is in memory: links and
+messages end when the tray quits (Quit sends a best-effort `close` to each linked device,
+then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
+[desktop-links-mcp.md](desktop-links-mcp.md).
+
+- **Another device asks to link**: the themed link request (on top, not activated, Decline
+  focused, accept buttons armed after 1.2 s, 110 s = declined; "They match, link" also marks
+  the device verified). One question at a time with offers. Then "Linked with X 🔗".
+- **Link to a device…**: devices nearby that support links (none → a notice with tips; one →
+  straight to the options; several → a themed list), then directions and AI messages
+  (defaults: both ways, AI asks), *Link*. While the other user decides, a New/Known device
+  shows the 4-emoji code here (*They match* marks it verified). Result as a notification
+  (linked / declined / can't reach / failed; a changed key gives the usual warning).
+- **Active links (N)…**: the list with *Unlink* per row (tells the other device). The tooltip
+  says "Hoppy · NAME · N links" while links are open. A link ended by the other side (closed
+  there, switched off, 60 s silent, restarted) gives a notification.
+- **Messages**: a message without a link, or on a link with "AI asks", is asked first
+  (themed page: the text, Copy, Decline focused). Delivered messages give "Message from X —
+  click to read it" (not for the one just accepted); *Messages (N)…* / *New messages (N)…*
+  shows the unread ones one after the other (else the latest), each with *Copy*. Files on a
+  link arrive without a question and give the normal "Received N files from X".
+- **Control channel**: the tray serves `hoppy link|msg` and `hoppy mcp` (`control.json` in
+  `%LOCALAPPDATA%\Hoppy`). A link asked by an AI or a command is confirmed here first with a
+  themed warning ("An AI wants to link with X…", *No* first and on timeout, not activated).
+- **Connect to Claude Code…**: runs `claude mcp add --scope user hoppy -- <hoppy.exe> mcp`
+  (`claude_setup.rs`; a worker, no console window). Done → a notice; `claude` not found or
+  failing → the command to paste, in a box with *Copy*.
+
 ## Device verification
 
 Protocol v1 (docs/protocol.md §7, ADR 0010) encrypts every session with a v1 peer and
-remembers device keys. The dialogs are a small window of Hoppy's own
-(`platform::win::show_dialog`, `crates/hoppy-cli/src/platform.rs`), described by
-`verify::DialogView` (shared with Linux and macOS):
+remembers device keys. The dialogs are the [themed dialogs](#themed-dialogs) above; their
+native fallback is a small window of Hoppy's own (`platform::win::show_dialog`,
+`crates/hoppy-cli/src/platform.rs`); both are described by `verify::DialogView` (shared with
+Linux and macOS):
 
-- **Code**: the 4 emoji in *Segoe UI Emoji* (GDI draws them in one colour, so each has its
-  name under it, Italian or English). That is the only form of the code: people compare the
+- **Code**: the 4 emoji, each with its name under it, Italian or English (the native window
+  draws them with GDI in *Segoe UI Emoji*, in one colour). That is the only form of the code: people compare the
   4 emoji by eye with the other screen (no digits, no QR code). Screen readers read the
   names as text.
 - **Receiver** (tray): the accept dialog above. *They match, accept* = accept + mark the
@@ -265,7 +320,7 @@ remembers device keys. The dialogs are a small window of Hoppy's own
   dialog too), sessions abandoned mid-handshake (someone may be guessing codes; at most one
   a minute), a damaged `trust.json` set aside, a trust change that could not be saved.
 
-The dialog runs its own message loop on a worker thread (never the tray thread), Topmost,
+The native dialog runs its own message loop on a worker thread (never the tray thread), Topmost,
 centred on the work area, `IsDialogMessageW` for Tab / Enter (= default button) / Esc
 (= closed = default answer); it polls its `DialogLive` (close) every 200 ms.
 

@@ -16,6 +16,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
@@ -180,7 +181,8 @@ fun refreshTrustBadges(activity: Activity, adapter: PeerAdapter) {
     }
 }
 
-class PeerAdapter(private val onClick: (Peer) -> Unit) :
+/** [onLongClick]: optional second action on a device (home: open the link screen, docs/protocol.md §8). */
+class PeerAdapter(private val onLongClick: ((Peer) -> Unit)? = null, private val onClick: (Peer) -> Unit) :
     ListAdapter<Peer, PeerAdapter.Holder>(object : DiffUtil.ItemCallback<Peer>() {
         override fun areItemsTheSame(a: Peer, b: Peer) = a.device.id == b.device.id
         override fun areContentsTheSame(a: Peer, b: Peer) = a == b
@@ -198,6 +200,14 @@ class PeerAdapter(private val onClick: (Peer) -> Unit) :
      * gets 🔒: the session will be encrypted even if its announce lost the `crypto` field.
      */
     var trusted: Map<String, Boolean> = emptyMap()
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyItemRangeChanged(0, itemCount)
+        }
+
+    /** Ids of devices with an active link (🔗 badge, docs/protocol.md §8). */
+    var linked: Set<String> = emptySet()
         set(value) {
             if (field == value) return
             field = value
@@ -249,13 +259,27 @@ class PeerAdapter(private val onClick: (Peer) -> Unit) :
             peer.encrypts || verified != null -> R.string.peer_secure to R.string.peer_secure_cd
             else -> R.string.peer_plain to R.string.peer_plain_cd
         }
-        h.b.platform.text = ctx.getString(badge, platform)
-        h.b.platform.contentDescription = ctx.getString(spoken, platform)
+        val isLinked = peer.device.id in linked
+        val shown = ctx.getString(badge, platform)
+        val said = ctx.getString(spoken, platform)
+        h.b.platform.text = if (isLinked) ctx.getString(R.string.peer_linked, shown) else shown
+        h.b.platform.contentDescription = if (isLinked) ctx.getString(R.string.peer_linked_cd, said) else said
         val highlighted = peer.device.id == highlightId
         h.b.root.foreground = if (highlighted) h.emphasised else h.ripple
         ViewCompat.setStateDescription(h.b.root, if (highlighted) ctx.getString(R.string.peer_selected) else null)
         h.b.root.isEnabled = enabled
         h.b.root.alpha = if (enabled) 1f else 0.5f
         h.b.root.setOnClickListener { if (enabled) onClick(peer) }
+        val long = onLongClick
+        if (long == null) {
+            h.b.root.setOnLongClickListener(null)
+            h.b.root.isLongClickable = false
+        } else {
+            h.b.root.setOnLongClickListener { if (enabled) long(peer); enabled }
+            // TalkBack says "double-tap and hold to Link" instead of a generic long press.
+            ViewCompat.replaceAccessibilityAction(
+                h.b.root, AccessibilityActionCompat.ACTION_LONG_CLICK, ctx.getString(R.string.link_action), null,
+            )
+        }
     }
 }

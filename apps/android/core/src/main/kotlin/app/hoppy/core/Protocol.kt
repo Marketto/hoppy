@@ -8,8 +8,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 /**
- * Wire format: v0 framing (spec §1–6) and the v1 additions (hello version 1, `crypto`
- * fields, spec §7.1). Spec: docs/protocol.md.
+ * Wire format: v0 framing (spec §1–6), the v1 additions (hello version 1, `crypto`
+ * fields, spec §7.1) and links/messages (`links` fields, Offer `link` / `message`, spec §8;
+ * see Links.kt). Spec: docs/protocol.md.
  * Keep in lockstep with crates/hoppy-core/src/protocol.rs and tools/hoppy_ref.py.
  */
 object Protocol {
@@ -79,13 +80,14 @@ object Protocol {
 
     /**
      * "HOPC" 0x00 + JSON frame {"id":receiverId,"token":token} (spec §6); v1 receivers
-     * append `"crypto":1` (spec §7.1).
+     * append `"crypto":1` (spec §7.1), nodes implementing links then `"links":1` (spec §8.1).
      */
-    fun writeCallbackHello(out: OutputStream, receiverId: String, token: String, crypto: Boolean = true) {
+    fun writeCallbackHello(out: OutputStream, receiverId: String, token: String, crypto: Boolean = true, links: Boolean = false) {
         out.write(CALLBACK_MAGIC)
         out.write(VERSION)
         val body = linkedMapOf<String, Any?>("id" to receiverId, "token" to token)
         if (crypto) body["crypto"] = CRYPTO_VERSION
+        if (links) body["links"] = LinkRules.LINKS_VERSION
         writeJson(out, body)
     }
 
@@ -99,7 +101,9 @@ object Protocol {
         if (!buf.copyOfRange(0, 4).contentEquals(CALLBACK_MAGIC)) throw ProtocolException("bad callback magic")
         if (buf[4].toInt() != VERSION) throw ProtocolException("unsupported version ${buf[4]}")
         val m = readJson(input, MAX_CALLBACK_HELLO_FRAME)
-        return CallbackHello(m["id"] as? String ?: "", m["token"] as? String ?: "", lenientCrypto(m["crypto"]))
+        return CallbackHello(
+            m["id"] as? String ?: "", m["token"] as? String ?: "", lenientCrypto(m["crypto"]), LinkRules.lenient(m["links"]),
+        )
     }
 
     fun writeJson(out: OutputStream, value: Map<String, Any?>) {
@@ -125,10 +129,10 @@ object Protocol {
     }
 }
 
-class ProtocolException(message: String) : java.io.IOException(message)
+open class ProtocolException(message: String) : java.io.IOException(message)
 
-/** The JSON of a callback hello (spec §6); [crypto] is null for v0 receivers. */
-data class CallbackHello(val id: String, val token: String, val crypto: Int? = null)
+/** The JSON of a callback hello (spec §6); [crypto] is null for v0 receivers, [links] for nodes without §8. */
+data class CallbackHello(val id: String, val token: String, val crypto: Int? = null, val links: Int? = null)
 
 data class DeviceInfo(val id: String, val name: String, val platform: String) {
     fun toMap(): Map<String, Any?> = linkedMapOf("id" to id, "name" to name, "platform" to platform)
@@ -140,25 +144,39 @@ data class DeviceInfo(val id: String, val name: String, val platform: String) {
 
 data class FileEntry(val name: String, val size: Long)
 
-data class Offer(val sender: DeviceInfo, val files: List<FileEntry>) {
+/**
+ * Offer (spec §3) with the optional [link] and [message] of spec §8.2 (encrypted sessions
+ * only; validity: [LinkRules.check]).
+ */
+data class Offer(
+    val sender: DeviceInfo,
+    val files: List<FileEntry>,
+    val link: LinkField? = null,
+    val message: Message? = null,
+) {
     val totalSize: Long get() = files.sumOf { it.size }
 
-    fun toMap(): Map<String, Any?> = linkedMapOf(
+    fun toMap(): Map<String, Any?> = linkedMapOf<String, Any?>(
         "sender" to sender.toMap(),
         "files" to files.map { linkedMapOf("name" to it.name, "size" to it.size) },
-    )
+    ).apply {
+        if (link != null) put("link", link.toMap())
+        if (message != null) put("message", message.toMap())
+    }
 
     companion object {
+        /** [InvalidOfferException] for a malformed `link` / `message` (answer `invalid_offer`). */
         @Suppress("UNCHECKED_CAST")
         fun from(m: Map<String, Any?>): Offer {
             val sender = m["sender"] as? Map<String, Any?> ?: throw ProtocolException("missing sender")
             val files = m["files"] as? List<*> ?: throw ProtocolException("missing files")
-            return Offer(DeviceInfo.from(sender), files.map {
+            val entries = files.map {
                 val f = it as? Map<String, Any?> ?: throw ProtocolException("bad file entry")
                 val size = f.long("size")
                 if (size < 0) throw ProtocolException("negative size")
                 FileEntry(f.str("name"), size)
-            })
+            }
+            return Offer(DeviceInfo.from(sender), entries, LinkRules.parseLink(m["link"]), LinkRules.parseMessage(m["message"]))
         }
     }
 }
@@ -166,7 +184,8 @@ data class Offer(val sender: DeviceInfo, val files: List<FileEntry>) {
 /**
  * Discovery datagram (spec §2). [token] and [to] are set only on [CALLBACK] (spec §6),
  * where [port] is the sender's callback listener. [crypto]: v1 nodes send 1 (spec §7.1);
- * null when absent or not a non-negative integer.
+ * [links]: nodes implementing links send 1 (spec §8.1); null when absent or not a
+ * non-negative integer.
  */
 data class DiscoveryMessage(
     val type: String,
@@ -175,6 +194,7 @@ data class DiscoveryMessage(
     val token: String? = null,
     val to: String? = null,
     val crypto: Int? = null,
+    val links: Int? = null,
 ) {
     fun encode(): ByteArray = Json.encode(
         linkedMapOf<String, Any?>(
@@ -184,6 +204,7 @@ data class DiscoveryMessage(
             if (token != null) put("token", token)
             if (to != null) put("to", to)
             if (crypto != null) put("crypto", crypto)
+            if (links != null) put("links", links)
         },
     ).toByteArray(Charsets.UTF_8)
 
@@ -201,13 +222,14 @@ data class DiscoveryMessage(
             val token = m["token"] as? String
             val to = m["to"] as? String
             val crypto = Protocol.lenientCrypto(m["crypto"])
+            val links = LinkRules.lenient(m["links"])
             when {
                 m.long("hoppy") != Protocol.VERSION.toLong() -> null
                 type != ANNOUNCE && type != QUERY && type != BYE && type != CALLBACK -> null
                 port !in 0..65535 || m.str("id").isEmpty() -> null
                 type == CALLBACK && (port == 0L || !Protocol.isValidToken(token) || to.isNullOrEmpty()) -> null
-                type == CALLBACK -> DiscoveryMessage(type, DeviceInfo.from(m), port.toInt(), token, to, crypto)
-                else -> DiscoveryMessage(type, DeviceInfo.from(m), port.toInt(), crypto = crypto)
+                type == CALLBACK -> DiscoveryMessage(type, DeviceInfo.from(m), port.toInt(), token, to, crypto, links)
+                else -> DiscoveryMessage(type, DeviceInfo.from(m), port.toInt(), crypto = crypto, links = links)
             }
         } catch (e: RuntimeException) {
             null

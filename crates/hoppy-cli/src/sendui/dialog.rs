@@ -1,0 +1,2045 @@
+//! The themed dialogs: every window of `hoppyw` besides the send window drawn by the same
+//! page (ADR 0011), in the current theme, with the mascot on top, one primary action and big
+//! buttons. Pure and tested on Linux; `host.rs` runs them (a `hoppyw dialog` child process)
+//! and falls back to the native dialogs when the webview cannot start.
+//!
+//! A [`Page`] is the data of one dialog (sent to the child as JSON, so it carries no paths
+//! and no addresses: only cleaned names, sizes and our own strings). [`DialogFlow`] is its
+//! state machine: the page's [`Action`]s in, a [`View`] and [`Step`]s out; the final
+//! [`Reply`] is the user's answer (`None` = closed, Esc, timed out: the safe default).
+//!
+//! Pages: [`OfferPage`] (incoming files: Decline is focused, Accept and "They match,
+//! accept" are disabled for [`ARM_DELAY`] after the window appears), [`DialogPage`] (any
+//! `verify::DialogView`: key changed, forget, restart Explorer, errors), [`AboutPage`],
+//! the trusted-devices list, and the link pages of spec §8 / ADR 0012: [`LinkRequest`],
+//! [`LinkOpen`], [`MessagePage`], the active-links list, and the device list of "Link to a
+//! device…" ([`DeviceRow`]). A [`DialogPage`] may carry a `copy` text (shown in a box with a
+//! Copy button: the manual `claude mcp add` command).
+
+use std::time::Duration;
+
+use hoppy_core::{DeviceInfo, Offer, SessionInfo, TrustState};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Action, Badge, Button, CodePanelView, EmojiView, FactView, GroupView, Mascot, MessageView,
+    OptionView, PanelState, RowView, Screen, Tone, View,
+};
+use crate::gui::{
+    self, BTN_ACCEPT, BTN_CHECK_UPDATES, BTN_CLOSE, BTN_DECLINE, BTN_DIAGNOSTICS, BTN_GITHUB,
+    BTN_LEGAL, BTN_MATCH, Strings, code_view, fill, security_note,
+};
+use crate::verify::{CodeView, DialogKind, DialogView};
+use crate::{display_file_name, display_name, display_platform, display_text, human};
+
+/// Accept-type buttons stay disabled this long after the window appears, so a click or a
+/// key meant for another window cannot accept files or a link.
+pub const ARM_DELAY: Duration = Duration::from_millis(1200);
+/// Largest request the child reads from its stdin.
+pub const REQUEST_MAX: usize = 512 * 1024;
+/// Most rows of a list page, buttons of a dialog, files listed in the accept question.
+pub const MAX_ROWS: usize = 64;
+pub const MAX_BUTTONS: usize = 6;
+pub const OFFER_FILES_SHOWN: usize = 5;
+/// Longest message text shown (characters; the protocol allows 64 KiB of UTF-8).
+pub const MESSAGE_SHOWN_MAX: usize = 65_536;
+
+/// One emoji of the verification code with its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Emoji {
+    pub emoji: String,
+    pub name: String,
+}
+
+fn emoji_of(code: &CodeView) -> Vec<Emoji> {
+    code.emoji
+        .iter()
+        .zip(code.names)
+        .map(|(e, n)| Emoji {
+            emoji: (*e).to_owned(),
+            name: n.to_owned(),
+        })
+        .collect()
+}
+
+/// How a session is protected, as a badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Security {
+    Verified,
+    Encrypted,
+    Plain,
+}
+
+impl Security {
+    fn of(session: &SessionInfo) -> Self {
+        match (session.encrypted, session.trust) {
+            (true, Some(TrustState::Verified)) => Security::Verified,
+            (true, _) => Security::Encrypted,
+            (false, _) => Security::Plain,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- link vocabulary
+
+/// Directions of a link **as seen from this device** (spec §8.2 sends them as seen from
+/// the opener: use [`LinkWay::from_peer_open`] for a request, [`LinkWay::wire`] when we
+/// open one).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkWay {
+    #[default]
+    Both,
+    /// This device only sends.
+    SendOnly,
+    /// This device only receives.
+    RecvOnly,
+}
+
+impl LinkWay {
+    pub const ALL: [LinkWay; 3] = [LinkWay::Both, LinkWay::SendOnly, LinkWay::RecvOnly];
+
+    /// `link.dir` of a peer's `open` (seen from the peer) → seen from here.
+    pub fn from_peer_open(wire: &str) -> Option<Self> {
+        Some(match wire {
+            "both" => LinkWay::Both,
+            "send" => LinkWay::RecvOnly,
+            "recv" => LinkWay::SendOnly,
+            _ => return None,
+        })
+    }
+
+    /// `link.dir` when this device opens the link (seen from here = from the opener).
+    pub fn wire(self) -> &'static str {
+        match self {
+            LinkWay::Both => "both",
+            LinkWay::SendOnly => "send",
+            LinkWay::RecvOnly => "recv",
+        }
+    }
+}
+
+/// `link.ai` (spec §8.2): AI messages on the link.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiMode {
+    /// Files only.
+    Off,
+    /// Each message is confirmed by the receiving user.
+    #[default]
+    Ask,
+    /// Delivered without asking.
+    Auto,
+}
+
+impl AiMode {
+    pub const ALL: [AiMode; 3] = [AiMode::Off, AiMode::Ask, AiMode::Auto];
+
+    pub fn from_wire(wire: &str) -> Option<Self> {
+        Some(match wire {
+            "off" => AiMode::Off,
+            "ask" => AiMode::Ask,
+            "auto" => AiMode::Auto,
+            _ => return None,
+        })
+    }
+
+    pub fn wire(self) -> &'static str {
+        match self {
+            AiMode::Off => "off",
+            AiMode::Ask => "ask",
+            AiMode::Auto => "auto",
+        }
+    }
+}
+
+/// The trust state of the other device (spec §7.5), for the link pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkTrust {
+    Verified,
+    Known,
+    New,
+}
+
+impl LinkTrust {
+    pub fn of(trust: Option<TrustState>) -> Self {
+        match trust {
+            Some(TrustState::Verified) => LinkTrust::Verified,
+            Some(TrustState::Known) => LinkTrust::Known,
+            _ => LinkTrust::New,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pages
+
+/// Incoming files: the accept question (invariant 3: Decline is the default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferPage {
+    pub name: String,
+    pub platform: String,
+    pub count: usize,
+    pub size: String,
+    /// The first [`OFFER_FILES_SHOWN`] names as they will be saved (§4), cleaned.
+    pub files: Vec<String>,
+    pub security: Security,
+    /// The security line (`gui::security_note`): encrypted/verified/not encrypted, name clash.
+    pub note: String,
+    pub code: Option<Vec<Emoji>>,
+    /// No answer within this = declined.
+    pub timeout_secs: u64,
+}
+
+impl OfferPage {
+    pub fn new(s: &Strings, offer: &Offer, session: &SessionInfo, timeout: Duration) -> Self {
+        let name = display_name(&offer.sender.name);
+        OfferPage {
+            platform: platform_label(&offer.sender.platform),
+            count: offer.files.len(),
+            size: human(offer.total_size()),
+            files: offer
+                .files
+                .iter()
+                .take(OFFER_FILES_SHOWN)
+                .map(|f| display_file_name(&f.name))
+                .collect(),
+            security: Security::of(session),
+            note: security_note(s, session, &name),
+            code: code_view(s, session).map(|c| emoji_of(&c)),
+            timeout_secs: timeout.as_secs(),
+            name,
+        }
+    }
+}
+
+/// "Android", "Windows"… (network text cleaned).
+pub fn platform_label(raw: &str) -> String {
+    match raw {
+        "android" => "Android".to_owned(),
+        "windows" => "Windows".to_owned(),
+        "linux" => "Linux".to_owned(),
+        "macos" => "macOS".to_owned(),
+        "ios" => "iOS".to_owned(),
+        other => display_platform(other),
+    }
+}
+
+/// Any `verify::DialogView` (texts already filled and cleaned by `gui.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialogPage {
+    pub kind: DialogKind,
+    pub title: String,
+    pub text: String,
+    pub note: String,
+    pub code: Option<Vec<Emoji>>,
+    /// `(id, label)`; the first is the safe default (also the answer on close/timeout).
+    pub buttons: Vec<(u32, String)>,
+    pub timeout_secs: Option<u64>,
+    /// Text shown in a selectable box with a Copy button (our own text, e.g. a command to
+    /// paste in a terminal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+}
+
+impl From<&DialogView> for DialogPage {
+    fn from(v: &DialogView) -> Self {
+        DialogPage {
+            kind: v.kind,
+            title: v.title.clone(),
+            text: v.text.clone(),
+            note: v.note.clone(),
+            code: v.code.as_ref().map(emoji_of),
+            buttons: v.buttons.iter().take(MAX_BUTTONS).cloned().collect(),
+            timeout_secs: v.timeout.map(|t| t.as_secs().max(1)),
+            copy: None,
+        }
+    }
+}
+
+/// About: version, author, project; Check for updates (not in development builds), GitHub
+/// page, Legal…, Diagnostics, Close (same ids as `gui::about_dialog`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AboutPage {
+    pub version: String,
+    pub dev: bool,
+}
+
+/// Another device asks to open a link (spec §8.3 `open`; always asked).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRequest {
+    pub name: String,
+    pub platform: String,
+    /// Seen from this device.
+    pub way: LinkWay,
+    pub ai: AiMode,
+    pub trust: LinkTrust,
+    /// A known device already uses this name (`SessionInfo::name_matches_known`).
+    pub name_clash: bool,
+    /// The 4 emoji to compare when the device is not Verified.
+    pub code: Option<Vec<Emoji>>,
+    pub timeout_secs: u64,
+}
+
+impl LinkRequest {
+    /// From the opener's device info, the link's options as seen from here
+    /// ([`LinkWay::from_peer_open`], [`AiMode::from_wire`]) and the session.
+    pub fn new(sender: &DeviceInfo, way: LinkWay, ai: AiMode, session: &SessionInfo) -> Self {
+        let s = gui::strings();
+        LinkRequest {
+            name: display_name(&sender.name),
+            platform: platform_label(&sender.platform),
+            way,
+            ai,
+            trust: LinkTrust::of(session.trust),
+            name_clash: session.name_matches_known,
+            code: code_view(s, session).map(|c| emoji_of(&c)),
+            timeout_secs: gui::ASK_TIMEOUT.as_secs(),
+        }
+    }
+}
+
+/// Opening a link with a device: the user picks directions and AI messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkOpen {
+    pub name: String,
+    pub platform: String,
+    pub trust: LinkTrust,
+    /// Preselected (default: both ways, AI asks).
+    pub way: LinkWay,
+    pub ai: AiMode,
+}
+
+impl LinkOpen {
+    pub fn new(peer: &DeviceInfo, trust: Option<TrustState>) -> Self {
+        LinkOpen {
+            name: display_name(&peer.name),
+            platform: platform_label(&peer.platform),
+            trust: LinkTrust::of(trust),
+            way: LinkWay::Both,
+            ai: AiMode::Ask,
+        }
+    }
+}
+
+/// `message.kind` (spec §8.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    #[default]
+    Text,
+    Prompt,
+}
+
+/// A received message (or one asking to be received: `ask`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessagePage {
+    pub name: String,
+    pub kind: MessageKind,
+    pub text: String,
+    /// Ask before delivering it (link `ai: ask`, or a message without a link).
+    pub ask: bool,
+    pub timeout_secs: Option<u64>,
+}
+
+impl MessagePage {
+    /// `text` is network data: bidi/control characters are removed (line breaks and tabs
+    /// kept), and it is cut at [`MESSAGE_SHOWN_MAX`] characters.
+    pub fn new(sender_name: &str, kind: MessageKind, text: &str, ask: bool) -> Self {
+        MessagePage {
+            name: display_name(sender_name),
+            kind,
+            text: clean_message(text),
+            ask,
+            timeout_secs: ask.then(|| gui::ASK_TIMEOUT.as_secs()),
+        }
+    }
+}
+
+/// Network text for the message box: every line through `display_text` (so the same
+/// characters are removed as everywhere else), line breaks kept.
+pub fn clean_message(raw: &str) -> String {
+    let mut out = String::new();
+    for (i, line) in raw.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let line = line.replace('\t', "    ");
+        // Keep indentation: display_text trims, so measure what it trimmed at the start.
+        let lead = line.len() - line.trim_start().len();
+        out.push_str(&" ".repeat(lead.min(64)));
+        out.push_str(&display_text(&line, MESSAGE_SHOWN_MAX));
+        if out.chars().count() >= MESSAGE_SHOWN_MAX {
+            break;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// An open link in the active-links list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveLink {
+    pub name: String,
+    pub way: LinkWay,
+    pub ai: AiMode,
+}
+
+impl ActiveLink {
+    pub fn new(peer_name: &str, way: LinkWay, ai: AiMode) -> Self {
+        ActiveLink {
+            name: display_name(peer_name),
+            way,
+            ai,
+        }
+    }
+}
+
+/// A nearby device that can link, in the "Link to a device…" list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRow {
+    pub name: String,
+    pub platform: String,
+    pub verified: bool,
+    /// A link with it is open already (opening again replaces it).
+    pub linked: bool,
+}
+
+impl DeviceRow {
+    pub fn new(peer: &DeviceInfo, verified: bool, linked: bool) -> Self {
+        DeviceRow {
+            name: display_name(&peer.name),
+            platform: platform_label(&peer.platform),
+            verified,
+            linked,
+        }
+    }
+}
+
+/// A remembered device in the trusted-devices list (`gui::trusted_devices`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedRow {
+    pub name: String,
+    /// Start of the key fingerprint ("ABCD EFGH").
+    pub fp: String,
+    pub verified: bool,
+}
+
+/// One dialog. Sent to `hoppyw dialog` on its stdin as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "page", rename_all = "snake_case")]
+pub enum Page {
+    Offer(OfferPage),
+    Dialog(DialogPage),
+    About(AboutPage),
+    Trusted {
+        rows: Vec<TrustedRow>,
+    },
+    LinkRequest(LinkRequest),
+    LinkOpen(LinkOpen),
+    Message(MessagePage),
+    Links {
+        rows: Vec<ActiveLink>,
+    },
+    /// "Link to a device…": pick one (the row's button), or Cancel.
+    Devices {
+        rows: Vec<DeviceRow>,
+    },
+}
+
+impl Page {
+    /// No answer within this = the default (the window closes itself).
+    pub fn timeout(&self) -> Option<Duration> {
+        let secs = match self {
+            Page::Offer(p) => Some(p.timeout_secs),
+            Page::Dialog(p) => p.timeout_secs,
+            Page::LinkRequest(p) => Some(p.timeout_secs),
+            Page::Message(p) => p.timeout_secs,
+            _ => None,
+        };
+        secs.map(|s| Duration::from_secs(s.max(1)))
+    }
+
+    /// Pages that arrive while the user works: on top, but without taking the keyboard, and
+    /// with the accepting buttons armed only after [`ARM_DELAY`]. The others answer a click
+    /// of the user (menu item, a failed action) and come to the front.
+    pub fn unrequested(&self) -> bool {
+        match self {
+            Page::Offer(_) | Page::LinkRequest(_) | Page::Message(_) => true,
+            Page::Dialog(p) => matches!(p.kind, DialogKind::Warning),
+            _ => false,
+        }
+    }
+
+    /// Logical window size.
+    pub fn size(&self) -> (f64, f64) {
+        match self {
+            Page::Dialog(p) if p.code.is_none() && p.text.chars().count() < 260 => (420.0, 470.0),
+            Page::About(_) => (420.0, 560.0),
+            _ => (420.0, 600.0),
+        }
+    }
+
+    /// Basic shape checks of a request read from stdin (it comes from our own process, but
+    /// the child must not trust a malformed one): sizes and counts bounded, ids non-zero.
+    pub fn valid(&self) -> bool {
+        match self {
+            Page::Dialog(p) => {
+                !p.buttons.is_empty()
+                    && p.buttons.len() <= MAX_BUTTONS
+                    && p.buttons.iter().all(|(id, _)| *id != 0)
+                    && p.copy
+                        .as_ref()
+                        .is_none_or(|c| c.chars().count() <= MESSAGE_SHOWN_MAX)
+            }
+            Page::Offer(p) => p.files.len() <= OFFER_FILES_SHOWN,
+            Page::Trusted { rows } => rows.len() <= MAX_ROWS,
+            Page::Links { rows } => rows.len() <= MAX_ROWS,
+            Page::Devices { rows } => rows.len() <= MAX_ROWS,
+            Page::Message(p) => p.text.chars().count() <= MESSAGE_SHOWN_MAX,
+            _ => true,
+        }
+    }
+
+    /// The window may write to the clipboard (a message, or a dialog with a Copy box).
+    pub fn copies(&self) -> bool {
+        match self {
+            Page::Message(_) => true,
+            Page::Dialog(p) => p.copy.is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// What the child tells the parent (one JSON line each on stdout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Reply {
+    /// The window is visible (before this, a failure means "use the native dialog").
+    Shown,
+    /// A button id (`BTN_*`, or [`LINK_DECLINE`]…).
+    Choice { id: u32 },
+    /// "Open link" with these options.
+    Link { way: LinkWay, ai: AiMode },
+    /// The button of row `i` (unlink: the window stays open; trusted: closes).
+    Row { i: u32 },
+}
+
+/// What the window must do after an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Tell the parent now, keep the window open (unlink a row).
+    Emit(Reply),
+    /// Close the window; `Some` is the answer, `None` the default.
+    Finish(Option<Reply>),
+}
+
+/// Button ids of the link pages (the generic dialogs use `gui::BTN_*`).
+pub const LINK_DECLINE: u32 = 101;
+pub const LINK_ACCEPT: u32 = 102;
+/// "They match, link": accept and mark the device verified.
+pub const LINK_MATCH: u32 = 103;
+pub const LINK_CANCEL: u32 = 104;
+pub const LINK_OPEN: u32 = 105;
+pub const MSG_DECLINE: u32 = 111;
+pub const MSG_ACCEPT: u32 = 112;
+pub const MSG_CLOSE: u32 = 113;
+pub const LIST_DONE: u32 = 121;
+
+/// A dialog on screen: the page plus what the user did so far.
+#[derive(Debug, Clone)]
+pub struct DialogFlow {
+    page: Page,
+    armed: bool,
+    way: LinkWay,
+    ai: AiMode,
+    copied: bool,
+    /// Rows already acted on (unlinked).
+    done: Vec<bool>,
+}
+
+impl DialogFlow {
+    pub fn new(page: Page) -> Self {
+        let (way, ai) = match &page {
+            Page::LinkOpen(p) => (p.way, p.ai),
+            _ => (LinkWay::Both, AiMode::Ask),
+        };
+        let rows = match &page {
+            Page::Trusted { rows } => rows.len(),
+            Page::Links { rows } => rows.len(),
+            _ => 0,
+        };
+        DialogFlow {
+            armed: !page.unrequested(),
+            page,
+            way,
+            ai,
+            copied: false,
+            done: vec![false; rows],
+        }
+    }
+
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// Whether the accepting buttons are still disabled (call [`Self::arm`] after
+    /// [`ARM_DELAY`] from the moment the window appeared).
+    pub fn needs_arming(&self) -> bool {
+        !self.armed
+    }
+
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// The window's title.
+    pub fn title(&self, s: &Strings) -> String {
+        let t = texts(s.italian);
+        match &self.page {
+            Page::Offer(_) => s.incoming_title.to_owned(),
+            Page::Dialog(p) if p.title.starts_with("Hoppy") => p.title.clone(),
+            Page::Dialog(p) => format!("Hoppy — {}", p.title),
+            Page::About(_) => format!("Hoppy — {}", s.menu_about.trim_end_matches('…')),
+            Page::Trusted { .. } => format!("Hoppy — {}", t.trusted_title),
+            Page::LinkRequest(_) | Page::LinkOpen(_) => format!("Hoppy — {}", t.link_window),
+            Page::Message(_) => format!("Hoppy — {}", t.msg_window),
+            Page::Links { .. } => format!("Hoppy — {}", t.links_title),
+            Page::Devices { .. } => format!("Hoppy — {}", t.pick_title),
+        }
+    }
+
+    /// The buttons shown now (id, guarded = needs arming).
+    fn buttons(&self, s: &Strings) -> Vec<(Button, bool)> {
+        let t = texts(s.italian);
+        let choose = |id, label: &str, primary| Button::choose(id, label, primary);
+        match &self.page {
+            Page::Offer(p) => {
+                let mut b = vec![
+                    (choose(BTN_DECLINE, s.decline, false), false),
+                    (choose(BTN_ACCEPT, s.accept, p.code.is_none()), true),
+                ];
+                if p.code.is_some() {
+                    b.push((choose(BTN_MATCH, s.match_accept, true), true));
+                }
+                b
+            }
+            Page::Dialog(p) => {
+                let primary_first = matches!(p.kind, DialogKind::Info | DialogKind::Error);
+                p.buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (id, label))| (choose(*id, label, primary_first && i == 0), false))
+                    .collect()
+            }
+            Page::About(p) => {
+                let mut b = Vec::new();
+                if !p.dev {
+                    b.push(choose(BTN_CHECK_UPDATES, s.menu_check_updates, true));
+                }
+                b.extend([
+                    choose(BTN_GITHUB, s.about_github, false),
+                    choose(BTN_LEGAL, s.about_legal, false),
+                    choose(BTN_DIAGNOSTICS, s.about_diagnostics, false),
+                    choose(BTN_CLOSE, s.close, p.dev),
+                ]);
+                b.into_iter().map(|b| (b, false)).collect()
+            }
+            Page::Trusted { .. } | Page::Links { .. } => {
+                vec![(choose(LIST_DONE, t.done, true), false)]
+            }
+            Page::LinkRequest(p) => {
+                let mut b = vec![
+                    (choose(LINK_DECLINE, s.decline, false), false),
+                    (choose(LINK_ACCEPT, t.link_accept, p.code.is_none()), true),
+                ];
+                if p.code.is_some() {
+                    b.push((choose(LINK_MATCH, t.link_match, true), true));
+                }
+                b
+            }
+            Page::LinkOpen(_) => vec![
+                (choose(LINK_CANCEL, s.cancel, false), false),
+                (choose(LINK_OPEN, t.link_open, true), false),
+            ],
+            Page::Message(p) if p.ask => vec![
+                (choose(MSG_DECLINE, s.decline, false), false),
+                (choose(MSG_ACCEPT, t.msg_accept, true), true),
+            ],
+            Page::Message(_) => vec![(choose(MSG_CLOSE, s.close, false), false)],
+            Page::Devices { .. } => vec![(choose(LINK_CANCEL, s.cancel, false), false)],
+        }
+    }
+
+    /// A message from the page (already validated by `parse_action`).
+    pub fn action(&mut self, action: Action, s: &Strings) -> Vec<Step> {
+        match action {
+            Action::Cancel | Action::Close | Action::Escape => vec![Step::Finish(None)],
+            Action::Choose { i } => {
+                let Some((_, guarded)) = self.buttons(s).into_iter().find(|(b, _)| b.i == Some(i))
+                else {
+                    return Vec::new();
+                };
+                if guarded && !self.armed {
+                    return Vec::new();
+                }
+                vec![Step::Finish(self.answer(i))]
+            }
+            Action::Opt { g, v } => {
+                if let Page::LinkOpen(_) = self.page {
+                    let v = v as usize;
+                    match g {
+                        0 if v < LinkWay::ALL.len() => self.way = LinkWay::ALL[v],
+                        1 if v < AiMode::ALL.len() => self.ai = AiMode::ALL[v],
+                        _ => {}
+                    }
+                }
+                Vec::new()
+            }
+            Action::Row { i } => {
+                let i = i as usize;
+                match &self.page {
+                    Page::Links { .. } if self.done.get(i) == Some(&false) => {
+                        self.done[i] = true;
+                        vec![Step::Emit(Reply::Row { i: i as u32 })]
+                    }
+                    Page::Trusted { rows } if i < rows.len() => {
+                        vec![Step::Finish(Some(Reply::Row { i: i as u32 }))]
+                    }
+                    Page::Devices { rows } if i < rows.len() => {
+                        vec![Step::Finish(Some(Reply::Row { i: i as u32 }))]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            Action::Copy => {
+                if self.page.copies() {
+                    self.copied = true;
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn answer(&self, id: u32) -> Option<Reply> {
+        match (&self.page, id) {
+            (Page::LinkOpen(_), LINK_OPEN) => Some(Reply::Link {
+                way: self.way,
+                ai: self.ai,
+            }),
+            (Page::LinkOpen(_) | Page::Devices { .. }, _) | (_, LIST_DONE) => None,
+            _ => Some(Reply::Choice { id }),
+        }
+    }
+
+    /// What the page shows now.
+    pub fn view(&self, s: &Strings) -> View {
+        let t = texts(s.italian);
+        let mut v = View::default();
+        let buttons = self.buttons(s);
+        v.buttons = buttons
+            .into_iter()
+            .map(|(mut b, guarded)| {
+                b.disabled = guarded && !self.armed;
+                b
+            })
+            .collect();
+        match &self.page {
+            Page::Offer(p) => {
+                v.screen = Screen::Offer;
+                v.decor = "おとどけ！";
+                v.title = fill(
+                    t.offer_title,
+                    &[("name", &p.name), ("n", &p.count.to_string())],
+                );
+                v.header = format!("{} · {}", p.platform, p.size);
+                v.items = p.files.clone();
+                let more = p.count.saturating_sub(p.files.len());
+                if more > 0 {
+                    v.items
+                        .push(fill(s.incoming_more, &[("n", &more.to_string())]));
+                }
+                v.items_label = t.files.to_owned();
+                v.note = p.note.clone();
+                v.tone = if p.security == Security::Plain || p.note.contains('\n') {
+                    Tone::Warn
+                } else {
+                    Tone::Normal
+                };
+                // The note already says to compare the pictures: no second intro.
+                v.code = p.code.as_ref().map(|c| code_panel(s, c, ""));
+                v.footnote = fill(
+                    t.offer_timeout,
+                    &[("min", &p.timeout_secs.div_ceil(60).to_string())],
+                );
+                v.focus = Button::choose(BTN_DECLINE, "", false).key();
+            }
+            Page::Dialog(p) => {
+                v.screen = Screen::Dialog;
+                (v.decor, v.mascot, v.tone) = match p.kind {
+                    DialogKind::Info => ("おしらせ", Mascot::Idle, Tone::Normal),
+                    DialogKind::Error => ("あれれ？", Mascot::Look, Tone::Error),
+                    DialogKind::Warning => ("ちゅうい！", Mascot::Look, Tone::Error),
+                    DialogKind::Confirm => ("どうする？", Mascot::Idle, Tone::Normal),
+                };
+                v.title = p
+                    .title
+                    .strip_prefix("Hoppy — ")
+                    .unwrap_or(&p.title)
+                    .to_owned();
+                v.text = p.text.clone();
+                v.note = p.note.clone();
+                v.code = p.code.as_ref().map(|c| code_panel(s, c, ""));
+                v.message = p.copy.as_ref().map(|c| MessageView {
+                    label: v.title.clone(),
+                    text: c.clone(),
+                    copy_label: t.copy.to_owned(),
+                    copied_label: t.copied.to_owned(),
+                    copy_hint: t.copy_hint.to_owned(),
+                    copied: self.copied,
+                });
+                // The safe first button has the focus (Enter = it), as in the native dialog.
+                if let Some(first) = v.buttons.first() {
+                    v.focus = first.key();
+                }
+            }
+            Page::About(p) => {
+                v.screen = Screen::About;
+                v.decor = "ホッピー";
+                v.title = "Hoppy".to_owned();
+                v.text = t.about_text.to_owned();
+                let mut version = p.version.clone();
+                if p.dev {
+                    version.push_str(s.about_dev);
+                }
+                let ls = crate::legal::strings(s.italian);
+                v.facts = vec![
+                    fact(t.version, &version),
+                    fact(t.author, gui::AUTHOR),
+                    fact(t.project, gui::REPO_URL.trim_start_matches("https://")),
+                    fact(
+                        &ls.legal,
+                        &format!("{} · {} · {}", ls.terms, ls.privacy, ls.licenses),
+                    ),
+                ];
+            }
+            Page::Trusted { rows } => {
+                v.screen = Screen::List;
+                v.decor = "なかよし";
+                v.title = t.trusted_title.to_owned();
+                v.text = t.trusted_text.to_owned();
+                v.rows_label = t.trusted_title.to_owned();
+                v.rows = rows
+                    .iter()
+                    .map(|r| RowView {
+                        name: r.name.clone(),
+                        detail: fill(t.trusted_detail, &[("fp", &r.fp)]),
+                        badge: Some(if r.verified {
+                            Badge::Verified
+                        } else {
+                            Badge::Encrypted
+                        }),
+                        badge_label: if r.verified {
+                            s.ui_badge_verified
+                        } else {
+                            t.not_verified
+                        }
+                        .to_owned(),
+                        button: s.forget.to_owned() + "…",
+                        aria: fill(t.forget_aria, &[("name", &r.name)]),
+                        done: false,
+                        done_label: String::new(),
+                    })
+                    .collect();
+                if !v.rows.is_empty() {
+                    v.focus = "row:0".to_owned();
+                }
+            }
+            Page::LinkRequest(p) => {
+                v.screen = Screen::LinkRequest;
+                v.decor = "つながる？";
+                v.title = fill(t.req_title, &[("name", &p.name)]);
+                v.header = p.platform.clone();
+                v.text = t.req_text.to_owned();
+                v.facts = vec![
+                    fact(t.direction, &way_text(t, p.way, &p.name)),
+                    fact(t.ai_label, ai_text(t, p.ai)),
+                    fact(t.security, trust_text(t, p.trust)),
+                ];
+                let mut notes = Vec::new();
+                if p.ai == AiMode::Auto {
+                    notes.push(t.ai_auto_warn.to_owned());
+                }
+                if p.name_clash {
+                    notes.push(s.sec_name_clash.to_owned());
+                }
+                if p.trust != LinkTrust::Verified {
+                    notes.push(fill(t.verify_first, &[("name", &p.name)]));
+                }
+                v.note = notes.join("\n");
+                if p.ai == AiMode::Auto || p.name_clash {
+                    v.tone = Tone::Warn;
+                }
+                v.code = p.code.as_ref().map(|c| code_panel(s, c, ""));
+                v.footnote = fill(
+                    t.req_timeout,
+                    &[("min", &p.timeout_secs.div_ceil(60).to_string())],
+                );
+                v.focus = Button::choose(LINK_DECLINE, "", false).key();
+            }
+            Page::LinkOpen(p) => {
+                v.screen = Screen::LinkOpen;
+                v.decor = "つなごう！";
+                v.title = fill(t.open_title, &[("name", &p.name)]);
+                v.header = p.platform.clone();
+                v.text = t.open_text.to_owned();
+                v.groups = vec![
+                    GroupView {
+                        label: t.direction.to_owned(),
+                        options: LinkWay::ALL
+                            .iter()
+                            .map(|&w| OptionView {
+                                label: way_text(t, w, &p.name),
+                                hint: match w {
+                                    LinkWay::Both => fill(t.way_both_hint, &[("name", &p.name)]),
+                                    LinkWay::SendOnly => {
+                                        fill(t.way_send_hint, &[("name", &p.name)])
+                                    }
+                                    LinkWay::RecvOnly => {
+                                        fill(t.way_recv_hint, &[("name", &p.name)])
+                                    }
+                                },
+                                on: w == self.way,
+                            })
+                            .collect(),
+                    },
+                    GroupView {
+                        label: t.ai_label.to_owned(),
+                        options: AiMode::ALL
+                            .iter()
+                            .map(|&a| OptionView {
+                                label: ai_text(t, a).to_owned(),
+                                hint: match a {
+                                    AiMode::Off => t.ai_off_hint.to_owned(),
+                                    AiMode::Ask => fill(t.ai_ask_hint, &[("name", &p.name)]),
+                                    AiMode::Auto => t.ai_auto_hint.to_owned(),
+                                },
+                                on: a == self.ai,
+                            })
+                            .collect(),
+                    },
+                ];
+                if p.trust != LinkTrust::Verified {
+                    v.note = fill(t.verify_first, &[("name", &p.name)]);
+                }
+                if self.ai == AiMode::Auto {
+                    v.tone = Tone::Warn;
+                    if !v.note.is_empty() {
+                        v.note.push('\n');
+                    }
+                    v.note.push_str(t.ai_auto_warn);
+                }
+            }
+            Page::Message(p) => {
+                v.screen = Screen::Message;
+                v.decor = "メッセージ";
+                let title = match (p.ask, p.kind) {
+                    (true, MessageKind::Prompt) => t.msg_ask_prompt,
+                    (true, MessageKind::Text) => t.msg_ask_title,
+                    (false, MessageKind::Prompt) => t.msg_prompt_title,
+                    (false, MessageKind::Text) => t.msg_title,
+                };
+                v.title = fill(title, &[("name", &p.name)]);
+                v.note = t.msg_untrusted.to_owned();
+                v.tone = Tone::Warn;
+                v.message = Some(MessageView {
+                    label: fill(t.msg_title, &[("name", &p.name)]),
+                    text: p.text.clone(),
+                    copy_label: t.copy.to_owned(),
+                    copied_label: t.copied.to_owned(),
+                    copy_hint: t.copy_hint.to_owned(),
+                    copied: self.copied,
+                });
+                v.focus = if p.ask {
+                    Button::choose(MSG_DECLINE, "", false).key()
+                } else {
+                    "msg:copy".to_owned()
+                };
+            }
+            Page::Links { rows } => {
+                v.screen = Screen::List;
+                v.decor = "つながり";
+                v.title = t.links_title.to_owned();
+                v.text = if rows.is_empty() {
+                    t.links_none.to_owned()
+                } else {
+                    t.links_text.to_owned()
+                };
+                v.rows_label = t.links_title.to_owned();
+                v.rows = rows
+                    .iter()
+                    .zip(&self.done)
+                    .map(|(r, &done)| RowView {
+                        name: r.name.clone(),
+                        detail: format!(
+                            "{} · {}: {}",
+                            way_text(t, r.way, &r.name),
+                            t.ai_label,
+                            ai_text(t, r.ai)
+                        ),
+                        badge: None,
+                        badge_label: String::new(),
+                        button: t.unlink.to_owned(),
+                        aria: fill(t.unlink_aria, &[("name", &r.name)]),
+                        done,
+                        done_label: t.unlinked.to_owned(),
+                    })
+                    .collect();
+                if let Some(i) = self.done.iter().position(|d| !d) {
+                    v.focus = format!("row:{i}");
+                }
+            }
+            Page::Devices { rows } => {
+                v.screen = Screen::List;
+                v.decor = "どれにする？";
+                v.title = t.pick_title.to_owned();
+                v.text = t.pick_text.to_owned();
+                v.rows_label = t.pick_title.to_owned();
+                v.rows = rows
+                    .iter()
+                    .map(|r| RowView {
+                        name: r.name.clone(),
+                        detail: if r.linked {
+                            format!("{} · {}", r.platform, t.linked_already)
+                        } else {
+                            r.platform.clone()
+                        },
+                        badge: Some(if r.verified {
+                            Badge::Verified
+                        } else {
+                            Badge::Encrypted
+                        }),
+                        badge_label: if r.verified {
+                            s.ui_badge_verified
+                        } else {
+                            s.ui_badge_encrypted
+                        }
+                        .to_owned(),
+                        button: t.link_open.to_owned(),
+                        aria: fill(t.pick_aria, &[("name", &r.name)]),
+                        done: false,
+                        done_label: String::new(),
+                    })
+                    .collect();
+                if !v.rows.is_empty() {
+                    v.focus = "row:0".to_owned();
+                }
+            }
+        }
+        v
+    }
+}
+
+fn fact(label: &str, value: &str) -> FactView {
+    FactView {
+        label: label.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+fn code_panel(s: &Strings, code: &[Emoji], name: &str) -> CodePanelView {
+    CodePanelView {
+        label: s.ui_code.to_owned(),
+        intro: if name.is_empty() {
+            String::new()
+        } else {
+            fill(texts(s.italian).compare, &[("name", name)])
+        },
+        emoji: code
+            .iter()
+            .take(4)
+            .map(|e| EmojiView {
+                emoji: e.emoji.clone(),
+                name: e.name.clone(),
+            })
+            .collect(),
+        match_label: String::new(),
+        later_label: String::new(),
+        state: PanelState::Show,
+        result: String::new(),
+    }
+}
+
+pub fn way_text(t: &Texts, way: LinkWay, name: &str) -> String {
+    match way {
+        LinkWay::Both => t.way_both.to_owned(),
+        LinkWay::SendOnly => fill(t.way_send, &[("name", name)]),
+        LinkWay::RecvOnly => fill(t.way_recv, &[("name", name)]),
+    }
+}
+
+pub fn ai_text(t: &Texts, ai: AiMode) -> &'static str {
+    match ai {
+        AiMode::Off => t.ai_off,
+        AiMode::Ask => t.ai_ask,
+        AiMode::Auto => t.ai_auto,
+    }
+}
+
+fn trust_text(t: &Texts, trust: LinkTrust) -> &'static str {
+    match trust {
+        LinkTrust::Verified => t.trust_verified,
+        LinkTrust::Known => t.trust_known,
+        LinkTrust::New => t.trust_new,
+    }
+}
+
+// ---------------------------------------------------------------- native fallbacks
+
+/// The native dialog for a link request: Decline (default) / Accept / "They match, link".
+pub fn link_request_fallback(s: &Strings, p: &LinkRequest) -> DialogView {
+    let t = texts(s.italian);
+    let mut buttons = vec![
+        (LINK_DECLINE, s.decline.to_owned()),
+        (LINK_ACCEPT, t.link_accept.to_owned()),
+    ];
+    let code = p.code.as_ref().map(|c| CodeView {
+        emoji: std::array::from_fn(|i| static_emoji(c.get(i).map_or("", |e| e.emoji.as_str()))),
+        names: std::array::from_fn(|i| static_emoji(c.get(i).map_or("", |e| e.name.as_str()))),
+    });
+    if code.is_some() {
+        buttons.push((LINK_MATCH, t.link_match.to_owned()));
+    }
+    DialogView {
+        title: format!("Hoppy — {}", fill(t.req_title, &[("name", &p.name)])),
+        text: format!(
+            "{}\n\n{}: {}\n{}: {}\n{}: {}",
+            t.req_text,
+            t.direction,
+            way_text(t, p.way, &p.name),
+            t.ai_label,
+            ai_text(t, p.ai),
+            t.security,
+            trust_text(t, p.trust)
+        ),
+        note: if p.trust == LinkTrust::Verified {
+            String::new()
+        } else {
+            fill(t.verify_first, &[("name", &p.name)])
+        },
+        details: code.is_some().then(|| s.verify_details.to_owned()),
+        code,
+        buttons,
+        timeout: Some(Duration::from_secs(p.timeout_secs.max(1))),
+        kind: DialogKind::Confirm,
+    }
+}
+
+/// `CodeView` holds `&'static str`s (the SAS tables): find the same string there.
+fn static_emoji(text: &str) -> &'static str {
+    hoppy_core::SAS_EMOJI
+        .iter()
+        .find_map(|e| {
+            if e.emoji == text {
+                Some(e.emoji)
+            } else if e.en == text {
+                Some(e.en)
+            } else if e.it == text {
+                Some(e.it)
+            } else {
+                None
+            }
+        })
+        .unwrap_or("?")
+}
+
+/// The native "open a link" question: only the defaults (both ways, AI asks) or Cancel.
+pub fn link_open_fallback(s: &Strings, p: &LinkOpen) -> DialogView {
+    let t = texts(s.italian);
+    DialogView {
+        title: format!("Hoppy — {}", fill(t.open_title, &[("name", &p.name)])),
+        text: format!(
+            "{}\n\n{}: {}\n{}: {}",
+            t.open_text,
+            t.direction,
+            way_text(t, p.way, &p.name),
+            t.ai_label,
+            ai_text(t, p.ai)
+        ),
+        buttons: vec![
+            (LINK_CANCEL, s.cancel.to_owned()),
+            (LINK_OPEN, t.link_open.to_owned()),
+        ],
+        kind: DialogKind::Confirm,
+        ..Default::default()
+    }
+}
+
+/// The native message box: the text (cut), Close, or Decline / Accept when asking.
+pub fn message_fallback(s: &Strings, p: &MessagePage) -> DialogView {
+    let t = texts(s.italian);
+    let title = if p.ask { t.msg_ask_title } else { t.msg_title };
+    DialogView {
+        title: format!("Hoppy — {}", fill(title, &[("name", &p.name)])),
+        text: display_text(&p.text.replace('\n', " ⏎ "), 1200),
+        note: t.msg_untrusted.to_owned(),
+        buttons: if p.ask {
+            vec![
+                (MSG_DECLINE, s.decline.to_owned()),
+                (MSG_ACCEPT, t.msg_accept.to_owned()),
+            ]
+        } else {
+            vec![(MSG_CLOSE, s.close.to_owned())]
+        },
+        timeout: p.timeout_secs.map(Duration::from_secs),
+        kind: DialogKind::Info,
+        ..Default::default()
+    }
+}
+
+/// The native active-links box: Done (default) and "Unlink X" for the first three open
+/// links; ids `1000 + row`.
+pub fn links_fallback(s: &Strings, rows: &[ActiveLink], done: &[bool]) -> DialogView {
+    let t = texts(s.italian);
+    let mut buttons = vec![(LIST_DONE, t.done.to_owned())];
+    let mut lines = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let closed = done.get(i).copied().unwrap_or(false);
+        lines.push(format!(
+            "• {} — {}{}",
+            r.name,
+            way_text(t, r.way, &r.name),
+            if closed {
+                format!(" ({})", t.unlinked)
+            } else {
+                String::new()
+            }
+        ));
+        if !closed && buttons.len() < 4 {
+            buttons.push((
+                FALLBACK_ROW_FIRST + i as u32,
+                fill(t.unlink_aria, &[("name", &r.name)]),
+            ));
+        }
+    }
+    DialogView {
+        title: format!("Hoppy — {}", t.links_title),
+        text: if rows.is_empty() {
+            t.links_none.to_owned()
+        } else {
+            format!("{}\n\n{}", t.links_text, lines.join("\n"))
+        },
+        buttons,
+        kind: DialogKind::Info,
+        ..Default::default()
+    }
+}
+
+/// The native device list: Cancel (default) and the first five devices; ids `1000 + row`.
+pub fn devices_fallback(s: &Strings, rows: &[DeviceRow]) -> DialogView {
+    let t = texts(s.italian);
+    let mut buttons = vec![(LINK_CANCEL, s.cancel.to_owned())];
+    buttons.extend(rows.iter().take(MAX_BUTTONS - 1).enumerate().map(|(i, r)| {
+        (
+            FALLBACK_ROW_FIRST + i as u32,
+            format!("{} · {}", r.name, r.platform),
+        )
+    }));
+    DialogView {
+        title: format!("Hoppy — {}", t.pick_title),
+        text: t.pick_text.to_owned(),
+        buttons,
+        kind: DialogKind::Confirm,
+        ..Default::default()
+    }
+}
+
+/// Native fallback button ids of list rows: `FALLBACK_ROW_FIRST + index`.
+pub const FALLBACK_ROW_FIRST: u32 = 1000;
+
+// ---------------------------------------------------------------- strings
+
+/// The dialogs' own strings (IT/EN like `gui::Strings`; the rest comes from there).
+pub struct Texts {
+    pub files: &'static str,
+    pub offer_title: &'static str,
+    pub offer_timeout: &'static str,
+    pub req_timeout: &'static str,
+    pub compare: &'static str,
+    pub about_text: &'static str,
+    pub version: &'static str,
+    pub author: &'static str,
+    pub project: &'static str,
+    pub done: &'static str,
+    pub trusted_title: &'static str,
+    pub trusted_text: &'static str,
+    pub trusted_detail: &'static str,
+    pub not_verified: &'static str,
+    pub forget_aria: &'static str,
+    pub link_window: &'static str,
+    pub req_title: &'static str,
+    pub req_text: &'static str,
+    pub direction: &'static str,
+    pub way_both: &'static str,
+    pub way_send: &'static str,
+    pub way_recv: &'static str,
+    pub way_both_hint: &'static str,
+    pub way_send_hint: &'static str,
+    pub way_recv_hint: &'static str,
+    pub ai_label: &'static str,
+    pub ai_off: &'static str,
+    pub ai_ask: &'static str,
+    pub ai_auto: &'static str,
+    pub ai_off_hint: &'static str,
+    pub ai_ask_hint: &'static str,
+    pub ai_auto_hint: &'static str,
+    pub ai_auto_warn: &'static str,
+    pub security: &'static str,
+    pub trust_verified: &'static str,
+    pub trust_known: &'static str,
+    pub trust_new: &'static str,
+    pub verify_first: &'static str,
+    pub link_accept: &'static str,
+    pub link_match: &'static str,
+    pub open_title: &'static str,
+    pub open_text: &'static str,
+    pub link_open: &'static str,
+    pub msg_window: &'static str,
+    pub msg_title: &'static str,
+    pub msg_prompt_title: &'static str,
+    pub msg_ask_title: &'static str,
+    pub msg_ask_prompt: &'static str,
+    pub msg_untrusted: &'static str,
+    pub msg_accept: &'static str,
+    pub copy: &'static str,
+    pub copied: &'static str,
+    pub copy_hint: &'static str,
+    pub links_title: &'static str,
+    pub links_text: &'static str,
+    pub links_none: &'static str,
+    pub unlink: &'static str,
+    pub unlink_aria: &'static str,
+    pub unlinked: &'static str,
+    pub restart_now: &'static str,
+    pub not_now: &'static str,
+    pub ok: &'static str,
+    pub pick_title: &'static str,
+    pub pick_text: &'static str,
+    pub pick_aria: &'static str,
+    pub linked_already: &'static str,
+}
+
+pub const IT: Texts = Texts {
+    files: "File",
+    offer_title: "{name} vuole inviarti {n} file",
+    offer_timeout: "Se non rispondi entro {min} minuti, l'invio viene rifiutato.",
+    req_timeout: "Se non rispondi entro {min} minuti, il collegamento viene rifiutato.",
+    compare: "Confronta con lo schermo di {name}: devono esserci le stesse 4 immagini.",
+    about_text: "Invia file ai dispositivi vicini, con un saltello.",
+    version: "Versione",
+    author: "Autore",
+    project: "Progetto",
+    done: "Fatto",
+    trusted_title: "Dispositivi fidati",
+    trusted_text: "Hoppy ricorda questi dispositivi. Se ne dimentichi uno, al prossimo contatto sarà nuovo e potrai verificarlo di nuovo.",
+    trusted_detail: "Chiave {fp}",
+    not_verified: "Non verificato",
+    forget_aria: "Dimentica {name}",
+    link_window: "collegamento",
+    req_title: "{name} vuole collegarsi",
+    req_text: "Finché il collegamento è aperto, i file nelle direzioni indicate arrivano senza chiedere. Si chiude quando vuoi, o quando uno dei due si spegne o si riavvia.",
+    direction: "Direzione",
+    way_both: "In entrambe le direzioni",
+    way_send: "Solo da te a {name}",
+    way_recv: "Solo da {name} a te",
+    way_both_hint: "Tu e {name} potete inviarvi file senza conferma",
+    way_send_hint: "{name} riceve i tuoi file senza conferma",
+    way_recv_hint: "Ricevi i file di {name} senza conferma",
+    ai_label: "Messaggi IA",
+    ai_off: "No (solo file)",
+    ai_ask: "Chiedi ogni volta",
+    ai_auto: "Automatici",
+    ai_off_hint: "Il collegamento porta solo file",
+    ai_ask_hint: "Chi riceve conferma ogni messaggio",
+    ai_auto_hint: "I messaggi arrivano senza chiedere",
+    ai_auto_warn: "⚠ I messaggi IA arriveranno senza chiedere conferma: scegli «Automatici» solo con un tuo dispositivo.",
+    security: "Sicurezza",
+    trust_verified: "✓ Verificato",
+    trust_known: "🔒 Cifrato · già visto, non verificato",
+    trust_new: "🔒 Cifrato · dispositivo nuovo",
+    verify_first: "Consiglio: prima di collegarti verifica {name} confrontando le 4 immagini.",
+    link_accept: "Collega",
+    link_match: "Coincide, collega",
+    open_title: "Collegati a {name}",
+    open_text: "Scegli cosa può passare. Puoi chiudere il collegamento quando vuoi dal menu di Hoppy.",
+    link_open: "Collega",
+    msg_window: "messaggio",
+    msg_title: "Messaggio da {name}",
+    msg_prompt_title: "Prompt da {name}",
+    msg_ask_title: "{name} vuole inviarti un messaggio",
+    msg_ask_prompt: "{name} vuole inviarti un prompt",
+    msg_untrusted: "⚠ Testo arrivato da un altro dispositivo: trattalo come non fidato. Hoppy non lo esegue mai.",
+    msg_accept: "Ricevi",
+    copy: "Copia",
+    copied: "Copiato ✓",
+    copy_hint: "Testo selezionato: premi Ctrl+C (⌘C su Mac) per copiarlo.",
+    links_title: "Collegamenti attivi",
+    links_text: "Finché sono aperti, i file nelle direzioni indicate arrivano senza chiedere.",
+    links_none: "Nessun collegamento attivo.",
+    unlink: "Scollega",
+    unlink_aria: "Scollega {name}",
+    unlinked: "Scollegato",
+    restart_now: "Riavvia ora",
+    not_now: "Non ora",
+    ok: "OK",
+    pick_title: "Collega a un dispositivo",
+    pick_text: "Scegli il dispositivo: poi decidi cosa può passare. Anche sull'altro dispositivo verrà chiesto il permesso.",
+    pick_aria: "Collega a {name}",
+    linked_already: "già collegato",
+};
+
+pub const EN: Texts = Texts {
+    files: "Files",
+    offer_title: "{name} wants to send you {n} file(s)",
+    offer_timeout: "If you don't answer within {min} minutes, the transfer is declined.",
+    req_timeout: "If you don't answer within {min} minutes, the link is declined.",
+    compare: "Compare with {name}'s screen: it must show the same 4 pictures.",
+    about_text: "Send files to nearby devices, with a hop.",
+    version: "Version",
+    author: "Author",
+    project: "Project",
+    done: "Done",
+    trusted_title: "Trusted devices",
+    trusted_text: "Hoppy remembers these devices. Forget one and it will be new next time, so you can verify it again.",
+    trusted_detail: "Key {fp}",
+    not_verified: "Not verified",
+    forget_aria: "Forget {name}",
+    link_window: "link",
+    req_title: "{name} wants to link",
+    req_text: "While the link is open, files in the directions below arrive without asking. It ends when you close it, or when either device shuts down or restarts.",
+    direction: "Direction",
+    way_both: "Both ways",
+    way_send: "Only from you to {name}",
+    way_recv: "Only from {name} to you",
+    way_both_hint: "You and {name} can send each other files without asking",
+    way_send_hint: "{name} receives your files without asking",
+    way_recv_hint: "You receive {name}'s files without asking",
+    ai_label: "AI messages",
+    ai_off: "Off (files only)",
+    ai_ask: "Ask each time",
+    ai_auto: "Automatic",
+    ai_off_hint: "The link carries files only",
+    ai_ask_hint: "The receiver confirms each message",
+    ai_auto_hint: "Messages arrive without asking",
+    ai_auto_warn: "⚠ AI messages will arrive without asking: choose “Automatic” only with a device of yours.",
+    security: "Security",
+    trust_verified: "✓ Verified",
+    trust_known: "🔒 Encrypted · seen before, not verified",
+    trust_new: "🔒 Encrypted · new device",
+    verify_first: "Tip: before linking, verify {name} by comparing the 4 pictures.",
+    link_accept: "Link",
+    link_match: "They match, link",
+    open_title: "Link with {name}",
+    open_text: "Choose what may pass. You can close the link at any time from Hoppy's menu.",
+    link_open: "Link",
+    msg_window: "message",
+    msg_title: "Message from {name}",
+    msg_prompt_title: "Prompt from {name}",
+    msg_ask_title: "{name} wants to send you a message",
+    msg_ask_prompt: "{name} wants to send you a prompt",
+    msg_untrusted: "⚠ Text from another device: treat it as untrusted. Hoppy never runs it.",
+    msg_accept: "Receive",
+    copy: "Copy",
+    copied: "Copied ✓",
+    copy_hint: "Text selected: press Ctrl+C (⌘C on a Mac) to copy it.",
+    links_title: "Active links",
+    links_text: "While they are open, files in the directions shown arrive without asking.",
+    links_none: "No active links.",
+    unlink: "Unlink",
+    unlink_aria: "Unlink {name}",
+    unlinked: "Unlinked",
+    restart_now: "Restart now",
+    not_now: "Not now",
+    ok: "OK",
+    pick_title: "Link to a device",
+    pick_text: "Choose the device, then what may pass. The other device will be asked too.",
+    pick_aria: "Link to {name}",
+    linked_already: "already linked",
+};
+
+pub fn texts(italian: bool) -> &'static Texts {
+    if italian { &IT } else { &EN }
+}
+
+// ---------------------------------------------------------------- samples
+
+/// Every dialog with made-up data, for the smoke test and `tools/sendui_audit.py`.
+pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
+    let code = |italian| {
+        let c = CodeView::new(&hoppy_core::Sas::from_value(0x05_1234), italian);
+        Some(emoji_of(&c))
+    };
+    let t = texts(s.italian);
+    let sec = |trust| fill(s.sec_code, &[("state", trust), ("name", "Pixel di Marco")]);
+    let files: Vec<String> = ["foto-mare.jpg", "video-compleanno.mp4", "note.txt"]
+        .iter()
+        .map(|f| (*f).to_owned())
+        .collect();
+    vec![
+        (
+            "offer",
+            Page::Offer(OfferPage {
+                name: "Pixel di Marco".into(),
+                platform: "Android".into(),
+                count: 8,
+                size: "24.1 MB".into(),
+                files: files.clone(),
+                security: Security::Encrypted,
+                note: sec(s.sec_new),
+                code: code(s.italian),
+                timeout_secs: gui::ASK_TIMEOUT.as_secs(),
+            }),
+        ),
+        (
+            "offer_plain",
+            Page::Offer(OfferPage {
+                name: "PC-Ufficio".into(),
+                platform: "Windows".into(),
+                count: 1,
+                size: "1.2 MB".into(),
+                files: vec!["relazione.pdf".into()],
+                security: Security::Plain,
+                note: fill(s.sec_plain, &[("name", "PC-Ufficio")]),
+                code: None,
+                timeout_secs: gui::ASK_TIMEOUT.as_secs(),
+            }),
+        ),
+        (
+            "key_warning",
+            Page::Dialog((&gui::key_changed_dialog(s, "MacBook Air")).into()),
+        ),
+        (
+            "forget",
+            Page::Dialog((&gui::forget_dialog(s, "MacBook Air")).into()),
+        ),
+        (
+            "error",
+            Page::Dialog(DialogPage {
+                kind: DialogKind::Error,
+                title: "Hoppy".into(),
+                text: s.too_many_files.into(),
+                note: String::new(),
+                code: None,
+                buttons: vec![(BTN_CLOSE, t.ok.into())],
+                timeout_secs: None,
+                copy: None,
+            }),
+        ),
+        (
+            "about",
+            Page::About(AboutPage {
+                version: "0.9.0".into(),
+                dev: false,
+            }),
+        ),
+        (
+            "trusted",
+            Page::Trusted {
+                rows: vec![
+                    TrustedRow {
+                        name: "Pixel di Marco".into(),
+                        fp: "ABCD EFGH".into(),
+                        verified: true,
+                    },
+                    TrustedRow {
+                        name: "MacBook Air".into(),
+                        fp: "K3M9 QX2P".into(),
+                        verified: false,
+                    },
+                ],
+            },
+        ),
+        (
+            "link_request",
+            Page::LinkRequest(LinkRequest {
+                name: "PC-Studio".into(),
+                platform: "Windows".into(),
+                way: LinkWay::Both,
+                ai: AiMode::Ask,
+                trust: LinkTrust::Known,
+                name_clash: false,
+                code: code(s.italian),
+                timeout_secs: gui::ASK_TIMEOUT.as_secs(),
+            }),
+        ),
+        (
+            "link_open",
+            Page::LinkOpen(LinkOpen {
+                name: "PC-Studio".into(),
+                platform: "Windows".into(),
+                trust: LinkTrust::New,
+                way: LinkWay::Both,
+                ai: AiMode::Ask,
+            }),
+        ),
+        (
+            "message",
+            Page::Message(MessagePage::new(
+                "PC-Studio",
+                MessageKind::Prompt,
+                "Continua dal punto 3 del piano:\n  - aggiorna i test\n  - poi esegui `python3 tools/dev.py check`",
+                false,
+            )),
+        ),
+        (
+            "links",
+            Page::Links {
+                rows: vec![
+                    ActiveLink::new("PC-Studio", LinkWay::Both, AiMode::Ask),
+                    ActiveLink::new("Pixel di Marco", LinkWay::RecvOnly, AiMode::Off),
+                ],
+            },
+        ),
+        (
+            "pick_device",
+            Page::Devices {
+                rows: vec![
+                    DeviceRow {
+                        name: "PC-Studio".into(),
+                        platform: "Windows".into(),
+                        verified: true,
+                        linked: true,
+                    },
+                    DeviceRow {
+                        name: "MacBook Air".into(),
+                        platform: "macOS".into(),
+                        verified: false,
+                        linked: false,
+                    },
+                ],
+            },
+        ),
+        (
+            "claude_manual",
+            Page::Dialog(gui::claude_setup_page(
+                s,
+                &crate::claude_setup::Setup::NoClaude {
+                    command: "claude mcp add --scope user hoppy -- \"C:\\Program Files\\Hoppy\\hoppy.exe\" mcp".into(),
+                },
+            )),
+        ),
+    ]
+}
+
+/// [`sample_pages`] as they look (armed: the audit checks the enabled buttons).
+pub fn sample_views(s: &Strings) -> Vec<(&'static str, View)> {
+    sample_pages(s)
+        .into_iter()
+        .map(|(name, page)| {
+            let mut f = DialogFlow::new(page);
+            f.arm();
+            (name, f.view(s))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::{EN, IT};
+    use crate::sendui::parse_action;
+    use hoppy_core::protocol::FileEntry;
+    use hoppy_core::{PeerKey, Sas};
+
+    fn session(trust: Option<TrustState>, encrypted: bool) -> SessionInfo {
+        SessionInfo {
+            encrypted,
+            trust,
+            sas: encrypted.then(|| Sas::from_value(0x05_1234)),
+            peer: Some(PeerKey {
+                id: "id-1".into(),
+                name: "Pixel".into(),
+                platform: "android".into(),
+                fingerprint: "ABCDEFGHIJKL".into(),
+            }),
+            name_matches_known: false,
+        }
+    }
+
+    fn offer(n: usize) -> Offer {
+        let mut files = Vec::new();
+        for i in 0..n {
+            files.push(FileEntry {
+                name: format!("f{i}\u{202E}gpj.exe"),
+                size: 1000,
+            });
+        }
+        serde_json::from_value(serde_json::json!({
+            "sender": {"id": "x", "name": "Pixel\u{202E}8", "platform": "android"},
+            "files": files,
+        }))
+        .unwrap()
+    }
+
+    fn choose(i: u32) -> Action {
+        Action::Choose { i }
+    }
+
+    #[test]
+    fn offer_declines_by_default_and_arms_accept() {
+        let page = OfferPage::new(
+            &EN,
+            &offer(8),
+            &session(Some(TrustState::New), true),
+            gui::ASK_TIMEOUT,
+        );
+        assert_eq!(page.name, "Pixel8", "bidi controls removed");
+        assert_eq!(page.files.len(), OFFER_FILES_SHOWN);
+        assert!(page.files.iter().all(|f| !f.contains('\u{202E}')));
+        let mut f = DialogFlow::new(Page::Offer(page));
+        assert!(f.needs_arming());
+        let v = f.view(&EN);
+        assert_eq!(v.screen, Screen::Offer);
+        assert_eq!(v.focus, "btn:choose:1", "Decline has the focus");
+        assert_eq!(v.items.len(), OFFER_FILES_SHOWN + 1, "… and 3 more");
+        assert_eq!(v.code.as_ref().unwrap().state, PanelState::Show);
+        let ids: Vec<_> = v
+            .buttons
+            .iter()
+            .map(|b| (b.i, b.disabled, b.primary))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (Some(BTN_DECLINE), false, false),
+                (Some(BTN_ACCEPT), true, false),
+                (Some(BTN_MATCH), true, true)
+            ]
+        );
+        // Not armed: accepting is ignored; declining works at once.
+        assert!(f.action(choose(BTN_ACCEPT), &EN).is_empty());
+        assert!(f.action(choose(BTN_MATCH), &EN).is_empty());
+        assert!(f.action(choose(99), &EN).is_empty(), "not a shown button");
+        f.arm();
+        assert!(f.view(&EN).buttons.iter().all(|b| !b.disabled));
+        assert_eq!(
+            f.action(choose(BTN_MATCH), &EN),
+            [Step::Finish(Some(Reply::Choice { id: BTN_MATCH }))]
+        );
+        let mut g = DialogFlow::new(Page::Offer(OfferPage::new(
+            &IT,
+            &offer(1),
+            &session(None, false),
+            gui::ASK_TIMEOUT,
+        )));
+        assert_eq!(
+            g.action(choose(BTN_DECLINE), &IT),
+            [Step::Finish(Some(Reply::Choice { id: BTN_DECLINE }))]
+        );
+        for a in [Action::Escape, Action::Cancel, Action::Close] {
+            assert_eq!(g.action(a, &IT), [Step::Finish(None)], "= declined");
+        }
+        let v = g.view(&IT);
+        assert_eq!(v.tone, Tone::Warn, "not encrypted");
+        assert!(v.code.is_none());
+        assert_eq!(v.buttons.len(), 2);
+        assert!(v.buttons[1].primary);
+        assert_eq!(g.page().timeout(), Some(gui::ASK_TIMEOUT));
+        assert!(g.page().unrequested());
+    }
+
+    #[test]
+    fn page_json_carries_no_address() {
+        let page = Page::Offer(OfferPage::new(
+            &EN,
+            &offer(2),
+            &session(Some(TrustState::Known), true),
+            gui::ASK_TIMEOUT,
+        ));
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(!json.contains("192.") && !json.contains("47471"), "{json}");
+        let back: Page = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, page);
+        let view = serde_json::to_string(&DialogFlow::new(page).view(&EN)).unwrap();
+        assert!(!view.contains("192."), "{view}");
+    }
+
+    #[test]
+    fn dialog_views_keep_ids_and_safe_focus() {
+        let kc = gui::key_changed_dialog(&EN, "Pixel");
+        let mut f = DialogFlow::new(Page::Dialog((&kc).into()));
+        let v = f.view(&EN);
+        assert_eq!((v.screen, v.tone), (Screen::Dialog, Tone::Error));
+        assert!(
+            !v.buttons.iter().any(|b| b.primary),
+            "forget is never suggested"
+        );
+        assert_eq!(v.focus, "btn:choose:4", "Close first");
+        assert!(!v.title.starts_with("Hoppy — "));
+        assert_eq!(
+            f.action(choose(gui::BTN_FORGET), &EN),
+            [Step::Finish(Some(Reply::Choice {
+                id: gui::BTN_FORGET
+            }))]
+        );
+        assert!(f.page().unrequested(), "the warning arrives by itself");
+        let about = DialogFlow::new(Page::About(AboutPage {
+            version: "1.0.0".into(),
+            dev: true,
+        }));
+        let v = about.view(&IT);
+        assert!(!v.buttons.iter().any(|b| b.i == Some(BTN_CHECK_UPDATES)));
+        assert!(v.facts.iter().any(|f| f.value == gui::AUTHOR));
+        assert_eq!(v.buttons.iter().filter(|b| b.primary).count(), 1);
+        assert!(!about.page().unrequested());
+    }
+
+    #[test]
+    fn link_request_and_open() {
+        let mut f = DialogFlow::new(Page::LinkRequest(LinkRequest::new(
+            &DeviceInfo {
+                id: "x".into(),
+                name: "PC".into(),
+                platform: "windows".into(),
+            },
+            LinkWay::from_peer_open("send").unwrap(),
+            AiMode::from_wire("auto").unwrap(),
+            &session(Some(TrustState::New), true),
+        )));
+        let v = f.view(&EN);
+        assert_eq!(v.facts[0].value, "Only from PC to you", "seen from here");
+        assert_eq!(v.tone, Tone::Warn, "automatic AI messages");
+        assert!(v.note.contains("verify PC"));
+        assert!(v.code.is_some());
+        assert_eq!(v.focus, "btn:choose:101");
+        assert!(f.action(choose(LINK_ACCEPT), &EN).is_empty(), "not armed");
+        f.arm();
+        assert_eq!(
+            f.action(choose(LINK_MATCH), &EN),
+            [Step::Finish(Some(Reply::Choice { id: LINK_MATCH }))]
+        );
+
+        let mut o = DialogFlow::new(Page::LinkOpen(LinkOpen::new(
+            &DeviceInfo {
+                id: "x".into(),
+                name: "Pixel".into(),
+                platform: "android".into(),
+            },
+            Some(TrustState::Verified),
+        )));
+        let v = o.view(&IT);
+        assert_eq!(v.groups.len(), 2);
+        assert!(
+            v.groups[0].options[0].on && v.groups[1].options[1].on,
+            "defaults"
+        );
+        assert!(v.note.is_empty(), "verified: no tip");
+        assert!(o.action(Action::Opt { g: 0, v: 9 }, &IT).is_empty());
+        assert!(o.action(Action::Opt { g: 7, v: 0 }, &IT).is_empty());
+        o.action(Action::Opt { g: 0, v: 2 }, &IT);
+        o.action(Action::Opt { g: 1, v: 2 }, &IT);
+        assert_eq!(o.view(&IT).tone, Tone::Warn);
+        assert_eq!(
+            o.action(choose(LINK_OPEN), &IT),
+            [Step::Finish(Some(Reply::Link {
+                way: LinkWay::RecvOnly,
+                ai: AiMode::Auto
+            }))]
+        );
+        assert_eq!(LinkWay::RecvOnly.wire(), "recv");
+        let mut c = DialogFlow::new(o.page().clone());
+        assert_eq!(c.action(choose(LINK_CANCEL), &IT), [Step::Finish(None)]);
+    }
+
+    #[test]
+    fn messages_are_cleaned_and_copyable() {
+        let p = MessagePage::new(
+            "PC",
+            MessageKind::Text,
+            "riga 1\u{202E}\n\tindentata\u{0007}\n",
+            false,
+        );
+        assert_eq!(p.text, "riga 1\n    indentata");
+        let mut f = DialogFlow::new(Page::Message(p));
+        assert!(f.page().unrequested());
+        let v = f.view(&EN);
+        assert_eq!(v.focus, "msg:copy");
+        assert!(!v.message.as_ref().unwrap().copied);
+        f.action(Action::Copy, &EN);
+        assert!(f.view(&EN).message.unwrap().copied);
+        assert_eq!(
+            f.action(choose(MSG_CLOSE), &EN),
+            [Step::Finish(Some(Reply::Choice { id: MSG_CLOSE }))]
+        );
+        let mut ask = DialogFlow::new(Page::Message(MessagePage::new(
+            "PC",
+            MessageKind::Prompt,
+            "x",
+            true,
+        )));
+        assert!(ask.action(choose(MSG_ACCEPT), &EN).is_empty(), "not armed");
+        assert_eq!(ask.view(&EN).focus, "btn:choose:111");
+        assert_eq!(ask.page().timeout(), Some(gui::ASK_TIMEOUT));
+    }
+
+    #[test]
+    fn lists_emit_rows() {
+        let mut f = DialogFlow::new(Page::Links {
+            rows: vec![
+                ActiveLink::new("A", LinkWay::Both, AiMode::Off),
+                ActiveLink::new("B", LinkWay::SendOnly, AiMode::Ask),
+            ],
+        });
+        assert_eq!(f.view(&EN).focus, "row:0");
+        assert_eq!(
+            f.action(Action::Row { i: 0 }, &EN),
+            [Step::Emit(Reply::Row { i: 0 })]
+        );
+        assert!(f.action(Action::Row { i: 0 }, &EN).is_empty(), "once");
+        assert!(f.action(Action::Row { i: 5 }, &EN).is_empty());
+        let v = f.view(&EN);
+        assert!(v.rows[0].done && !v.rows[1].done);
+        assert_eq!(v.focus, "row:1");
+        assert_eq!(f.action(choose(LIST_DONE), &EN), [Step::Finish(None)]);
+        let mut t = DialogFlow::new(Page::Trusted {
+            rows: vec![TrustedRow {
+                name: "A".into(),
+                fp: "ABCD".into(),
+                verified: false,
+            }],
+        });
+        assert_eq!(
+            t.action(Action::Row { i: 0 }, &EN),
+            [Step::Finish(Some(Reply::Row { i: 0 }))]
+        );
+        let none = DialogFlow::new(Page::Links { rows: vec![] }).view(&EN);
+        assert_eq!(none.text, texts(false).links_none);
+    }
+
+    #[test]
+    fn new_ipc_messages_are_validated() {
+        assert_eq!(parse_action(r#"{"t":"choose","i":2}"#), Some(choose(2)));
+        assert_eq!(
+            parse_action(r#"{"t":"opt","g":1,"v":0}"#),
+            Some(Action::Opt { g: 1, v: 0 })
+        );
+        assert_eq!(
+            parse_action(r#"{"t":"row","i":0}"#),
+            Some(Action::Row { i: 0 })
+        );
+        assert_eq!(parse_action(r#"{"t":"copy"}"#), Some(Action::Copy));
+        for bad in [
+            r#"{"t":"choose"}"#,
+            r#"{"t":"choose","i":-1}"#,
+            r#"{"t":"opt","g":1}"#,
+            r#"{"t":"opt","g":1,"v":0,"x":1}"#,
+            r#"{"t":"row","i":"1"}"#,
+            r#"{"t":"copy","text":"x"}"#,
+        ] {
+            assert_eq!(parse_action(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn requests_are_checked() {
+        let mut p = DialogPage::from(&gui::forget_dialog(&EN, "x"));
+        assert!(Page::Dialog(p.clone()).valid());
+        p.buttons.clear();
+        assert!(!Page::Dialog(p.clone()).valid());
+        p.buttons = vec![(0, "x".into())];
+        assert!(!Page::Dialog(p).valid());
+        let rows = vec![ActiveLink::new("A", LinkWay::Both, AiMode::Off); MAX_ROWS + 1];
+        assert!(!Page::Links { rows }.valid());
+        assert_eq!(
+            serde_json::from_str::<Page>(r#"{"page":"nope"}"#).ok(),
+            None
+        );
+    }
+
+    #[test]
+    fn fallbacks_keep_the_safe_default_first() {
+        for s in [&IT, &EN] {
+            for (name, page) in sample_pages(s) {
+                let view = match &page {
+                    Page::LinkRequest(p) => link_request_fallback(s, p),
+                    Page::LinkOpen(p) => link_open_fallback(s, p),
+                    Page::Message(p) => message_fallback(s, p),
+                    Page::Links { rows } => links_fallback(s, rows, &[]),
+                    Page::Devices { rows } => devices_fallback(s, rows),
+                    _ => continue,
+                };
+                assert!(
+                    matches!(
+                        view.default_id(),
+                        LINK_DECLINE | LINK_CANCEL | MSG_CLOSE | MSG_DECLINE | LIST_DONE
+                    ),
+                    "{name}"
+                );
+                if let Page::LinkRequest(_) = page {
+                    let code = view.code.unwrap();
+                    assert!(code.emoji.iter().all(|e| *e != "?"), "{name}");
+                    assert!(code.names.iter().all(|e| *e != "?"), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn device_list_picks_a_row_or_cancels() {
+        let s = &IT;
+        let rows = vec![
+            DeviceRow {
+                name: "PC".into(),
+                platform: "Windows".into(),
+                verified: false,
+                linked: false,
+            };
+            2
+        ];
+        let page = Page::Devices { rows: rows.clone() };
+        assert!(!page.unrequested() && page.timeout().is_none() && page.valid());
+        let mut f = DialogFlow::new(page.clone());
+        let v = f.view(s);
+        assert_eq!(v.rows.len(), 2);
+        assert_eq!(v.focus, "row:0");
+        assert_eq!(v.buttons.len(), 1, "Cancel only");
+        assert!(f.action(Action::Row { i: 5 }, s).is_empty());
+        assert_eq!(
+            f.action(Action::Row { i: 1 }, s),
+            [Step::Finish(Some(Reply::Row { i: 1 }))]
+        );
+        let mut f = DialogFlow::new(page);
+        let cancel = f.view(s).buttons[0].i.unwrap();
+        assert_eq!(
+            f.action(Action::Choose { i: cancel }, s),
+            [Step::Finish(None)]
+        );
+        let native = devices_fallback(s, &rows);
+        assert_eq!(native.default_id(), LINK_CANCEL);
+        assert_eq!(native.buttons[2].0, FALLBACK_ROW_FIRST + 1);
+    }
+
+    #[test]
+    fn dialog_copy_box() {
+        let s = &EN;
+        let page = Page::Dialog(DialogPage {
+            kind: DialogKind::Info,
+            title: "Hoppy".into(),
+            text: "Paste this".into(),
+            note: String::new(),
+            code: None,
+            buttons: vec![(BTN_CLOSE, "OK".into())],
+            timeout_secs: None,
+            copy: Some("claude mcp add".into()),
+        });
+        assert!(page.copies() && page.valid());
+        let mut f = DialogFlow::new(page);
+        assert_eq!(f.view(s).message.unwrap().text, "claude mcp add");
+        f.action(Action::Copy, s);
+        assert!(f.view(s).message.unwrap().copied);
+        // Old requests without the field still parse.
+        let old = r#"{"page":"dialog","kind":"info","title":"t","text":"x","note":"","code":null,"buttons":[[4,"OK"]],"timeout_secs":null}"#;
+        assert!(!serde_json::from_str::<Page>(old).unwrap().copies());
+    }
+}

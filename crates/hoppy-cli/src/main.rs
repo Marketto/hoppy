@@ -15,14 +15,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use hoppy::{
-    DialogGuard, bind_receiver, config, default_receive_dir, diag, display_file_name, display_name,
-    display_platform, firewall, human, parse_direct, parse_seeds, platform, receive_forever,
-    start_discovery, start_discovery_on,
+    DialogGuard, bind_receiver, config, control, default_receive_dir, diag, display_file_name,
+    display_name, display_platform, firewall, human, parse_direct, parse_seeds, platform,
+    receive_forever, start_discovery, start_discovery_links,
 };
 use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
+use hoppy_core::sanitize::display_text;
 use hoppy_core::{
-    Discovery, Error, Local, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
-    SessionInfo, TrustState, Warning, send_to_peer, send_via_callback,
+    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, Links, Local, Message, Offer, Peer,
+    PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TrustState, Warning, send_to_peer,
+    send_via_callback,
 };
 
 /// `--help` epilogue: the terms the desktop app asks to accept (docs/legal/README.md).
@@ -74,6 +76,87 @@ enum TrustAction {
     },
 }
 
+/// Link directions, from this device (spec §8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DirArg {
+    /// Files both ways.
+    Both,
+    /// Only this device sends.
+    Send,
+    /// Only the other device sends.
+    Recv,
+}
+
+/// Messages on a link (spec §8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AiArg {
+    /// No messages (and no AI use of the link).
+    Off,
+    /// Each message confirmed by the receiving user.
+    Ask,
+    /// Messages delivered without asking.
+    Auto,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum LinkAction {
+    /// Ask a device to open a link (you are asked here, then the other device's user).
+    Open {
+        /// Device name or id (`hoppy link devices`).
+        device: String,
+        #[arg(long, value_enum, default_value_t = DirArg::Both)]
+        dir: DirArg,
+        #[arg(long, value_enum, default_value_t = AiArg::Ask)]
+        ai: AiArg,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open links.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a link (link id or device).
+    Close {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Devices the running Hoppy sees, with their link support.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+enum MsgAction {
+    /// Send a text message (on the link with that device, if any; else the other user is
+    /// asked).
+    Send {
+        /// Link id or device name/id.
+        target: String,
+        /// The text; `-` reads it from standard input.
+        text: String,
+        /// Mark it as a prompt for an AI session on the other device.
+        #[arg(long)]
+        prompt: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print received messages (kept in memory by the running Hoppy).
+    Recv {
+        /// Wait up to this many seconds for a message (max 300).
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
+        /// Only messages after this number (default: all those kept).
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Send files, picking the destination from nearby devices.
@@ -92,6 +175,10 @@ enum Command {
         /// (callback, as used when its firewall blocks incoming connections).
         #[arg(long)]
         no_direct: bool,
+        /// Send on an open link (link id or device), through the running Hoppy: no question
+        /// on the other side when the link allows it (`hoppy link list`).
+        #[arg(long, conflicts_with_all = ["to", "no_direct", "pause"])]
+        link: Option<String>,
     },
     /// Receive files and stay visible to nearby devices.
     Receive {
@@ -106,6 +193,34 @@ enum Command {
         /// Discovery UDP port (tests only; other devices look on 47470).
         #[arg(long, default_value_t = DISCOVERY_PORT, hide = true)]
         udp_port: u16,
+        /// Tests only (needs HOPPY_TEST=1): accept every link opening (spec §8) without asking.
+        #[arg(long, hide = true)]
+        accept_links: bool,
+        /// Tests only (needs HOPPY_TEST=1): accept every message that would ask (spec §8).
+        #[arg(long, hide = true)]
+        accept_messages: bool,
+        /// Tests only (needs HOPPY_TEST=1): allow every link that `hoppy link open` / `hoppy mcp` asks to open
+        /// from this device, without the local question (ADR 0012 point 3).
+        #[arg(long, hide = true)]
+        accept_control_links: bool,
+    },
+    /// Links with other devices (files without asking, messages), through the running Hoppy
+    /// (tray or `hoppy receive`).
+    Link {
+        #[command(subcommand)]
+        action: LinkAction,
+    },
+    /// Text messages to and from other devices, through the running Hoppy.
+    Msg {
+        #[command(subcommand)]
+        action: MsgAction,
+    },
+    /// MCP server on stdin/stdout for Claude Code and other AI clients (needs the running
+    /// Hoppy). `--install` adds it to Claude Code for this user.
+    Mcp {
+        /// Run `claude mcp add --scope user hoppy -- <this hoppy> mcp` and exit.
+        #[arg(long)]
+        install: bool,
     },
     /// Devices this one remembers (encryption keys): list, forget, verify.
     Trust {
@@ -238,6 +353,18 @@ fn run(cli: Cli) -> Result<()> {
             state,
             restart_explorer,
         } => return cmd_classic_menu(state, restart_explorer),
+        Command::Link { action } => return cmd_link(action),
+        Command::Msg { action } => return cmd_msg(action),
+        Command::Mcp { install: true } => {
+            println!("{}", hoppy::claude_setup::register_with_claude_code()?);
+            return Ok(());
+        }
+        Command::Mcp { install: false } => return Ok(hoppy::mcp::serve_stdio()?),
+        Command::Send {
+            files,
+            link: Some(link),
+            ..
+        } => return cmd_send_on_link(files, &link),
         _ => {}
     }
     let identity = config::load_or_create()?;
@@ -269,7 +396,19 @@ fn run(cli: Cli) -> Result<()> {
             yes,
             port,
             udp_port,
-        } => cmd_receive(&loaded_local(&identity)?, &seeds, dir, yes, port, udp_port),
+            accept_links,
+            accept_messages,
+            accept_control_links,
+        } => {
+            test_only_flags(accept_links || accept_messages || accept_control_links)?;
+            let auto = AutoAnswers {
+                yes,
+                links: accept_links,
+                messages: accept_messages,
+                control_links: accept_control_links,
+            };
+            cmd_receive(&loaded_local(&identity)?, &seeds, dir, auto, port, udp_port)
+        }
         Command::Trust { action } => cmd_trust(&loaded_local(&identity)?, action),
         Command::Peers { wait } => {
             let discovery = start_discovery(&me, 0, &seeds)?;
@@ -313,10 +452,32 @@ fn run(cli: Cli) -> Result<()> {
             cmd_legal(&identity);
             Ok(())
         }
-        Command::Firewall { .. } | Command::Log { .. } | Command::ClassicMenu { .. } => {
+        Command::Firewall { .. }
+        | Command::Log { .. }
+        | Command::ClassicMenu { .. }
+        | Command::Link { .. }
+        | Command::Msg { .. }
+        | Command::Mcp { .. } => {
             unreachable!("handled above")
         }
     }
+}
+
+/// `HOPPY_TEST=1`: the hidden consent bypasses of `hoppy receive` are honoured.
+fn test_mode() -> bool {
+    std::env::var("HOPPY_TEST").is_ok_and(|v| v == "1")
+}
+
+/// The hidden `--accept-links`, `--accept-messages` and `--accept-control-links` skip the
+/// user's consent (invariant 3): tests only, refused unless `HOPPY_TEST=1`.
+fn test_only_flags(used: bool) -> Result<()> {
+    if used && !test_mode() {
+        bail!(
+            "--accept-links, --accept-messages and --accept-control-links are for automated \
+             tests only (they need HOPPY_TEST=1): without them Hoppy asks you, as it should"
+        );
+    }
+    Ok(())
 }
 
 /// `config::local` plus a printed warning if the trust store had to be set aside.
@@ -640,21 +801,253 @@ fn pick_peer(discovery: &Discovery, wanted: Option<&str>, wait: Duration) -> Res
     }
 }
 
+/// Prints a control reply: as JSON (`--json`), or through `human`.
+fn print_reply(reply: &serde_json::Value, json: bool, human: impl FnOnce(&serde_json::Value)) {
+    if json {
+        println!("{reply}");
+    } else {
+        human(reply);
+    }
+}
+
+fn link_human(l: &serde_json::Value) -> String {
+    let dir = match l["dir"].as_str() {
+        Some("send") => "this device only sends",
+        Some("recv") => "this device only receives",
+        _ => "both ways",
+    };
+    format!(
+        "{}  {}  ({dir}, messages: {})",
+        l["id"].as_str().unwrap_or(""),
+        display_name(l["device_name"].as_str().unwrap_or("")),
+        l["ai"].as_str().unwrap_or("?")
+    )
+}
+
+/// The control-channel request of a `hoppy link …` command (pure: tested).
+fn link_request(action: &LinkAction) -> serde_json::Value {
+    use serde_json::json;
+    match action {
+        LinkAction::Open {
+            device, dir, ai, ..
+        } => {
+            let dir = match dir {
+                DirArg::Both => LinkDir::Both,
+                DirArg::Send => LinkDir::SendOnly,
+                DirArg::Recv => LinkDir::RecvOnly,
+            };
+            let ai = match ai {
+                AiArg::Off => LinkAi::Off,
+                AiArg::Ask => LinkAi::Ask,
+                AiArg::Auto => LinkAi::Auto,
+            };
+            json!({"cmd": "link_open", "device": device, "dir": dir.as_str(),
+                   "ai": ai.as_str(), "requested_by": "cli"})
+        }
+        LinkAction::List { .. } => json!({"cmd": "links"}),
+        LinkAction::Close { target, .. } => json!({"cmd": "link_close", "id": target}),
+        LinkAction::Devices { .. } => json!({"cmd": "devices"}),
+    }
+}
+
+/// `hoppy link …`, through the running receiver.
+fn cmd_link(action: LinkAction) -> Result<()> {
+    let client = control::Client::connect()?;
+    if let LinkAction::Open { device, .. } = &action {
+        eprintln!("Asking to open a link with {device}: answer on this device, then on {device}…");
+    }
+    let reply = client.request(link_request(&action))?;
+    match action {
+        LinkAction::Open { json, .. } => print_reply(&reply, json, |r| {
+            println!("🔗 Link open: {}", link_human(&r["link"]));
+            if let Some(code) = r["code"].as_str() {
+                println!("   code {code}");
+            }
+        }),
+        LinkAction::List { json } => print_reply(&reply, json, |r| {
+            let links = r["links"].as_array().cloned().unwrap_or_default();
+            if links.is_empty() {
+                println!("No open links.");
+            }
+            for l in &links {
+                println!("{}", link_human(l));
+            }
+        }),
+        LinkAction::Close { json, .. } => print_reply(&reply, json, |r| {
+            println!(
+                "Link with {} closed{}",
+                display_name(r["device_name"].as_str().unwrap_or("")),
+                if r["peer_told"].as_bool() == Some(true) {
+                    "."
+                } else {
+                    " here (the other device could not be told: it ends it within 60 s)."
+                }
+            );
+        }),
+        LinkAction::Devices { json } => print_reply(&reply, json, |r| {
+            let list = r["devices"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("No devices found. Is Hoppy open on the other device?");
+            }
+            for d in &list {
+                println!(
+                    "{:<24} {:<8} {:<9} {:<8} {}{}",
+                    display_name(d["name"].as_str().unwrap_or("")),
+                    display_platform(d["platform"].as_str().unwrap_or("")),
+                    d["trust"].as_str().unwrap_or(""),
+                    if d["links"].as_bool() == Some(true) {
+                        "links"
+                    } else {
+                        "-"
+                    },
+                    d["id"].as_str().unwrap_or(""),
+                    d["link_id"]
+                        .as_str()
+                        .map(|l| format!("  🔗 {l}"))
+                        .unwrap_or_default()
+                );
+            }
+        }),
+    }
+    Ok(())
+}
+
+/// `hoppy msg …`, through the running receiver.
+fn cmd_msg(action: MsgAction) -> Result<()> {
+    use serde_json::json;
+    let client = control::Client::connect()?;
+    match action {
+        MsgAction::Send {
+            target,
+            text,
+            prompt,
+            json,
+        } => {
+            let text = if text == "-" {
+                let mut buf = String::new();
+                io::Read::read_to_string(&mut io::stdin().lock(), &mut buf)?;
+                buf.strip_suffix('\n').map(str::to_owned).unwrap_or(buf)
+            } else {
+                text
+            };
+            let kind = if prompt { "prompt" } else { "text" };
+            let reply = client.request(json!({"cmd": "send_message", "to": target,
+                "text": text, "kind": kind, "requested_by": "cli"}))?;
+            print_reply(&reply, json, |r| {
+                println!(
+                    "✓ Delivered to {}{}",
+                    display_name(r["device_name"].as_str().unwrap_or("")),
+                    if r["via"] == "link" {
+                        " (on the link)"
+                    } else {
+                        ""
+                    }
+                );
+            });
+        }
+        MsgAction::Recv { wait, after, json } => {
+            let wait_ms = wait.min(control::MAX_WAIT_MS / 1000) * 1000;
+            let reply =
+                client.request(json!({"cmd": "inbox", "after": after, "wait_ms": wait_ms}))?;
+            print_reply(&reply, json, |r| {
+                let list = r["messages"].as_array().cloned().unwrap_or_default();
+                if list.is_empty() {
+                    eprintln!("No messages.");
+                }
+                for m in &list {
+                    println!(
+                        "#{} {} from {}{}:\n{}",
+                        m["seq"],
+                        m["kind"].as_str().unwrap_or("text"),
+                        display_name(m["from_name"].as_str().unwrap_or("")),
+                        m["link_id"]
+                            .as_str()
+                            .map(|l| format!(" (link {l})"))
+                            .unwrap_or_default(),
+                        hoppy::mcp::clean_text(m["text"].as_str().unwrap_or(""))
+                    );
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `hoppy send --link`: files on a link, through the running receiver.
+fn cmd_send_on_link(files: Vec<PathBuf>, link: &str) -> Result<()> {
+    if files.is_empty() {
+        bail!("nothing to send: pass one or more files");
+    }
+    let paths = files
+        .iter()
+        .map(|f| {
+            std::path::absolute(f)
+                .map(|p| p.to_string_lossy().into_owned())
+                .with_context(|| format!("{}", f.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let client = control::Client::connect()?;
+    let reply = client.request(serde_json::json!({"cmd": "send_files", "to": link,
+        "paths": paths, "requested_by": "cli"}))?;
+    println!(
+        "✓ Delivered {} file(s) to {}{}",
+        paths.len(),
+        display_name(reply["device_name"].as_str().unwrap_or("")),
+        if reply["via"] == "link" {
+            " (on the link)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// `hoppy receive` answers given on the command line instead of asking.
+#[derive(Debug, Clone, Copy)]
+struct AutoAnswers {
+    /// `--yes`: every file offer.
+    yes: bool,
+    /// `--accept-links` (tests): every link opening.
+    links: bool,
+    /// `--accept-messages` (tests): every message that would ask.
+    messages: bool,
+    /// `--accept-control-links` (tests): links asked by `hoppy link open` / `hoppy mcp`.
+    control_links: bool,
+}
+
 fn cmd_receive(
     local: &Local,
     seeds: &[SocketAddr],
     dir: Option<PathBuf>,
-    yes: bool,
+    auto: AutoAnswers,
     port: u16,
     udp_port: u16,
 ) -> Result<()> {
+    let yes = auto.yes;
+    // Links and messages (spec §8) live in this process only: they end when it exits.
+    let local = &local.clone().with_links(Links::new());
     let dir = match dir {
         Some(d) => d,
         None => default_receive_dir()?,
     };
     let listener = bind_receiver(port)?;
     let port = listener.local_addr()?.port();
-    let discovery = start_discovery_on(&local.device, port, seeds, udp_port)?;
+    let discovery = Arc::new(start_discovery_links(
+        &local.device,
+        port,
+        seeds,
+        udp_port,
+        true,
+    )?);
+    if let Some(links) = local.links() {
+        links.table.watch(&discovery);
+        links.table.on_end(Arc::new(|link: &Link, why| {
+            println!(
+                "🔗 Link with {} ended ({why:?})",
+                display_name(&link.peer_name)
+            );
+        }));
+    }
     println!(
         "🐰 Hoppy is receiving as \"{}\" on port {port}",
         local.device.name
@@ -664,9 +1057,25 @@ fn cmd_receive(
     if yes {
         println!("   ⚠ Auto-accept is ON: anyone on this network can send you files.");
     }
+    // One question at a time, shared by incoming offers and the control channel.
+    let asking = Arc::new(AtomicBool::new(false));
+    // `hoppy link|msg` and `hoppy mcp` talk to this process (ADR 0012 §4). Never dropped:
+    // receive_forever does not return (Ctrl+C leaves a stale file that clients detect).
+    let ui = Arc::new(control::PromptUi {
+        auto_yes: auto.control_links,
+        asking: asking.clone(),
+    });
+    let _control = match control::start_for(discovery.clone(), local.clone(), ui) {
+        Ok(guard) => Some(guard),
+        Err(e) => {
+            eprintln!("⚠ no local control channel (`hoppy link`, `hoppy mcp` will not work): {e}");
+            None
+        }
+    };
     let handler = CliReceiver {
         auto_accept: yes,
-        asking: AtomicBool::new(false),
+        auto,
+        asking,
     };
     receive_forever(listener, &discovery, dir, local.clone(), Arc::new(handler))
 }
@@ -761,8 +1170,9 @@ fn cmd_trust(local: &Local, action: Option<TrustAction>) -> Result<()> {
 
 struct CliReceiver {
     auto_accept: bool,
+    auto: AutoAnswers,
     /// One prompt at a time; offers arriving meanwhile are declined.
-    asking: AtomicBool,
+    asking: Arc<AtomicBool>,
 }
 
 impl ReceiveHandler for CliReceiver {
@@ -824,6 +1234,88 @@ impl ReceiveHandler for CliReceiver {
         self.auto_accept // `--yes`: accepted without a person, so keys are not remembered
     }
 
+    fn link_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        dir: LinkDir,
+        ai: LinkAi,
+    ) -> bool {
+        let directions = match dir {
+            LinkDir::RecvOnly => "only receive from it",
+            LinkDir::SendOnly => "only send to it",
+            LinkDir::Both => "send and receive",
+        };
+        let messages = match ai {
+            LinkAi::Off => "no messages",
+            LinkAi::Ask => "messages asked one by one",
+            LinkAi::Auto => "messages delivered without asking",
+        };
+        let body = format!(
+            "{} ({}, {}) wants to open a link: {directions}, files without asking, {messages}.\n{}",
+            display_name(&offer.sender.name),
+            display_platform(&offer.sender.platform),
+            from.ip(),
+            security_line(session)
+        );
+        if self.auto.links {
+            println!("\n{body}\n→ accepted automatically (--accept-links)");
+            return true;
+        }
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            println!("\n{body}\n→ declined: another question is waiting for an answer");
+            return false;
+        };
+        platform::ask_accept("Hoppy — link request", &body)
+    }
+
+    fn link_opened(&self, _from: SocketAddr, link: &Link) {
+        println!(
+            "🔗 Link {} opened with {} ({})",
+            link.id,
+            display_name(&link.peer_name),
+            link.dir.as_str()
+        );
+    }
+
+    fn message_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        _link: Option<&Link>,
+        message: &Message,
+    ) -> bool {
+        let body = format!(
+            "{} ({}) sends a {}:\n{}\n{}",
+            display_name(&offer.sender.name),
+            from.ip(),
+            message.kind.as_str(),
+            display_text(&message.text, 2000),
+            security_line(session)
+        );
+        if self.auto.messages {
+            println!("\n{body}\n→ accepted automatically (--accept-messages)");
+            return true;
+        }
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            println!("\n{body}\n→ declined: another question is waiting for an answer");
+            return false;
+        };
+        platform::ask_accept("Hoppy — message", &body)
+    }
+
+    fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {
+        println!(
+            "✉ {} #{} from {}: {}",
+            entry.kind.as_str(),
+            entry.seq,
+            display_name(&entry.from_name),
+            display_text(&entry.text, 2000)
+        );
+    }
+
     fn finished(&self, from: SocketAddr, result: &Result<Vec<PathBuf>, Error>) {
         match result {
             Ok(paths) => {
@@ -863,5 +1355,99 @@ impl ProgressLine {
         if self.last_pct.is_some() {
             println!();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Command {
+        Cli::try_parse_from(std::iter::once("hoppy").chain(args.iter().copied()))
+            .unwrap()
+            .command
+    }
+
+    #[test]
+    fn cli_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn link_and_msg_arguments() {
+        let Command::Link { action } = parse(&["link", "open", "PC-B"]) else {
+            panic!()
+        };
+        assert_eq!(
+            link_request(&action),
+            serde_json::json!({"cmd": "link_open", "device": "PC-B", "dir": "both",
+                               "ai": "ask", "requested_by": "cli"})
+        );
+        let Command::Link { action } = parse(&[
+            "link", "open", "PC-B", "--dir", "recv", "--ai", "auto", "--json",
+        ]) else {
+            panic!()
+        };
+        assert_eq!(link_request(&action)["dir"], "recv");
+        assert_eq!(link_request(&action)["ai"], "auto");
+        let Command::Link { action } = parse(&["link", "close", "abc"]) else {
+            panic!()
+        };
+        assert_eq!(link_request(&action)["id"], "abc");
+        assert!(matches!(
+            parse(&["link", "list", "--json"]),
+            Command::Link {
+                action: LinkAction::List { json: true }
+            }
+        ));
+        let Command::Msg { action } = parse(&["msg", "send", "PC-B", "-", "--prompt"]) else {
+            panic!()
+        };
+        assert_eq!(
+            action,
+            MsgAction::Send {
+                target: "PC-B".into(),
+                text: "-".into(),
+                prompt: true,
+                json: false
+            }
+        );
+        let Command::Msg { action } = parse(&["msg", "recv", "--wait", "30", "--after", "4"])
+        else {
+            panic!()
+        };
+        assert_eq!(
+            action,
+            MsgAction::Recv {
+                wait: 30,
+                after: 4,
+                json: false
+            }
+        );
+        assert!(matches!(
+            parse(&["mcp", "--install"]),
+            Command::Mcp { install: true }
+        ));
+        assert!(matches!(
+            parse(&["send", "--link", "PC-B", "a.txt"]),
+            Command::Send { link: Some(_), .. }
+        ));
+        assert!(
+            Cli::try_parse_from(["hoppy", "send", "--link", "x", "--to", "y", "a"]).is_err(),
+            "--link and --to exclude each other"
+        );
+        assert!(Cli::try_parse_from(["hoppy", "link", "open", "x", "--dir", "up"]).is_err());
+        assert!(test_only_flags(false).is_ok());
+        if !test_mode() {
+            assert!(test_only_flags(true).is_err(), "bypasses need HOPPY_TEST=1");
+        }
+        assert!(matches!(
+            parse(&["receive", "--accept-control-links"]),
+            Command::Receive {
+                accept_control_links: true,
+                ..
+            }
+        ));
     }
 }

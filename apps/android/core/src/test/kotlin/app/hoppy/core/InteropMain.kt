@@ -13,16 +13,26 @@ import kotlin.system.exitProcess
  *   send HOST PORT FILE...                    receive DIR PORT [UDP_PORT]
  *   send-peer UDP_PORT [--no-direct] FILE...  (discovers 127.0.0.1:UDP_PORT; callback, spec §6)
  *   peers SEED_PORT
+ *   link UDP_PORT DIR AI [FILE...]   (spec §8: open a link (DIR/AI from this side), send FILEs on it,
+ *                                     a `prompt` message if AI != off, close, then use the closed
+ *                                     link once more (must be `link_unknown`); prints each step)
+ *   msg UDP_PORT TEXT                (a message without a link: the receiver asks)
+ *
+ * `receive` implements §8 like `hoppy receive --yes`: it accepts link requests and messages
+ * without asking and prints "link open dir=<its view> ai=<ai>", "message <kind> <text>".
  *
  * Identity: with HOPPY_KT_DIR set, the key and trust store live there (identity.key,
  * trust.json) and are shared by every process, like Android's filesDir; else in memory.
+ * HOPPY_KT_ID overrides the device id (default `kotlin-interop`).
  * Output: sessions print "🔒 encrypted · <trust> · <4 emoji>" or "NOT encrypted".
  */
 fun main(args: Array<String>) {
-    val me = DeviceInfo("kotlin-interop", "InteropKotlin", "android")
+    // HOPPY_KT_ID: a second Kotlin node on the same machine (Kotlin ↔ Kotlin link tests).
+    val me = System.getenv("HOPPY_KT_ID")?.let { DeviceInfo(it, "InteropKotlin-$it", "android") }
+        ?: DeviceInfo("kotlin-interop", "InteropKotlin", "android")
     val local = System.getenv("HOPPY_KT_DIR")?.let { dir ->
         Local(me, DeviceKey.loadOrCreate(File(dir, "identity.key")), Trust.open(File(dir, "trust.json")))
-    } ?: Local.ephemeral(me)
+    }?.let { Local(it.device, it.key, it.trust, links = Links()) } ?: Local.ephemeral(me, Links())
     fun describe(s: SessionInfo) =
         if (!s.encrypted) "NOT encrypted" else "🔒 encrypted · ${s.trust?.wire} · ${s.sas?.text}"
     val printer = object : SendListener {
@@ -46,7 +56,7 @@ fun main(args: Array<String>) {
             val dir = File(rest[0])
             val server = ServerSocket(rest[1].toInt())
             val node = (rest.getOrNull(2)?.let { DiscoveryNode(me, bindPort = it.toInt(), useMulticast = false) } ?: DiscoveryNode(me))
-                .apply { transferPort = server.localPort; start() }
+                .apply { transferPort = server.localPort; links = local.links; start() }
             println("receiving on ${server.localPort} fingerprint ${local.fingerprint}")
             System.out.flush()
             val handler = object : ReceiveHandler {
@@ -55,6 +65,15 @@ fun main(args: Array<String>) {
                     return true
                 }
                 override fun autoAccepts() = true // like `hoppy receive --yes`: never pins
+                override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+                    println("link open dir=${dir.wire} ai=${ai.wire} from ${offer.sender.name}: ${describe(session)}")
+                    return true
+                }
+                override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?) = true
+                override fun onLinkFiles(offer: Offer, from: InetAddress, session: SessionInfo, link: Link) =
+                    println("link files ${offer.files.size} (not asked)")
+                override fun onMessage(from: InetAddress, message: InboxMessage) =
+                    println("message ${message.kind} ${if (message.linkId != null) "link" else "nolink"} ${message.text}")
                 override fun onFinished(from: InetAddress, offer: Offer, saved: List<String>, error: String?) =
                     println("finished ${saved.size} error=$error")
                 override fun onBlocked(from: InetAddress, offer: Offer, session: SessionInfo, reason: String) =
@@ -89,6 +108,50 @@ fun main(args: Array<String>) {
             node.stop()
             finish(outcome)
         }
+        "link", "msg" -> {
+            val node = DiscoveryNode(
+                me, bindPort = 0, useMulticast = false,
+                seeds = listOf(InetSocketAddress(InetAddress.getLoopbackAddress(), args[1].toInt())),
+            )
+            node.links = local.links
+            node.start()
+            val deadline = System.currentTimeMillis() + 5_000
+            while (node.peers().isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            val peer = node.peers().firstOrNull() ?: run { System.err.println("no peer"); exitProcess(1) }
+            val outcome = runCatching {
+                if (args[0] == "msg") {
+                    TransferClient.sendMessage(peer, local, Message(Message.TEXT, args[2]), node, printer)
+                } else {
+                    val dir = LinkDir.fromWire(args[2]) ?: error("DIR: send|recv|both")
+                    val ai = LinkAi.fromWire(args[3]) ?: error("AI: off|ask|auto")
+                    val opened = TransferClient.openLink(peer, local, dir, ai, node, printer)
+                    println("open $opened")
+                    if (opened != SendOutcome.Delivered) return@runCatching opened
+                    val link = local.links!!.forPeer(peer.device.id)!!
+                    val files = args.drop(4).map { FileSource(File(it)) }
+                    var last: SendOutcome = opened
+                    if (files.isNotEmpty()) {
+                        last = TransferClient.sendToPeer(peer, local, files, node, printer, link)
+                        println("files $last")
+                    }
+                    if (last == SendOutcome.Delivered && ai != LinkAi.OFF) {
+                        last = TransferClient.sendMessage(peer, local, Message(Message.PROMPT, "hello from kotlin"), node, printer, link)
+                        println("message $last")
+                    }
+                    println("close ${TransferClient.closeLink(peer, local, link, node)}")
+                    // A stale copy of the closed link: the receiver must answer link_unknown,
+                    // and this side forgets it again.
+                    local.links!!.add(link)
+                    val stale = TransferClient.sendMessage(peer, local, Message(Message.TEXT, "after close"), node, printer, link)
+                    val dropped = local.links!!.get(link.id) == null
+                    println("stale $stale dropped=$dropped")
+                    if (stale != SendOutcome.Declined("link_unknown") || !dropped) return@runCatching stale
+                    last
+                }
+            }
+            node.stop()
+            finish(outcome)
+        }
         "peers" -> {
             val node = DiscoveryNode(
                 me, bindPort = 0,
@@ -97,14 +160,15 @@ fun main(args: Array<String>) {
             node.start()
             Thread.sleep(2_000)
             node.peers().forEach {
-                println("${it.device.name} ${it.device.platform} ${if (it.encrypts) "v1" else "v0"} ${it.address.hostAddress}:${it.port}")
+                val links = if (LinkRules.supported(it)) " links" else ""
+                println("${it.device.name} ${it.device.platform} ${if (it.encrypts) "v1" else "v0"}$links ${it.address.hostAddress}:${it.port}")
             }
             node.stop()
         }
         else -> {
             System.err.println(
                 "usage: send HOST PORT FILE... | receive DIR PORT [UDP_PORT] | " +
-                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT",
+                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT | link UDP_PORT DIR AI [FILE...] | msg UDP_PORT TEXT",
             )
             exitProcess(2)
         }

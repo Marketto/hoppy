@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use crate::protocol::{DISCOVERY_PORT, DeviceInfo, DiscoveryMessage, MULTICAST_ADDR, MessageKind};
+use crate::protocol::{
+    DISCOVERY_PORT, DeviceInfo, DiscoveryMessage, LINKS_VERSION, MULTICAST_ADDR, MessageKind,
+};
 
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 pub const PEER_TTL: Duration = Duration::from_secs(15);
@@ -65,6 +67,9 @@ pub struct DiscoveryConfig {
     pub use_multicast: bool,
     /// Unicast sweep (spec §2.1). Off by default.
     pub sweep: Sweep,
+    /// Advertise `"links":1` (spec §8.1). Off by default: turn it on only where the
+    /// receiver handles links (a [`crate::Local`] with links and a handler that asks).
+    pub links: bool,
 }
 
 impl DiscoveryConfig {
@@ -76,7 +81,22 @@ impl DiscoveryConfig {
             seeds: Vec::new(),
             use_multicast: true,
             sweep: Sweep::Off,
+            links: false,
         }
+    }
+
+    /// A datagram of this node (with `links` when [`Self::links`]).
+    pub fn message(&self, kind: MessageKind, port: u16) -> DiscoveryMessage {
+        DiscoveryMessage::new(kind, &self.me, port).with_links(self.links_field())
+    }
+
+    /// A `callback` datagram of this node (spec §6).
+    pub fn callback_message(&self, port: u16, token: &str, to: &str) -> DiscoveryMessage {
+        DiscoveryMessage::callback(&self.me, port, token, to).with_links(self.links_field())
+    }
+
+    fn links_field(&self) -> Option<u8> {
+        self.links.then_some(LINKS_VERSION)
     }
 }
 
@@ -88,6 +108,9 @@ pub struct Peer {
     /// `crypto` of its last datagram: `Some(1)` = v1 (encrypted sessions), `Some(0)` = a v0
     /// node (old app), `None` = not discovered (an address typed by the user).
     pub crypto: Option<u8>,
+    /// `links` of its last datagram (spec §8.1): `Some(1)` = accepts links and messages.
+    /// `None` = not advertised (or not discovered).
+    pub links: Option<u8>,
 }
 
 impl Peer {
@@ -101,7 +124,14 @@ impl Peer {
             },
             addr,
             crypto: None,
+            links: None,
         }
+    }
+
+    /// Advertised links (spec §8.1) **and** encryption: links and messages may go to it.
+    pub fn supports_links(&self) -> bool {
+        self.links.unwrap_or(0) >= crate::protocol::LINKS_VERSION
+            && self.crypto.unwrap_or(0) >= crate::protocol::CRYPTO_VERSION
     }
 }
 
@@ -144,6 +174,26 @@ impl std::fmt::Debug for CallbackRequest {
 /// own thread and may block for the whole transfer.
 pub type CallbackHook = Arc<dyn Fn(CallbackRequest) + Send + Sync>;
 
+/// Called with the id of a peer that sent `bye` (see [`Discovery::on_peer_gone`]).
+pub type PeerGoneHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Upper bound of the "last datagram per id" map ([`Discovery::last_heard`]).
+const MAX_HEARD: usize = 1024;
+/// Entries of that map older than this are dropped when it is full.
+const HEARD_MEMORY: Duration = Duration::from_secs(120);
+
+/// A handle that answers [`Discovery::last_heard`] without keeping the discovery alive
+/// (after it stops, every peer counts as silent).
+#[derive(Clone)]
+pub struct PeerWatch(std::sync::Weak<Inner>);
+
+impl PeerWatch {
+    /// See [`Discovery::last_heard`].
+    pub fn last_heard(&self, id: &str) -> Option<Instant> {
+        self.0.upgrade().and_then(|inner| inner.last_heard(id))
+    }
+}
+
 /// Sender-side outstanding request (see [`Discovery::request_callback`]).
 struct Pending {
     peer_id: String,
@@ -167,9 +217,32 @@ struct Inner {
     transfer_port: AtomicU16,
     /// `refresh()` asked for a sweep; the tx thread runs it.
     sweep_requested: AtomicBool,
+    /// Last valid datagram per peer id (any type, any port; removed on `bye`). Unlike
+    /// `peers` it is not cut at `PEER_TTL`: links (spec §8.4) wait 60 s.
+    heard: Mutex<HashMap<String, Instant>>,
+    gone_hook: Mutex<Option<PeerGoneHook>>,
 }
 
 impl Inner {
+    fn last_heard(&self, id: &str) -> Option<Instant> {
+        self.heard
+            .lock()
+            .expect("heard map poisoned")
+            .get(id)
+            .copied()
+    }
+
+    fn record_heard(&self, id: &str, now: Instant) {
+        let mut heard = self.heard.lock().expect("heard map poisoned");
+        if heard.len() >= MAX_HEARD && !heard.contains_key(id) {
+            heard.retain(|_, t| now.duration_since(*t) < HEARD_MEMORY);
+            if heard.len() >= MAX_HEARD {
+                return; // a flood of made-up ids: keep the ones we have
+            }
+        }
+        heard.insert(id.to_string(), now);
+    }
+
     fn port(&self) -> u16 {
         self.transfer_port.load(Ordering::Relaxed)
     }
@@ -197,7 +270,7 @@ impl Inner {
     /// Seeds + multicast/broadcast (spec §2 rule 2), and the known peers when
     /// [`Self::unicast_known`].
     fn send_everywhere(&self, kind: MessageKind) {
-        let payload = DiscoveryMessage::new(kind, &self.config.me, self.port()).encode();
+        let payload = self.config.message(kind, self.port()).encode();
         send_payload_everywhere(self, &payload);
     }
 
@@ -211,8 +284,10 @@ impl Inner {
                 .map(|ip| SocketAddr::from((ip, DISCOVERY_PORT)))
                 .collect(),
         };
-        let payload =
-            DiscoveryMessage::new(MessageKind::Query, &self.config.me, self.port()).encode();
+        let payload = self
+            .config
+            .message(MessageKind::Query, self.port())
+            .encode();
         for target in targets {
             if stop.load(Ordering::Relaxed) {
                 return;
@@ -245,6 +320,8 @@ impl Discovery {
             announce_listener: Mutex::new(None),
             transfer_port: AtomicU16::new(config_port),
             sweep_requested: AtomicBool::new(false),
+            heard: Mutex::new(HashMap::new()),
+            gone_hook: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -305,7 +382,7 @@ impl Discovery {
         }
         if port == 0 {
             // `bye` carries the old port only for display; receivers just drop the id.
-            let bye = DiscoveryMessage::new(MessageKind::Bye, &self.inner.config.me, old).encode();
+            let bye = self.inner.config.message(MessageKind::Bye, old).encode();
             send_payload_everywhere(&self.inner, &bye);
         } else {
             self.inner.send_everywhere(MessageKind::Announce);
@@ -352,16 +429,32 @@ impl Discovery {
             peer_id: peer.device.id.clone(),
             peer_ip: peer.addr.ip(),
             fallback: SocketAddr::new(peer.addr.ip(), DISCOVERY_PORT),
-            payload: DiscoveryMessage::callback(
-                &self.inner.config.me,
-                port,
-                token,
-                &peer.device.id,
-            )
-            .encode(),
+            payload: self
+                .inner
+                .config
+                .callback_message(port, token, &peer.device.id)
+                .encode(),
         };
         ticket.resend();
         ticket
+    }
+
+    /// When the last valid datagram (announce, query or callback) from device `id` arrived;
+    /// `None` if none in the last minutes or if it sent `bye` since. Spec §8.4: a link ends
+    /// 60 s after this.
+    pub fn last_heard(&self, id: &str) -> Option<Instant> {
+        self.inner.last_heard(id)
+    }
+
+    /// A [`Self::last_heard`] handle that does not keep the discovery alive.
+    pub fn watch(&self) -> PeerWatch {
+        PeerWatch(Arc::downgrade(&self.inner))
+    }
+
+    /// Runs `hook` (on the discovery thread) with the id of every peer that sends `bye`.
+    /// Replaces any previous hook. Normally installed by `LinkTable::watch`.
+    pub fn on_peer_gone(&self, hook: PeerGoneHook) {
+        *self.inner.gone_hook.lock().expect("hook poisoned") = Some(hook);
     }
 
     /// Live peers, sorted by name.
@@ -619,7 +712,7 @@ pub fn local_ipv4s() -> Vec<Ipv4Addr> {
 }
 
 fn send_all(socket: &UdpSocket, config: &DiscoveryConfig, kind: MessageKind, port: u16) {
-    let payload = DiscoveryMessage::new(kind, &config.me, port).encode();
+    let payload = config.message(kind, port).encode();
     send_payload(socket, config, &payload);
 }
 
@@ -675,6 +768,7 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
             continue;
         }
         if msg.kind == MessageKind::Callback {
+            inner.record_heard(&msg.id, Instant::now());
             handle_callback(inner, msg, from);
             continue;
         }
@@ -683,6 +777,16 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
             MessageKind::Callback => {}
             MessageKind::Bye => {
                 map.remove(&msg.id);
+                drop(map);
+                inner
+                    .heard
+                    .lock()
+                    .expect("heard map poisoned")
+                    .remove(&msg.id);
+                let hook = inner.gone_hook.lock().expect("hook poisoned").clone();
+                if let Some(hook) = hook {
+                    hook(&msg.id);
+                }
             }
             MessageKind::Announce | MessageKind::Query => {
                 // While we wait for this id to connect back, only its known IP may speak
@@ -696,12 +800,14 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
                 if claimed {
                     continue;
                 }
+                inner.record_heard(&msg.id, Instant::now());
                 let mut learned = false;
                 if msg.port != 0 {
                     let peer = Peer {
                         device: msg.device(),
                         addr: SocketAddr::new(from.ip(), msg.port),
                         crypto: Some(msg.crypto.unwrap_or(0)),
+                        links: msg.links,
                     };
                     learned = map
                         .insert(
@@ -723,21 +829,20 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
                     && inner.sweeping()
                     && inner.port() != 0
                 {
-                    let q = DiscoveryMessage::new(MessageKind::Query, &config.me, inner.port());
+                    let q = config.message(MessageKind::Query, inner.port());
                     let _ = socket.send_to(&q.encode(), from);
                 }
                 // A firewalled receiver accepts unicast replies to its own announces for a
                 // few seconds only: answer pending callback requests right now (spec §6).
                 for p in inner.pending.lock().expect("pending poisoned").values() {
                     if p.peer_id == msg.id {
-                        let cb =
-                            DiscoveryMessage::callback(&config.me, p.port, &p.token, &p.peer_id);
+                        let cb = config.callback_message(p.port, &p.token, &p.peer_id);
                         let _ = socket.send_to(&cb.encode(), from);
                     }
                 }
                 let port = inner.port();
                 if msg.kind == MessageKind::Query && port != 0 {
-                    let reply = DiscoveryMessage::new(MessageKind::Announce, &config.me, port);
+                    let reply = config.message(MessageKind::Announce, port);
                     let _ = socket.send_to(&reply.encode(), from);
                 }
             }
@@ -824,7 +929,7 @@ fn tx_loop(inner: &Inner, stop: &AtomicBool) {
                 );
                 // Sweeping: known peers get a query instead, which they answer with an
                 // announce (both sides stay fresh; the query also registers us).
-                let q = DiscoveryMessage::new(MessageKind::Query, &inner.config.me, inner.port());
+                let q = inner.config.message(MessageKind::Query, inner.port());
                 let payload = q.encode();
                 for udp in inner.known_udp() {
                     let _ = inner.socket.send_to(&payload, udp);

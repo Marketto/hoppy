@@ -9,17 +9,20 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use hoppy_core::links::{InboxEntry, Link, LinkEnd, Links};
 use hoppy_core::protocol::{
-    self, CallbackHello, Decision, DiscoveryMessage, FileEntry, MessageKind,
+    self, CallbackHello, Decision, DiscoveryMessage, FileEntry, LinkAi, LinkDir, LinkField,
+    Message, MessageKind, TextKind,
 };
 use hoppy_core::session::{
     Initiator, MAX_HANDSHAKE_MESSAGE, NoiseReader, NoiseWriter, Responder, read_frame, write_frame,
 };
 use hoppy_core::transfer::{receive_one, serve};
 use hoppy_core::{
-    DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, Local, Offer, Peer, PeerKey,
-    Progress, ReceiveHandler, SendOutcome, SessionInfo, Sweep, TrustState, Warning,
-    accept_callbacks, send_files, send_to_peer,
+    DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, LinkOpenOutcome, LinkSendOutcome,
+    Local, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, Sweep,
+    TrustState, Warning, accept_callbacks, close_link, open_link, send_files, send_files_on_link,
+    send_message, send_to_peer,
 };
 
 fn device(id: &str, name: &str) -> DeviceInfo {
@@ -105,6 +108,7 @@ fn peer_at(me: &Local, addr: SocketAddr) -> Peer {
         device: me.device.clone(),
         addr,
         crypto: Some(1),
+        links: None,
     }
 }
 
@@ -243,6 +247,8 @@ fn receiver_sanitizes_names_and_drops_corrupt_files() {
                 size: 3,
             },
         ],
+        link: None,
+        message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
     let d: Decision = protocol::read_json(&mut s).unwrap();
@@ -287,6 +293,8 @@ fn invalid_names_reject_the_offer() {
             name: "..".into(),
             size: 1,
         }],
+        link: None,
+        message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
     let d: Decision = protocol::read_json(&mut s).unwrap();
@@ -425,6 +433,7 @@ fn direct_failure_without_discovery_is_unreachable() {
         device: device("rx", "R"),
         addr: SocketAddr::from(([127, 0, 0, 1], closed_port())),
         crypto: Some(1),
+        links: None,
     };
     let err = send_to_peer(
         &peer,
@@ -491,6 +500,7 @@ fn callback_sender_verifies_token_and_id() {
             id: id.into(),
             token: tok,
             crypto: None,
+            links: None,
         };
         protocol::write_callback_hello(&mut s, &hello).unwrap();
         let mut rest = Vec::new();
@@ -507,6 +517,7 @@ fn callback_sender_verifies_token_and_id() {
         id: "rx".into(),
         token,
         crypto: None,
+        links: None,
     };
     protocol::write_callback_hello(&mut s, &hello).unwrap();
     assert_eq!(
@@ -601,6 +612,7 @@ fn callback_sender_ignores_other_ips_and_slow_hellos() {
             id: "rx".into(),
             token: token.clone(),
             crypto: None,
+            links: None,
         };
         let _ = protocol::write_callback_hello(&mut s, &hello);
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -646,6 +658,7 @@ fn callback_sender_ignores_other_ips_and_slow_hellos() {
         id: "rx".into(),
         token,
         crypto: None,
+        links: None,
     };
     protocol::write_callback_hello(&mut s, &hello).unwrap();
     protocol::read_hello(&mut s).unwrap();
@@ -715,6 +728,7 @@ fn callback_receiver_filters_and_dedupes() {
             id: "rx".into(),
             token: token.clone(),
             crypto: Some(1),
+            links: None,
         }
     );
 
@@ -726,6 +740,8 @@ fn callback_receiver_filters_and_dedupes() {
             name: "x.txt".into(),
             size: 1,
         }],
+        link: None,
+        message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
     let d: Decision = protocol::read_json(&mut s).unwrap();
@@ -1038,6 +1054,7 @@ fn v0_receiver_gets_plaintext_flagged() {
         device: device("rx", "R"),
         addr,
         crypto: Some(0),
+        links: None,
     };
     me.trust
         .pin(&PeerKey::new(
@@ -1065,6 +1082,8 @@ fn plaintext_from_a_known_device_is_refused() {
             name: "x.txt".into(),
             size: 1,
         }],
+        link: None,
+        message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
     let d: Decision = protocol::read_json(&mut s).unwrap();
@@ -1350,4 +1369,599 @@ fn name_collision_auto_accept_and_address_memory() {
         .unwrap();
     let err = send_files(v0_addr, &me, &[path], &mut |_| {});
     assert!(matches!(err, Err(Error::Unencrypted(_))), "{err:?}");
+}
+
+// ------------------------------------------------------------------ links and messages (spec §8)
+
+/// A receiver that answers link and message questions with fixed answers and never accepts
+/// a normal file offer (so a file that arrives came through a link).
+struct LinkRx {
+    accept_link: bool,
+    accept_message: bool,
+    decide_calls: Mutex<usize>,
+    link_requests: Mutex<Vec<(LinkDir, LinkAi)>>,
+    message_requests: Mutex<Vec<String>>,
+    received: Mutex<Vec<InboxEntry>>,
+    finished: Mutex<Vec<Result<Vec<PathBuf>, String>>>,
+}
+
+impl LinkRx {
+    fn new(accept_link: bool, accept_message: bool) -> Self {
+        Self {
+            accept_link,
+            accept_message,
+            decide_calls: Mutex::new(0),
+            link_requests: Mutex::new(Vec::new()),
+            message_requests: Mutex::new(Vec::new()),
+            received: Mutex::new(Vec::new()),
+            finished: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ReceiveHandler for LinkRx {
+    fn decide(&self, _offer: &Offer, _from: SocketAddr, _session: &SessionInfo) -> bool {
+        *self.decide_calls.lock().unwrap() += 1;
+        false
+    }
+    fn finished(&self, _from: SocketAddr, result: &Result<Vec<PathBuf>, Error>) {
+        let r = result.as_ref().cloned().map_err(ToString::to_string);
+        self.finished.lock().unwrap().push(r);
+    }
+    fn link_request(
+        &self,
+        _from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        dir: LinkDir,
+        ai: LinkAi,
+    ) -> bool {
+        assert!(session.encrypted && offer.files.is_empty());
+        self.link_requests.lock().unwrap().push((dir, ai));
+        self.accept_link
+    }
+    fn message_request(
+        &self,
+        _from: SocketAddr,
+        _offer: &Offer,
+        _session: &SessionInfo,
+        _link: Option<&Link>,
+        message: &Message,
+    ) -> bool {
+        self.message_requests
+            .lock()
+            .unwrap()
+            .push(message.text.clone());
+        self.accept_message
+    }
+    fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {
+        self.received.lock().unwrap().push(entry.clone());
+    }
+}
+
+/// A receiver with links enabled ("rx").
+fn start_link_receiver(rx: LinkRx) -> (SocketAddr, tempfile::TempDir, Arc<LinkRx>, Local) {
+    start_link_receiver_as(rx, local("rx", "Receiver").with_links(Links::new()))
+}
+
+fn start_link_receiver_as(
+    rx: LinkRx,
+    me: Local,
+) -> (SocketAddr, tempfile::TempDir, Arc<LinkRx>, Local) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rx = Arc::new(rx);
+    let handler: Arc<dyn ReceiveHandler> = rx.clone();
+    let (out, me2) = (dir.path().to_path_buf(), me.clone());
+    thread::spawn(move || serve(listener, out, me2, handler));
+    (addr, dir, rx, me)
+}
+
+/// The peer as discovery lists a node with links (spec §8.1).
+fn link_peer(me: &Local, addr: SocketAddr) -> Peer {
+    Peer {
+        links: Some(1),
+        ..peer_at(me, addr)
+    }
+}
+
+fn links_of(l: &Local) -> &Links {
+    l.links().expect("links enabled")
+}
+
+fn open(peer: &Peer, me: &Local, dir: LinkDir, ai: LinkAi) -> Link {
+    match open_link(peer, me, None, dir, ai, &mut |_| {}).unwrap() {
+        LinkOpenOutcome::Opened(link) => link,
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+/// Spec §8.3–8.4: open (asked once, directions flipped for the receiver), files on the
+/// link without a question, a message per `ai`, close on both sides, then `link_unknown`.
+#[test]
+fn link_open_use_message_close() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let (_src, file) = small_file("on link.txt", b"hello link");
+
+    // No link yet: refused locally, nothing on the wire.
+    let err = send_files_on_link(
+        &"0".repeat(32),
+        &peer,
+        &me,
+        None,
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert!(matches!(err, Err(Error::Input(_))), "{err:?}");
+
+    let link = open(&peer, &me, LinkDir::SendOnly, LinkAi::Ask);
+    assert!(link.opened_by_me);
+    assert_eq!((link.peer_id.as_str(), link.dir), ("rx", LinkDir::SendOnly));
+    assert_eq!(link.peer_key, r_local.key.public());
+    assert_eq!(
+        rx.link_requests.lock().unwrap().as_slice(),
+        &[(LinkDir::RecvOnly, LinkAi::Ask)],
+        "the receiver sees the directions from its side"
+    );
+    let theirs = links_of(&r_local).table.get(&link.id).unwrap();
+    assert_eq!(
+        (theirs.peer_id.as_str(), theirs.dir, theirs.opened_by_me),
+        ("tx", LinkDir::RecvOnly, false)
+    );
+    assert_eq!(theirs.peer_key, me.key.public());
+    assert!(rx.finished.lock().unwrap().is_empty(), "no file loop");
+    // A person accepted the link: the key is remembered (TOFU).
+    assert_eq!(
+        r_local.trust.state("tx", &me.fingerprint()),
+        TrustState::Known
+    );
+
+    // Files: no question (decide would decline).
+    let outcome = send_files_on_link(
+        &link.id,
+        &peer,
+        &me,
+        None,
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert_eq!(outcome.unwrap(), LinkSendOutcome::Delivered);
+    assert_eq!(*rx.decide_calls.lock().unwrap(), 0);
+    assert_eq!(
+        fs::read(out.path().join("on link.txt")).unwrap(),
+        b"hello link"
+    );
+    for _ in 0..100 {
+        if !rx.finished.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rx.finished.lock().unwrap().len(), 1);
+
+    // A message with ai=ask: asked, then delivered to the inbox.
+    let inbox = links_of(&r_local).inbox.clone();
+    let waiter = thread::spawn(move || inbox.wait_since(0, Duration::from_secs(10)));
+    let outcome = send_message(
+        &peer,
+        &me,
+        None,
+        Some(&link.id),
+        TextKind::Prompt,
+        "run the tests",
+        &mut |_| {},
+    );
+    assert_eq!(outcome.unwrap(), LinkSendOutcome::Delivered);
+    let got = waiter.join().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (
+            got[0].seq,
+            got[0].from_id.as_str(),
+            got[0].link_id.as_deref(),
+            got[0].kind,
+            got[0].text.as_str()
+        ),
+        (
+            1,
+            "tx",
+            Some(link.id.as_str()),
+            TextKind::Prompt,
+            "run the tests"
+        )
+    );
+    assert_eq!(rx.message_requests.lock().unwrap().len(), 1);
+    assert_eq!(rx.received.lock().unwrap().len(), 1);
+
+    // The receiver's side only receives: it cannot send on this link.
+    let me_as_peer = link_peer(&me, closed_addr());
+    let err = send_message(
+        &me_as_peer,
+        &r_local,
+        None,
+        Some(&link.id),
+        TextKind::Text,
+        "x",
+        &mut |_| {},
+    );
+    assert!(matches!(err, Err(Error::Input(_))), "{err:?}");
+
+    // Close: gone on both sides; closing again is still accepted (idempotent).
+    let outcome = close_link(&link.id, &peer, &me, None, &mut |_| {}).unwrap();
+    assert_eq!(outcome, LinkSendOutcome::Delivered);
+    assert!(links_of(&me).table.list().is_empty());
+    assert!(links_of(&r_local).table.list().is_empty());
+    let again = close_link(&link.id, &peer, &me, None, &mut |_| {}).unwrap();
+    assert_eq!(again, LinkSendOutcome::Delivered);
+
+    // A stale copy (e.g. the receiver restarted): link_unknown, and our copy goes too.
+    links_of(&me).table.insert(link.clone()).unwrap();
+    let outcome = send_files_on_link(&link.id, &peer, &me, None, &[file], &mut |_| {});
+    assert_eq!(outcome.unwrap(), LinkSendOutcome::LinkUnknown);
+    assert!(links_of(&me).table.get(&link.id).is_none());
+    assert_eq!(*rx.decide_calls.lock().unwrap(), 0, "never asked");
+}
+
+fn closed_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], closed_port()))
+}
+
+/// Spec §8.3: `link_direction`, `ai` off/auto, messages without a link, declined opens,
+/// `busy` at 8 links, one link per device.
+#[test]
+fn link_rules_on_the_receiver() {
+    let (addr, _out, rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let send_msg = |link: Option<&str>, text: &str| {
+        send_message(&peer, &me, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+    };
+
+    // Opened as "only the peer sends to me": we lie about it locally, the receiver refuses.
+    let link = open(&peer, &me, LinkDir::RecvOnly, LinkAi::Auto);
+    let err = send_message(
+        &peer,
+        &me,
+        None,
+        Some(&link.id),
+        TextKind::Text,
+        "x",
+        &mut |_| {},
+    );
+    assert!(matches!(err, Err(Error::Input(_))), "checked locally first");
+    links_of(&me)
+        .table
+        .insert(Link {
+            dir: LinkDir::Both,
+            ..link.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        send_msg(Some(&link.id), "x"),
+        LinkSendOutcome::Declined(Some("link_direction".into()))
+    );
+
+    // ai=auto: delivered although this handler would decline the question.
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Auto);
+    assert_eq!(links_of(&r_local).table.list().len(), 1, "replaced");
+    assert_eq!(send_msg(Some(&link.id), "auto"), LinkSendOutcome::Delivered);
+    assert!(rx.message_requests.lock().unwrap().is_empty());
+    // ai=off: declined without asking.
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Off);
+    assert_eq!(
+        send_msg(Some(&link.id), "off"),
+        LinkSendOutcome::Declined(Some("declined".into()))
+    );
+    assert!(rx.message_requests.lock().unwrap().is_empty());
+    // No link: asked (and declined by this handler).
+    assert_eq!(
+        send_msg(None, "hello?"),
+        LinkSendOutcome::Declined(Some("declined".into()))
+    );
+    assert_eq!(rx.message_requests.lock().unwrap().as_slice(), ["hello?"]);
+    let inbox = &links_of(&r_local).inbox;
+    assert_eq!(
+        inbox
+            .since(0)
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>(),
+        ["auto"]
+    );
+    // Text bounds are checked before connecting.
+    let long = "é".repeat(32_769);
+    for text in ["", long.as_str()] {
+        let err = send_message(&peer, &me, None, None, TextKind::Text, text, &mut |_| {});
+        assert!(matches!(err, Err(Error::Input(_))));
+    }
+
+    // Busy: eight links with other devices.
+    let table = &links_of(&r_local).table;
+    table.end_peer("tx", LinkEnd::Closed);
+    for i in 0..8 {
+        let id = format!("{i:032x}");
+        let other = Link::new(
+            &id,
+            &format!("other{i}"),
+            "O",
+            [i as u8; 32],
+            LinkDir::Both,
+            LinkAi::Off,
+            false,
+        );
+        table.insert(other).unwrap();
+    }
+    let outcome = open_link(&peer, &me, None, LinkDir::Both, LinkAi::Ask, &mut |_| {}).unwrap();
+    assert_eq!(outcome, LinkOpenOutcome::Declined(Some("busy".into())));
+    table.end_peer("other0", LinkEnd::Closed);
+
+    // A declined open records nothing on either side.
+    let (addr2, _o2, rx2, r2) = start_link_receiver_as(
+        LinkRx::new(false, false),
+        local("rx2", "R2").with_links(Links::new()),
+    );
+    let outcome = open_link(
+        &link_peer(&r2, addr2),
+        &me,
+        None,
+        LinkDir::Both,
+        LinkAi::Ask,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome, LinkOpenOutcome::Declined(Some("declined".into())));
+    assert_eq!(rx2.link_requests.lock().unwrap().len(), 1);
+    assert!(links_of(&r2).table.list().is_empty());
+    assert!(links_of(&me).table.for_peer("rx2").is_none());
+}
+
+/// Spec §8.1/§8.3: only toward peers that advertise `links` and encrypt; a receiver
+/// without links declines; any link/message in a v0 session is `invalid_offer`.
+#[test]
+fn links_need_capability_encryption_and_v1() {
+    let me = local("tx", "Sender").with_links(Links::new());
+    let (addr, _out, _rec, r_local) = start_receiver_as(true, local("rx", "Receiver"));
+    for peer in [
+        peer_at(&r_local, addr),
+        Peer {
+            crypto: Some(0),
+            ..link_peer(&r_local, addr)
+        },
+        Peer::at(addr),
+    ] {
+        let r = open_link(&peer, &me, None, LinkDir::Both, LinkAi::Ask, &mut |_| {});
+        assert!(matches!(r, Err(Error::Input(_))), "{peer:?}: {r:?}");
+    }
+    // close_link forgets the local link first, even when the peer cannot be told.
+    let stale_id = "b".repeat(32);
+    let stale = Link::new(
+        &stale_id,
+        "rx",
+        "Receiver",
+        [1u8; 32],
+        LinkDir::Both,
+        LinkAi::Ask,
+        true,
+    );
+    links_of(&me).table.insert(stale).unwrap();
+    let r = close_link(&stale_id, &peer_at(&r_local, addr), &me, None, &mut |_| {});
+    assert!(matches!(r, Err(Error::Input(_))), "{r:?}");
+    assert!(links_of(&me).table.get(&stale_id).is_none());
+    let no_links = local("tx", "Sender");
+    let r = open_link(
+        &link_peer(&r_local, addr),
+        &no_links,
+        None,
+        LinkDir::Both,
+        LinkAi::Ask,
+        &mut |_| {},
+    );
+    assert!(matches!(r, Err(Error::Input(_))), "{r:?}");
+    // The receiver has no link table: declined.
+    let r = open_link(
+        &link_peer(&r_local, addr),
+        &me,
+        None,
+        LinkDir::Both,
+        LinkAi::Ask,
+        &mut |_| {},
+    );
+    assert_eq!(
+        r.unwrap(),
+        LinkOpenOutcome::Declined(Some("declined".into()))
+    );
+
+    // v0 session carrying a link: invalid_offer.
+    let (addr, _out, rx, _r) = start_link_receiver(LinkRx::new(true, true));
+    let mut s = TcpStream::connect(addr).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let offer = Offer {
+        link: Some(LinkField::open(&"a".repeat(32), LinkDir::Both, LinkAi::Ask)),
+        ..Offer::files(device("tx", "S"), Vec::new())
+    };
+    protocol::write_json(&mut s, &offer).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("invalid_offer"));
+    // Even with an unknown `op` (not parseable as an Offer).
+    let mut s = TcpStream::connect(addr).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let raw = serde_json::json!({"sender": device("tx", "S"), "files": [],
+        "link": {"op": "reopen", "id": "a".repeat(32)}});
+    protocol::write_json(&mut s, &raw).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("invalid_offer"));
+    assert!(rx.link_requests.lock().unwrap().is_empty());
+}
+
+/// Spec §8.4: a session that claims a linked device's id with another key is refused on
+/// both sides, and the link stays (only its real peer, bye, silence or the user end it).
+#[test]
+fn key_mismatch_is_refused_and_the_link_stays() {
+    let (addr, _out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Auto);
+    assert!(links_of(&r_local).table.get(&link.id).is_some());
+
+    // Same id "tx", new key, the old link id: KeyChanged, refused; the link is still there.
+    let impostor = local("tx", "Sender").with_links(Links::new());
+    links_of(&impostor).table.insert(link.clone()).unwrap();
+    let r = send_message(
+        &peer,
+        &impostor,
+        None,
+        Some(&link.id),
+        TextKind::Text,
+        "hi",
+        &mut |_| {},
+    );
+    assert_eq!(
+        r.unwrap(),
+        LinkSendOutcome::Declined(Some("declined".into())),
+        "KeyChanged is declined before any link rule"
+    );
+    assert!(links_of(&r_local).table.get(&link.id).is_some());
+    assert!(rx.received.lock().unwrap().is_empty());
+    // Not even a plain file offer from that id + key gets through while the link exists
+    // (the trust store did not pin "tx" here: the link's key is enough).
+    let (addr_b, _ob, rx_b, r_b) = start_link_receiver_as(
+        LinkRx::new(true, true),
+        local("rxb", "RB").with_links(Links::new()),
+    );
+    let peer_b = link_peer(&r_b, addr_b);
+    let link_b = open(&peer_b, &me, LinkDir::Both, LinkAi::Auto);
+    r_b.trust.forget("tx").unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"x").unwrap();
+    let r = send_files(addr_b, &impostor, &[file.path().to_path_buf()], &mut |_| {});
+    assert_eq!(r.unwrap(), SendOutcome::Declined(Some("declined".into())));
+    assert_eq!(*rx_b.decide_calls.lock().unwrap(), 0, "never asked");
+    assert!(links_of(&r_b).table.get(&link_b.id).is_some());
+
+    // Sender side: the peer at that id answers with another key → nothing sent, link kept.
+    let (addr2, _o2, _rx2, _r2) = start_link_receiver(LinkRx::new(true, true));
+    let me2 = local("tx2", "S2").with_links(Links::new());
+    let fake = Link::new(
+        &link.id,
+        "rx",
+        "Receiver",
+        [9u8; 32],
+        LinkDir::Both,
+        LinkAi::Auto,
+        true,
+    );
+    links_of(&me2).table.insert(fake).unwrap();
+    let peer2 = link_peer(&r_local, addr2);
+    let r = send_message(
+        &peer2,
+        &me2,
+        None,
+        Some(&link.id),
+        TextKind::Text,
+        "hi",
+        &mut |_| {},
+    );
+    assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
+    assert_eq!(links_of(&me2).table.list().len(), 1);
+    // Plain files to that id are refused too while the link pins another key.
+    let r = send_files(addr2, &me2, &[file.path().to_path_buf()], &mut |_| {});
+    assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
+
+    // The sender remembers the receiver's key; the receiver comes back with a new one: the
+    // handshake stops with KeyChanged; the link stays (it ends by the idle rule or the user).
+    let rx3 = || local("rx3", "R3").with_links(Links::new());
+    let (addr3, _o3, _x3, r3) = start_link_receiver_as(LinkRx::new(true, true), rx3());
+    let link3 = open(&link_peer(&r3, addr3), &me, LinkDir::Both, LinkAi::Auto);
+    let (addr4, _o4, _x4, r4) = start_link_receiver_as(LinkRx::new(true, true), rx3());
+    let r = send_message(
+        &link_peer(&r4, addr4),
+        &me,
+        None,
+        Some(&link3.id),
+        TextKind::Text,
+        "hi",
+        &mut |_| {},
+    );
+    assert!(matches!(r, Err(Error::KeyChanged(_))), "{r:?}");
+    assert!(links_of(&me).table.get(&link3.id).is_some());
+}
+
+/// Spec §8.4 with discovery: `bye` ends a link at once; datagrams keep it alive
+/// (`last_heard`); the callback path (spec §6) carries links too.
+#[test]
+fn links_follow_discovery_and_callbacks() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
+    let mut cfg = DiscoveryConfig::new(r_local.device.clone(), addr.port());
+    cfg.bind_port = 0;
+    cfg.use_multicast = false;
+    cfg.links = true;
+    let r_disc = Discovery::start(cfg).unwrap();
+    let handler: Arc<dyn ReceiveHandler> = rx.clone();
+    accept_callbacks(&r_disc, out.path().to_path_buf(), r_local.clone(), handler);
+    links_of(&r_local).table.watch(&r_disc);
+
+    let me = local("tx", "Sender").with_links(Links::new());
+    let s_disc = {
+        let mut cfg = DiscoveryConfig::new(me.device.clone(), 1);
+        cfg.bind_port = 0;
+        cfg.use_multicast = false;
+        cfg.links = true;
+        cfg.seeds = vec![SocketAddr::from(([127, 0, 0, 1], r_disc.local_port()))];
+        Discovery::start(cfg).unwrap()
+    };
+    links_of(&me).table.watch(&s_disc);
+    let mut peer = s_disc.wait_for_peers(1, Duration::from_secs(3)).remove(0);
+    assert_eq!((peer.links, peer.crypto), (Some(1), Some(1)));
+    assert!(peer.supports_links());
+    peer.addr.set_port(closed_port()); // direct fails: the receiver connects back
+
+    let link = match open_link(
+        &peer,
+        &me,
+        Some(&s_disc),
+        LinkDir::Both,
+        LinkAi::Auto,
+        &mut |_| {},
+    )
+    .unwrap()
+    {
+        LinkOpenOutcome::Opened(l) => l,
+        other => panic!("{other:?}"),
+    };
+    let r = send_message(
+        &peer,
+        &me,
+        Some(&s_disc),
+        Some(&link.id),
+        TextKind::Text,
+        "via callback",
+        &mut |_| {},
+    );
+    assert_eq!(r.unwrap(), LinkSendOutcome::Delivered);
+    assert!(r_disc.last_heard("tx").is_some(), "the sender's datagrams");
+    assert!(s_disc.last_heard("rx").is_some());
+
+    // The sender's node goes away: its bye ends the receiver's link.
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let e2 = ended.clone();
+    links_of(&r_local)
+        .table
+        .on_end(Arc::new(move |l: &Link, why| {
+            e2.lock().unwrap().push((l.id.clone(), why))
+        }));
+    drop(s_disc);
+    for _ in 0..100 {
+        if !ended.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        ended.lock().unwrap().as_slice(),
+        &[(link.id.clone(), LinkEnd::Bye)]
+    );
+    assert!(r_disc.last_heard("tx").is_none());
 }
