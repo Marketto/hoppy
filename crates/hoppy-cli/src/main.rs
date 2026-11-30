@@ -141,17 +141,26 @@ enum MsgAction {
         /// Mark it as a prompt for an AI session on the other device.
         #[arg(long)]
         prompt: bool,
+        /// Channel (spec §8.5): only the reader of this channel on the other device gets it
+        /// (1–64 of A-Z a-z 0-9 . _ -; default: the default channel).
+        #[arg(long)]
+        channel: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Print received messages (kept in memory by the running Hoppy).
+    /// Print received messages (kept in memory by the running Hoppy). With `--channel`:
+    /// only that channel's messages not read yet, which are then taken (no other reader of
+    /// the channel gets them); without it: every message, nothing is taken.
     Recv {
         /// Wait up to this many seconds for a message (max 300).
         #[arg(long, default_value_t = 0)]
         wait: u64,
-        /// Only messages after this number (default: all those kept).
-        #[arg(long, default_value_t = 0)]
+        /// Only messages after this number (default: all those kept; not with --channel).
+        #[arg(long, default_value_t = 0, conflicts_with = "channel")]
         after: u64,
+        /// Read (and take) the unread messages of this channel; "" = the default channel.
+        #[arg(long)]
+        channel: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -179,6 +188,10 @@ enum Command {
         /// on the other side when the link allows it (`hoppy link list`).
         #[arg(long, conflicts_with_all = ["to", "no_direct", "pause"])]
         link: Option<String>,
+        /// Channel (spec §8.5), through the running Hoppy (needs --to DEVICE or --link): the
+        /// other device notes the delivery for the reader of that channel.
+        #[arg(long, conflicts_with_all = ["no_direct", "pause"])]
+        channel: Option<String>,
     },
     /// Receive files and stay visible to nearby devices.
     Receive {
@@ -363,8 +376,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Send {
             files,
             link: Some(link),
+            channel,
             ..
-        } => return cmd_send_on_link(files, &link),
+        } => return cmd_send_on_link(files, &link, channel.as_deref()),
+        Command::Send {
+            files,
+            to,
+            channel: Some(channel),
+            ..
+        } => {
+            let to = to.context("--channel needs --to DEVICE (or --link)")?;
+            return cmd_send_on_link(files, &to, Some(&channel));
+        }
         _ => {}
     }
     let identity = config::load_or_create()?;
@@ -926,6 +949,7 @@ fn cmd_msg(action: MsgAction) -> Result<()> {
             target,
             text,
             prompt,
+            channel,
             json,
         } => {
             let text = if text == "-" {
@@ -937,7 +961,7 @@ fn cmd_msg(action: MsgAction) -> Result<()> {
             };
             let kind = if prompt { "prompt" } else { "text" };
             let reply = client.request(json!({"cmd": "send_message", "to": target,
-                "text": text, "kind": kind, "requested_by": "cli"}))?;
+                "text": text, "kind": kind, "channel": channel, "requested_by": "cli"}))?;
             print_reply(&reply, json, |r| {
                 println!(
                     "✓ Delivered to {}{}",
@@ -950,18 +974,30 @@ fn cmd_msg(action: MsgAction) -> Result<()> {
                 );
             });
         }
-        MsgAction::Recv { wait, after, json } => {
+        MsgAction::Recv {
+            wait,
+            after,
+            channel,
+            json,
+        } => {
             let wait_ms = wait.min(control::MAX_WAIT_MS / 1000) * 1000;
-            let reply =
-                client.request(json!({"cmd": "inbox", "after": after, "wait_ms": wait_ms}))?;
+            let reply = client.request(inbox_request(after, wait_ms, channel.as_deref()))?;
             print_reply(&reply, json, |r| {
                 let list = r["messages"].as_array().cloned().unwrap_or_default();
                 if list.is_empty() {
                     eprintln!("No messages.");
                 }
                 for m in &list {
+                    let body = match m["paths"].as_array() {
+                        Some(paths) => paths
+                            .iter()
+                            .map(|p| format!("  {}", display_text(p.as_str().unwrap_or(""), 400)))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        None => hoppy::mcp::clean_text(m["text"].as_str().unwrap_or("")),
+                    };
                     println!(
-                        "#{} {} from {}{}:\n{}",
+                        "#{} {} from {}{}{}:\n{}",
                         m["seq"],
                         m["kind"].as_str().unwrap_or("text"),
                         display_name(m["from_name"].as_str().unwrap_or("")),
@@ -969,7 +1005,8 @@ fn cmd_msg(action: MsgAction) -> Result<()> {
                             .as_str()
                             .map(|l| format!(" (link {l})"))
                             .unwrap_or_default(),
-                        hoppy::mcp::clean_text(m["text"].as_str().unwrap_or(""))
+                        channel_note(m["channel"].as_str().unwrap_or("")),
+                        body
                     );
                 }
             });
@@ -978,8 +1015,20 @@ fn cmd_msg(action: MsgAction) -> Result<()> {
     Ok(())
 }
 
-/// `hoppy send --link`: files on a link, through the running receiver.
-fn cmd_send_on_link(files: Vec<PathBuf>, link: &str) -> Result<()> {
+/// The control request of `hoppy msg recv` (pure: tested). With a channel the unread
+/// messages of that channel are taken (spec §8.5).
+fn inbox_request(after: u64, wait_ms: u64, channel: Option<&str>) -> serde_json::Value {
+    match channel {
+        Some(c) => serde_json::json!({"cmd": "inbox", "channel": c, "consume": true,
+            "wait_ms": wait_ms, "requested_by": "cli"}),
+        None => serde_json::json!({"cmd": "inbox", "after": after, "wait_ms": wait_ms,
+            "requested_by": "cli"}),
+    }
+}
+
+/// `hoppy send --link` / `--to DEVICE --channel`: files through the running receiver (on
+/// the link with that device, if any). `to`: a link id or a device.
+fn cmd_send_on_link(files: Vec<PathBuf>, link: &str, channel: Option<&str>) -> Result<()> {
     if files.is_empty() {
         bail!("nothing to send: pass one or more files");
     }
@@ -993,7 +1042,7 @@ fn cmd_send_on_link(files: Vec<PathBuf>, link: &str) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let client = control::Client::connect()?;
     let reply = client.request(serde_json::json!({"cmd": "send_files", "to": link,
-        "paths": paths, "requested_by": "cli"}))?;
+        "paths": paths, "channel": channel, "requested_by": "cli"}))?;
     println!(
         "✓ Delivered {} file(s) to {}{}",
         paths.len(),
@@ -1005,6 +1054,15 @@ fn cmd_send_on_link(files: Vec<PathBuf>, link: &str) -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// " (channel NAME)" for a message on a channel (spec §8.5), "" for the default one.
+fn channel_note(channel: &str) -> String {
+    if hoppy_core::protocol::is_valid_channel(channel) {
+        format!(" (channel {channel})")
+    } else {
+        String::new()
+    }
 }
 
 /// `hoppy receive` answers given on the command line instead of asking.
@@ -1293,10 +1351,11 @@ impl ReceiveHandler for CliReceiver {
         message: &Message,
     ) -> MessageAnswer {
         let body = format!(
-            "{} ({}) sends a {}:\n{}\n{}",
+            "{} ({}) sends a {}{}:\n{}\n{}",
             display_name(&offer.sender.name),
             from.ip(),
             message.kind.as_str(),
+            channel_note(offer.channel.as_deref().unwrap_or("")),
             display_text(&message.text, 2000),
             security_line(session)
         );
@@ -1326,10 +1385,11 @@ impl ReceiveHandler for CliReceiver {
 
     fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {
         println!(
-            "✉ {} #{} from {}: {}",
+            "✉ {} #{} from {}{}: {}",
             entry.kind.as_str(),
             entry.seq,
             display_name(&entry.from_name),
+            channel_note(&entry.channel),
             display_text(&entry.text, 2000)
         );
     }
@@ -1428,9 +1488,15 @@ mod tests {
                 target: "PC-B".into(),
                 text: "-".into(),
                 prompt: true,
+                channel: None,
                 json: false
             }
         );
+        let Command::Msg { action } = parse(&["msg", "send", "PC-B", "hi", "--channel", "site"])
+        else {
+            panic!()
+        };
+        assert!(matches!(action, MsgAction::Send { channel: Some(c), .. } if c == "site"));
         let Command::Msg { action } = parse(&["msg", "recv", "--wait", "30", "--after", "4"])
         else {
             panic!()
@@ -1440,9 +1506,34 @@ mod tests {
             MsgAction::Recv {
                 wait: 30,
                 after: 4,
+                channel: None,
                 json: false
             }
         );
+        let Command::Msg { action } = parse(&["msg", "recv", "--channel", "site"]) else {
+            panic!()
+        };
+        let MsgAction::Recv { channel, .. } = action else {
+            panic!()
+        };
+        assert_eq!(
+            inbox_request(0, 0, channel.as_deref()),
+            serde_json::json!({"cmd": "inbox", "channel": "site", "consume": true,
+                               "wait_ms": 0, "requested_by": "cli"})
+        );
+        assert_eq!(inbox_request(4, 1000, None)["after"], 4);
+        assert!(
+            Cli::try_parse_from(["hoppy", "msg", "recv", "--channel", "a", "--after", "3"])
+                .is_err(),
+            "--after lists, --channel takes"
+        );
+        assert!(matches!(
+            parse(&["send", "--to", "PC-B", "--channel", "site", "a.txt"]),
+            Command::Send {
+                channel: Some(_),
+                ..
+            }
+        ));
         assert!(matches!(
             parse(&["mcp", "--install"]),
             Command::Mcp { install: true }

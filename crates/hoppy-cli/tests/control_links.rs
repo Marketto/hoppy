@@ -249,6 +249,82 @@ fn control_channel_end_to_end() {
         std::fs::read(b.files.path().join("auto.txt")).unwrap(),
         b"auto"
     );
+    // Channels (spec §8.5): two AI sessions on each PC, each reading only its own channel.
+    let site_reader = {
+        let c = b.client.clone();
+        thread::spawn(move || {
+            c.request(ai(
+                json!({"cmd": "inbox", "channel": "site", "consume": true,
+                                 "wait_ms": 10_000}),
+            ))
+        })
+    };
+    for (channel, text) in [("app", "for app"), ("site", "for site")] {
+        let sent = a
+            .client
+            .request(ai(
+                json!({"cmd": "send_message", "to": "PC-B", "text": text,
+                                "kind": "prompt", "channel": channel}),
+            ))
+            .unwrap();
+        assert_eq!(sent["via"], "link");
+    }
+    let site = site_reader.join().unwrap().unwrap();
+    assert_eq!(site["messages"].as_array().unwrap().len(), 1, "{site}");
+    assert_eq!(site["messages"][0]["text"], "for site");
+    assert_eq!(site["messages"][0]["channel"], "site");
+    let chan_file = src.path().join("chan.txt");
+    std::fs::write(&chan_file, b"chan").unwrap();
+    a.client
+        .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                           "paths": [chan_file.to_str().unwrap()], "channel": "app"})))
+        .unwrap();
+    let take = |channel: &str| {
+        b.client
+            .request(ai(
+                json!({"cmd": "inbox", "channel": channel, "consume": true,
+                                "wait_ms": 5_000}),
+            ))
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let app = take("app");
+    assert_eq!(app[0]["text"], "for app");
+    let app = if app.len() == 1 {
+        take("app")
+    } else {
+        app[1..].to_vec()
+    };
+    assert_eq!(app[0]["kind"], "files", "{app:?}");
+    assert_eq!(app[0]["names"], json!(["chan.txt"]));
+    let path = app[0]["paths"][0].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"chan");
+    let none = b
+        .client
+        .request(ai(
+            json!({"cmd": "inbox", "channel": "site", "consume": true}),
+        ))
+        .unwrap();
+    assert!(
+        none["messages"].as_array().unwrap().is_empty(),
+        "taken once"
+    );
+    let e = b
+        .client
+        .request(json!({"cmd": "inbox", "channel": "a b", "consume": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("channel"), "{e}");
+    let e = a
+        .client
+        .request(json!({"cmd": "send_message", "to": "PC-B", "text": "x", "channel": "a/b"}))
+        .unwrap_err();
+    assert!(e.to_string().contains("channel"), "{e}");
+    // The default channel still holds the first prompt (not taken by the channel readers).
+    let default = take("");
+    assert_eq!(default[0]["text"], "run the tests\nplease");
+
     let m = &inbox["messages"][0];
     assert_eq!(m["text"], "run the tests\nplease");
     assert_eq!(

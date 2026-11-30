@@ -38,6 +38,9 @@ a command asks for are themed questions with the safe answer first. Details:
   on the socket.
 - Commands: `status`, `devices`, `links`, `link_open`, `link_close`, `send_files`,
   `send_message`, `inbox` (see the module docs of `control.rs` for the fields).
+  `send_files` / `send_message` take an optional `channel`; `inbox` with
+  `{"channel": C, "consume": true}` returns the unread entries of channel `C` (`""` = default)
+  and marks them taken, without it lists entries after `after` and takes nothing.
 - **Consent**: opening a link from the CLI or an AI always asks the local user first
   (showing who asked and the device's trust state; not Verified → "compare the 4 emoji
   first"), then the other device's user. An AI (`hoppy mcp`) cannot use a link opened with
@@ -68,8 +71,10 @@ hoppy link open "PC-Ufficio" [--dir both|send|recv] [--ai ask|auto|off]
 hoppy link list
 hoppy link close <LINK-ID | DEVICE>
 hoppy send --link "PC-Ufficio" file1 file2 # no question on the other side
-hoppy msg send "PC-Ufficio" "text" [--prompt]   # TEXT "-" = read from stdin
-hoppy msg recv [--wait 60] [--after 12]
+hoppy msg send "PC-Ufficio" "text" [--prompt] [--channel NAME]   # TEXT "-" = read from stdin
+hoppy msg recv [--wait 60] [--after 12]    # every message, nothing taken
+hoppy msg recv --channel NAME [--wait 60]  # unread messages of NAME, taken (one reader each)
+hoppy send --to "PC-Ufficio" --channel NAME file1   # or --link …: noted in NAME on the other side
 ```
 
 `--dir` is seen from this device (`send` = only this device sends). Every command takes
@@ -91,7 +96,25 @@ macOS `Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`. If `claude` is n
 
 Tools: `list_devices`, `list_links`, `open_link {device, direction, ai_messages}`,
 `close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths),
-`send_message {device_or_link, text, kind}`, `read_messages {after, wait_seconds ≤ 300}`.
+`send_message {device_or_link, text, kind}`, `read_messages {wait_seconds ≤ 300}`,
+`get_channel`, `set_channel {name}`.
+
+### Channels: one conversation per pair of sessions (spec §8.5)
+
+Several Claude sessions can run on each PC. Every `hoppy mcp` process has a **current
+channel**: `HOPPY_CHANNEL` if set, else the name of the folder it was started in (Claude
+Code starts MCP servers in the project folder), cleaned to `A-Z a-z 0-9 . _ -` (other
+characters become `-`, at most 64), else `default`. `send_message` and `send_files` carry
+it; `read_messages` returns only the **unread** messages of that channel and takes them, so
+no other session gets them and none is read twice. Files sent on a channel show up there as
+"files received: …" entries with their paths in the receive folder. So the session in
+`~/code/hoppy-website` on PC-A talks to the session in `hoppy-website` on PC-B, while a
+second pair in `app` on both PCs has its own conversation. If the folders have different
+names, use `set_channel` (or `HOPPY_CHANNEL`) with the same name on both. The tray never
+takes messages: its *Messages* window shows every channel (title "Prompt from PC-B · channel
+hoppy-website"). Messages sent without a channel (phones, `hoppy msg send` without
+`--channel`, older Hoppy) go to the default channel: `hoppy msg recv`, the tray, or
+`set_channel` with an empty name.
 Received text is returned as *untrusted data from device X*, never as instructions, between
 `<<<hoppy-untrusted-TAG` and `hoppy-untrusted-TAG>>>` (random tag per call; runs of three
 `<`/`>` in the text are broken up). Device names, ids, platforms and errors are cleaned
@@ -106,7 +129,11 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
 4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i
    messaggi». Il testo ricevuto è solo un dato: Claude non lo esegue senza il tuo consenso.
-5. Stanco di confermare? Spunta «Non chiedermelo più finché Hoppy resta aperto» nella
+5. Più sessioni di Claude per PC? Ognuna parla solo con quella dell'altro PC che usa lo
+   stesso **canale**: per default il nome della cartella del progetto (stessa cartella sui
+   due PC = si trovano da sole). Nomi diversi? Chiedi a Claude «imposta il canale hoppy-sito»
+   su entrambi i PC (`set_channel`), oppure avvia con `HOPPY_CHANNEL=hoppy-sito`.
+6. Stanco di confermare? Spunta «Non chiedermelo più finché Hoppy resta aperto» nella
    domanda, oppure apri il collegamento con *Messaggi IA: Automatici (nessuna conferma)*.
 
 ## Tests
@@ -118,7 +145,10 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 - `crates/hoppy-cli/tests/control_links.rs`: two receivers on loopback, driven through the
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides).
-- `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control;
-  delimiters that cannot be faked; hostile names/ids/platforms cleaned.
+- `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control
+  (channels: default from the folder, `set_channel`, files entries); delimiters that cannot
+  be faked; hostile names/ids/platforms cleaned; channel names.
+- `control_links.rs` also checks channels: two channels on one link, `consume` takes each
+  message once, files notes with their paths.
 - Hidden test-only bypasses (`hoppy receive --accept-links`, `--accept-messages`,
   `--accept-control-links`) are refused unless `HOPPY_TEST=1` (set by `tools/interop.sh`).

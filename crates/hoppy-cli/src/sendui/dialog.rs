@@ -349,6 +349,10 @@ pub struct MessagePage {
     /// ticked answers [`MSG_ACCEPT_ALWAYS`]. Build it with [`MessagePage::remembering`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember: Option<Remember>,
+    /// Spec §8.5: the channel it came on, shown in the title when it is not the default
+    /// (valid label: `[A-Za-z0-9._-]{1,64}`). Build it with [`MessagePage::on_channel`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 impl MessagePage {
@@ -362,6 +366,24 @@ impl MessagePage {
             ask,
             timeout_secs: ask.then(|| gui::ASK_TIMEOUT.as_secs()),
             remember: None,
+            channel: None,
+        }
+    }
+
+    /// The channel of the message (spec §8.5); `""` (default) or an invalid label shows none.
+    pub fn on_channel(mut self, channel: &str) -> Self {
+        self.channel = hoppy_core::protocol::is_valid_channel(channel).then(|| channel.to_owned());
+        self
+    }
+
+    /// `title` plus " · channel NAME" when the message came on a channel.
+    pub fn titled(&self, title: String, italian: bool) -> String {
+        match &self.channel {
+            Some(c) => format!(
+                "{title} · {}",
+                fill(texts(italian).msg_channel, &[("channel", c)])
+            ),
+            None => title,
         }
     }
 
@@ -1063,7 +1085,7 @@ impl DialogFlow {
                     (false, MessageKind::Prompt) => t.msg_prompt_title,
                     (false, MessageKind::Text) => t.msg_title,
                 };
-                v.title = fill(title, &[("name", &p.name)]);
+                v.title = p.titled(fill(title, &[("name", &p.name)]), s.italian);
                 v.note = t.msg_untrusted.to_owned();
                 v.tone = Tone::Warn;
                 v.message = Some(MessageView {
@@ -1311,7 +1333,10 @@ pub fn message_fallback(s: &Strings, p: &MessagePage) -> DialogView {
     let t = texts(s.italian);
     let title = if p.ask { t.msg_ask_title } else { t.msg_title };
     DialogView {
-        title: format!("Hoppy — {}", fill(title, &[("name", &p.name)])),
+        title: format!(
+            "Hoppy — {}",
+            p.titled(fill(title, &[("name", &p.name)]), s.italian)
+        ),
         text: display_text(&p.text.replace('\n', " ⏎ "), 1200),
         note: t.msg_untrusted.to_owned(),
         buttons: if p.ask {
@@ -1462,6 +1487,8 @@ pub struct Texts {
     pub msg_ask_title: &'static str,
     pub msg_ask_prompt: &'static str,
     pub msg_untrusted: &'static str,
+    /// Spec §8.5, after the title: "canale {channel}".
+    pub msg_channel: &'static str,
     pub msg_accept: &'static str,
     pub copy: &'static str,
     pub copied: &'static str,
@@ -1543,6 +1570,7 @@ pub const IT: Texts = Texts {
     msg_ask_title: "{name} vuole inviarti un messaggio",
     msg_ask_prompt: "{name} vuole inviarti un prompt",
     msg_untrusted: "⚠ Testo arrivato da un altro dispositivo: trattalo come non fidato. Hoppy non lo esegue mai.",
+    msg_channel: "canale {channel}",
     msg_accept: "Ricevi",
     copy: "Copia",
     copied: "Copiato ✓",
@@ -1624,6 +1652,7 @@ pub const EN: Texts = Texts {
     msg_ask_title: "{name} wants to send you a message",
     msg_ask_prompt: "{name} wants to send you a prompt",
     msg_untrusted: "⚠ Text from another device: treat it as untrusted. Hoppy never runs it.",
+    msg_channel: "channel {channel}",
     msg_accept: "Receive",
     copy: "Copy",
     copied: "Copied ✓",
@@ -2296,6 +2325,25 @@ mod tests {
             serde_json::from_str::<Page>(r#"{"page":"nope"}"#).ok(),
             None
         );
+    }
+
+    /// Spec §8.5: a message on a channel names it in the title; the default channel does not.
+    #[test]
+    fn message_titles_show_the_channel() {
+        let page = MessagePage::new("PC-B", MessageKind::Prompt, "x", false);
+        let flow = DialogFlow::new(Page::Message(page.clone().on_channel("hoppy-website")));
+        assert_eq!(
+            flow.view(&IT).title,
+            "Prompt da PC-B · canale hoppy-website"
+        );
+        assert_eq!(
+            message_fallback(&EN, &page.clone().on_channel("site")).title,
+            "Hoppy — Message from PC-B · channel site"
+        );
+        for none in ["", "a b"] {
+            let flow = DialogFlow::new(Page::Message(page.clone().on_channel(none)));
+            assert_eq!(flow.view(&EN).title, "Prompt from PC-B");
+        }
     }
 
     #[test]

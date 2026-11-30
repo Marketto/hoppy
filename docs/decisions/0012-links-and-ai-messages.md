@@ -115,3 +115,20 @@ messages. `hoppy mcp` picks its channel from `HOPPY_CHANNEL`, else the name of t
 Claude Code runs in (so the two sessions of the same project on two PCs pair up by
 themselves), and a `set_channel` tool changes it.
 
+
+Implementation notes (channels):
+- Core (`hoppy_core`): `Offer::channel` (wire order sender, files, link, channel, message),
+  `protocol::is_valid_channel`, `LINKS_VERSION = 2` (`Peer::supports_links` still `links ≥ 1`).
+  Senders: `send_message(.., link_id, channel, ..)`, `send_files_on_link(.., channel, ..)`,
+  `send_files_on_channel` (no link; encrypted, `links ≥ 1` peers). `InboxEntry` has `channel`
+  (`""` = default), `kind: InboxKind::{Message(TextKind), Files { names, dir }}` and `taken`;
+  `Inbox::take(channel, wait)` hands each entry of a channel to one reader, `since`/`wait_since`
+  still list everything (UIs). A files note is added only when every file of an offer with a
+  `channel` arrived, after the Result. Python (`tools/hoppy_ref.py`) and Kotlin match it.
+- Control channel: `send_files`/`send_message` take `channel`; `inbox {channel, consume: true}`
+  takes. CLI: `hoppy msg send|recv --channel`, `hoppy send --to|--link … --channel`.
+- `hoppy mcp`: channel = `HOPPY_CHANNEL`, else the cleaned base name of its working folder,
+  else `default`; `read_messages` takes only that channel (no `after` any more); new tools
+  `get_channel`, `set_channel` (empty name = the default channel).
+- Tray: reads without taking; message balloons and windows add "· channel NAME" for a
+  non-default channel; files notes are not shown as messages (the files balloon already is).

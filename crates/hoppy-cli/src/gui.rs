@@ -37,7 +37,7 @@
 //!   `ui::ask_offer`.
 //! - `hoppyw dialog`: one themed dialog for another hoppyw process (`sendui::host`).
 //! - Links and messages (spec §8, ADR 0012), in memory only (they end when the tray quits;
-//!   on Quit each peer gets a best-effort `close`): the tray announces `"links":1`, asks
+//!   on Quit each peer gets a best-effort `close`): the tray announces `"links":2`, asks
 //!   about link requests and messages with the themed pages (`GuiReceiver`), runs the local
 //!   control channel for `hoppy link|msg` and `hoppy mcp` (`control.rs`, `GuiControlUi`:
 //!   every link asked by an AI or a command is confirmed here first), and offers "Link to a
@@ -1541,6 +1541,7 @@ impl ReceiveHandler for GuiReceiver {
             &message.text,
             true,
         )
+        .on_channel(offer.channel.as_deref().unwrap_or(""))
         .remembering(self.s, link.is_some());
         let answer = host::ask_message(&page, &DialogLive::new());
         diag::log(format!(
@@ -1558,6 +1559,9 @@ impl ReceiveHandler for GuiReceiver {
     }
 
     fn message_received(&self, from: SocketAddr, entry: &InboxEntry) {
+        let Some(kind) = entry.kind.text_kind() else {
+            return; // files notes (spec §8.5) are for channel readers; `finished` notifies
+        };
         diag::log(format!(
             "links: {} #{} delivered from {}",
             entry.kind.as_str(),
@@ -1582,12 +1586,16 @@ impl ReceiveHandler for GuiReceiver {
             return;
         }
         let name = display_name(&entry.from_name);
-        let title = match entry.kind {
+        let title = match kind {
             TextKind::Prompt => self.s.prompt_received_title,
             _ => self.s.msg_received_title,
         };
+        // "Prompt da PC-B · canale hoppy-website" (spec §8.5; the default channel shows none).
+        let title = MessagePage::new(&name, kind_of(kind), "", false)
+            .on_channel(&entry.channel)
+            .titled(fill(title, &[("name", &name)]), self.s.italian);
         self.push(Notice {
-            title: fill(title, &[("name", &name)]),
+            title,
             text: self.s.msg_received_text.to_owned(),
             error: false,
             action: BalloonAction::Message(entry.seq),
@@ -2053,8 +2061,14 @@ impl LinkCtx {
         let auto_changed = self.auto_devices.swap(auto, Ordering::SeqCst) != auto;
         let links = self.table().list().len();
         let inbox = self.inbox();
-        let messages = inbox.len();
-        let unread = inbox.since(self.seen.load(Ordering::SeqCst)).len();
+        // Messages only: files notes of channels (spec §8.5) are not shown by the tray. The
+        // tray only reads (never `take`): the MCP server of each channel still gets them.
+        let messages = inbox.since(0).iter().filter(|e| e.is_message()).count();
+        let unread = inbox
+            .since(self.seen.load(Ordering::SeqCst))
+            .iter()
+            .filter(|e| e.is_message())
+            .count();
         let old = (
             self.links.swap(links, Ordering::SeqCst),
             self.messages.swap(messages, Ordering::SeqCst),
@@ -2696,31 +2710,39 @@ impl Ctx {
                 return;
             };
             let inbox = lc.inbox();
+            // Messages only (no files notes); reading never takes them (spec §8.5).
+            let messages = |after: u64| -> Vec<InboxEntry> {
+                inbox
+                    .since(after)
+                    .into_iter()
+                    .filter(InboxEntry::is_message)
+                    .collect()
+            };
             let entries: Vec<InboxEntry> = match seq {
-                Some(seq) => inbox
-                    .since(seq.saturating_sub(1))
+                Some(seq) => messages(seq.saturating_sub(1))
                     .into_iter()
                     .filter(|e| e.seq == seq)
                     .collect(),
                 None => {
-                    let unread = inbox.since(lc.seen.load(Ordering::SeqCst));
+                    let unread = messages(lc.seen.load(Ordering::SeqCst));
                     if unread.is_empty() {
-                        inbox.since(0).into_iter().last().into_iter().collect()
+                        messages(0).into_iter().last().into_iter().collect()
                     } else {
                         unread.into_iter().take(MESSAGES_PER_CLICK).collect()
                     }
                 }
             };
             for e in entries {
+                let Some(kind) = e.kind.text_kind() else {
+                    continue;
+                };
                 lc.mark_seen(e.seq);
                 lc.refresh();
                 ctx.waker.wake();
-                host::show_message(&MessagePage::new(
-                    &e.from_name,
-                    kind_of(e.kind),
-                    &e.text,
-                    false,
-                ));
+                host::show_message(
+                    &MessagePage::new(&e.from_name, kind_of(kind), &e.text, false)
+                        .on_channel(&e.channel),
+                );
             }
         });
     }
@@ -5084,6 +5106,7 @@ mod tests {
             },
             files: vec![file("../../a\u{202E}gpj.exe"), file("..")],
             link: None,
+            channel: None,
             message: None,
         };
         let body = offer_body(&EN, &offer, "10.0.0.9:1".parse().unwrap());
@@ -5120,6 +5143,7 @@ mod tests {
                 size: 3,
             }],
             link: None,
+            channel: None,
             message: None,
         }
     }

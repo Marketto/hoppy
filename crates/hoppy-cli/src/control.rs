@@ -25,10 +25,15 @@
 //!
 //! Commands (see [`ControlState::handle`]): `status`, `devices`, `links`,
 //! `link_open {device, dir: send|recv|both (this device's view), ai: off|ask|auto}`,
-//! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute]}`,
-//! `send_message {to | device | link, text, kind: text|prompt}`,
-//! `inbox {after, wait_ms ≤ 300000}`. A device is an id or a (case-insensitive) name; `to`
-//! is a link id or a device.
+//! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute], channel?}`,
+//! `send_message {to | device | link, text, kind: text|prompt, channel?}`,
+//! `inbox {after, wait_ms ≤ 300000, channel?, consume?}`. A device is an id or a
+//! (case-insensitive) name; `to` is a link id or a device. `channel` (spec §8.5): a label of
+//! 1–64 `[A-Za-z0-9._-]`, `""`/absent = the default channel. `inbox` with `consume: true`
+//! returns the entries of `channel` that no reader took yet and marks them taken (one AI
+//! session per channel: `hoppy mcp`, `hoppy msg recv --channel`); without it, it lists the
+//! entries after `after` (of `channel` only, when given) and changes nothing (UIs). Entries
+//! with `kind: "files"` note files delivered on a channel (`names`, `paths`, empty `text`).
 //!
 //! Consent rules: `link_open` from this channel **always** asks the local user first
 //! ([`ControlUi::confirm_ai_link`], showing who asked and the trust state); the peer's user
@@ -71,9 +76,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use hoppy_core::protocol::{new_token, tokens_equal};
 use hoppy_core::{
-    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome, LinkSendOutcome,
-    Local, Peer, Progress, SendOutcome, TextKind, TrustState, close_link, open_link,
-    send_files_on_link, send_message, send_to_peer,
+    Discovery, Error, InboxEntry, InboxKind, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome,
+    LinkSendOutcome, Local, Peer, Progress, SendOutcome, TextKind, TrustState, close_link,
+    open_link, send_files_on_channel, send_files_on_link, send_message, send_to_peer,
 };
 use serde_json::{Value, json};
 
@@ -693,17 +698,43 @@ pub fn link_json(l: &Link) -> Value {
     })
 }
 
-/// JSON view of an inbox message (text as received: untrusted, not sanitized).
+/// JSON view of an inbox entry (text as received: untrusted, not sanitized). `channel`:
+/// `""` = default. A files note (`kind: "files"`) adds `names` (published, already cleaned
+/// by spec §4) and `paths` (where they are on this computer).
 pub fn message_json(e: &InboxEntry) -> Value {
-    json!({
+    let mut v = json!({
         "seq": e.seq,
         "from_id": e.from_id,
         "from_name": e.from_name,
         "link_id": e.link_id,
+        "channel": e.channel,
         "kind": e.kind.as_str(),
         "text": e.text,
         "received_unix": unix(e.received),
-    })
+    });
+    if let InboxKind::Files { names, dir } = &e.kind {
+        v["names"] = json!(names);
+        v["paths"] = json!(
+            names
+                .iter()
+                .map(|n| dir.join(n).to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
+    }
+    v
+}
+
+/// The optional `channel` of a request (spec §8.5): `None` = default.
+pub fn channel_arg(req: &Value) -> Result<Option<String>> {
+    match &req["channel"] {
+        Value::Null => Ok(None),
+        Value::String(c) if c.is_empty() => Ok(None),
+        Value::String(c) if hoppy_core::protocol::is_valid_channel(c) => Ok(Some(c.clone())),
+        _ => bail!(
+            "\"channel\" is 1 to {} characters among A-Z a-z 0-9 . _ -",
+            hoppy_core::protocol::MAX_CHANNEL_LEN
+        ),
+    }
 }
 
 /// Where a send goes: a peer, and the link to use (if any).
@@ -750,7 +781,7 @@ impl ControlState {
             "link_close" => self.link_close(req),
             "send_files" => self.send_files(req),
             "send_message" => self.send_message(req),
-            "inbox" => Ok(self.inbox(req)),
+            "inbox" => self.inbox(req),
             "" => Err(anyhow!("missing \"cmd\"")),
             other => Err(anyhow!("unknown command {other:?}")),
         };
@@ -1063,6 +1094,7 @@ impl ControlState {
     }
 
     fn send_files(&self, req: &Value) -> Result<Value> {
+        let channel = channel_arg(req)?;
         let raw = req["paths"]
             .as_array()
             .filter(|a| !a.is_empty())
@@ -1123,6 +1155,7 @@ impl ControlState {
                     &target.peer,
                     &self.local,
                     Some(&self.discovery),
+                    channel.as_deref(),
                     &paths,
                     &mut |_| {},
                 )
@@ -1133,13 +1166,13 @@ impl ControlState {
                 )
             }
             None => {
-                let out = send_to_peer(
-                    &target.peer,
-                    &self.local,
-                    Some(&self.discovery),
-                    &paths,
-                    &mut |_| {},
-                )
+                let d = Some(&*self.discovery);
+                let out = match &channel {
+                    Some(c) => {
+                        send_files_on_channel(c, &target.peer, &self.local, d, &paths, &mut |_| {})
+                    }
+                    None => send_to_peer(&target.peer, &self.local, d, &paths, &mut |_| {}),
+                }
                 .map_err(friendly)?;
                 if let SendOutcome::Declined(r) = out {
                     bail!("{name} declined ({})", peer_reason(r.as_deref()));
@@ -1153,6 +1186,7 @@ impl ControlState {
 
     fn send_message(&self, req: &Value) -> Result<Value> {
         let text = req["text"].as_str().context("missing \"text\"")?;
+        let channel = channel_arg(req)?;
         let kind = match req["kind"].as_str() {
             Some("prompt") => TextKind::Prompt,
             _ => TextKind::Text,
@@ -1176,6 +1210,7 @@ impl ControlState {
             &self.local,
             Some(&self.discovery),
             link.map(|l| l.id.as_str()),
+            channel.as_deref(),
             kind,
             text,
             &mut |_| {},
@@ -1191,19 +1226,36 @@ impl ControlState {
         }))
     }
 
-    fn inbox(&self, req: &Value) -> Value {
+    fn inbox(&self, req: &Value) -> Result<Value> {
         let inbox = &self.links().inbox;
         let after = req["after"].as_u64().unwrap_or(0);
-        let wait = req["wait_ms"].as_u64().unwrap_or(0).min(MAX_WAIT_MS);
-        let found = if wait > 0 {
-            inbox.wait_since(after, Duration::from_millis(wait))
+        let wait = Duration::from_millis(req["wait_ms"].as_u64().unwrap_or(0).min(MAX_WAIT_MS));
+        let channel = channel_arg(req)?;
+        let found = if req["consume"].as_bool() == Some(true) {
+            // One reader per channel (spec §8.5): taken entries go to nobody else.
+            inbox.take(channel.as_deref().unwrap_or(""), wait)
+        } else if let Some(c) = &channel {
+            // A UI view of one channel: nothing is taken.
+            let deadline = Instant::now() + wait;
+            let mut cursor = after;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let batch = inbox.wait_since(cursor, left);
+                cursor = batch.last().map_or(cursor, |e| e.seq);
+                let mine: Vec<InboxEntry> = batch.into_iter().filter(|e| &e.channel == c).collect();
+                if !mine.is_empty() || Instant::now() >= deadline {
+                    break mine;
+                }
+            }
+        } else if !wait.is_zero() {
+            inbox.wait_since(after, wait)
         } else {
             inbox.since(after)
         };
-        json!({
+        Ok(json!({
             "messages": found.iter().map(message_json).collect::<Vec<_>>(),
             "last_seq": inbox.last_seq(),
-        })
+        }))
     }
 }
 

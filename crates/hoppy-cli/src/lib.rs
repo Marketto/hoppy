@@ -95,7 +95,7 @@ pub fn start_discovery_on(
     start_discovery_links(me, transfer_port, seeds, udp_port, false)
 }
 
-/// Like [`start_discovery_on`]; `links` announces `"links":1` (spec §8.1): only for a
+/// Like [`start_discovery_on`]; `links` announces `"links":2` (spec §8.1, §8.5): only for a
 /// receiver whose `Local` has links and whose handler answers link/message questions.
 pub fn start_discovery_links(
     me: &DeviceInfo,
