@@ -238,7 +238,7 @@ pub fn platform_label(raw: &str) -> String {
     }
 }
 
-/// Any `verify::DialogView` (texts already filled and cleaned by `gui.rs`).
+/// Any `verify::DialogView` (texts already filled and cleaned by `gui/`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogPage {
     pub kind: DialogKind,

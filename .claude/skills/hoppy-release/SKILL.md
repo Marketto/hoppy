@@ -39,7 +39,7 @@ Full reference: `docs/release.md`. Platform targets: `docs/platforms/macos-ios.m
 - "Come funziona" mockups are HTML/CSS/inline SVG, no screenshots. They evoke each OS
   (taskbar, menu bar, top bar + dock, phone frame, share sheet, notifications) with generic
   shapes only: no OS logos, wallpapers, system icons or pixel copies; the only icon is
-  Hoppy's bunny. Keep the text identical to the real UI (`crates/hoppy-cli/src/gui.rs`,
+  Hoppy's bunny. Keep the text identical to the real UI (`crates/hoppy-cli/src/gui/strings.rs`,
   `apps/android/app/src/main/res/values*/strings.xml`) and update the flow when the UI
   changes. Device names are fictional ("Pixel di Marco", "PC-Ufficio"); no real IPs.
   The default tab is the detected OS; OSes without a live package get the "In arrivo"

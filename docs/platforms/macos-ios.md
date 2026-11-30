@@ -42,7 +42,7 @@ in Applications.
 
 | Piece | Where | Notes |
 | --- | --- | --- |
-| Shared tray/send logic, IT/EN strings | `crates/hoppy-cli/src/gui.rs` | Same as Windows/Linux. `NATIVE_POPUPS = true`: the menu is built at each click. Extra menu entry **Open at login** (`platform::login_item`). |
+| Shared tray/send logic, IT/EN strings | `crates/hoppy-cli/src/gui/` (strings: `gui/strings.rs`) | Same as Windows/Linux. `NATIVE_POPUPS = true`: the menu is built at each click. Extra menu entry **Open at login** (`platform::login_item`). |
 | AppKit backend (`platform::ui`) | `crates/hoppy-cli/src/macos/ui.rs` | objc2 bindings, no Swift/Xcode project. Main thread runs the event loop (`Tray::next_event` pumps `NSApplication` events); workers wake it with an application-defined `NSEvent` posted from the main dispatch queue; dialogs from workers run on the main thread through `dispatch2::run_on_main`. |
 | Pure helpers (tested on Linux) | `crates/hoppy-cli/src/macos/mod.rs` | Bundle path, App-Translocation check, LaunchAgent plist, osascript argv, language, status title; a test keeps `apps/macos/Info.plist` in sync with the code. |
 | Login item | `crates/hoppy-cli/src/macos/login.rs` | macOS 13+: `SMAppService.mainApp` (Login Items lists Hoppy); if the system refuses it, or on macOS 12: `~/Library/LaunchAgents/app.hoppy.desktop.login.plist` (`open -a Hoppy.app`, carries a marker, never touches a file without it). |

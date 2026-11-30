@@ -4,7 +4,7 @@
 //!
 //! This module is the pure part, tested on Linux: the screens and their transitions
 //! ([`Flow`]), what the page shows ([`View`], JSON for `hoppy.render`), and the messages the
-//! page may send ([`Action`], validated by [`parse_action`]). `gui.rs` runs the workers
+//! page may send ([`Action`], validated by [`parse_action`]). `gui/send.rs` runs the workers
 //! (search, send, trust store) and turns their results into [`Flow`] inputs; the
 //! [`Effect`]s say what to do next. The page never sees a path or an address: only cleaned
 //! display names (`display_*`), sizes and the strings below.
@@ -342,7 +342,7 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// What `gui.rs` must do after an input.
+/// What `gui/send.rs` must do after an input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     /// Search again (refresh discovery, new search worker).

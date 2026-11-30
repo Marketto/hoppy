@@ -1,7 +1,7 @@
 //! `platform::ui` on Linux: the API of `platform::win`, on freedesktop pieces.
 //!
 //! - `Tray` for the receiver (`gui::TRAY_WINDOW`): a panel icon (`sni.rs`) whose menu
-//!   `gui.rs` keeps current with `set_menu` (picks arrive as `TrayEvent::Menu`), plus
+//!   `gui/tray.rs` keeps current with `set_menu` (picks arrive as `TrayEvent::Menu`), plus
 //!   notifications as balloons (body click = `TrayEvent::BalloonClick`).
 //! - `Tray` for `hoppyw send`: no icon; the tooltip becomes a "status" notification updated
 //!   in place (at most every `STATUS_EVERY`) whose buttons are the `set_menu` actions

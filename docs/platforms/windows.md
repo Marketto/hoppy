@@ -265,7 +265,7 @@ message loop never hosts WebView2. Converted: the accept question, the key-chang
 
 ## Links and messages
 
-ADR 0012, spec §8; same on Ubuntu and macOS (`gui.rs`). Everything is in memory: links and
+ADR 0012, spec §8; same on Ubuntu and macOS (`crates/hoppy-cli/src/gui/links_ui.rs`). Everything is in memory: links and
 messages end when the tray quits (Quit sends a best-effort `close` to each linked device,
 then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
 [desktop-links-mcp.md](desktop-links-mcp.md).

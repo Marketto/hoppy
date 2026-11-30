@@ -1,5 +1,5 @@
 //! Linux (freedesktop) backend of `hoppyw`: the same safe API as `platform::win`, exported
-//! as `platform::ui`, so `gui.rs` runs unchanged on Ubuntu, Mint, Fedora, KDE…
+//! as `platform::ui`, so `gui/` runs unchanged on Ubuntu, Mint, Fedora, KDE…
 //!
 //! - Tray icon: StatusNotifierItem over D-Bus (`sni.rs`, the `ksni` crate; Ubuntu's
 //!   AppIndicator extension and KDE show it). Without a host, `hoppyw` keeps receiving and

@@ -12,7 +12,7 @@
 //! dialog with whatever time is left. Closing through a [`DialogLive`] or a timeout kills
 //! the child = the default answer. `HOPPY_NATIVE_DIALOGS=1` skips the webview (debugging).
 //!
-//! **Link pages** (spec §8, ADR 0012; wired into the tray by `gui.rs`: `GuiReceiver` link and
+//! **Link pages** (spec §8, ADR 0012; wired into the tray by `gui/links_ui.rs`: `GuiReceiver` link and
 //! message hooks, `GuiControlUi`, the tray's link items). One call each:
 //!
 //! ```ignore

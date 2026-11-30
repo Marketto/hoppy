@@ -1,6 +1,6 @@
 //! What the desktop verification dialogs show (spec §7.6–7.7), independent of the toolkit.
 //!
-//! `gui.rs` describes a dialog with a [`DialogView`] (text, the 4-emoji code with its names,
+//! `gui/dialogs.rs` describes a dialog with a [`DialogView`] (text, the 4-emoji code with its names,
 //! buttons) and hands it to `sendui::dialog`, which shows it as a themed page in the system
 //! webview (ADR 0011) or, when that cannot start, to `ui::show_dialog` / `ui::ask_offer`: a
 //! custom Win32 window on Windows, an `NSAlert` with an accessory view on macOS, zenity on

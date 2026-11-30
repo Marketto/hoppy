@@ -57,7 +57,7 @@
 //!
 //! ## Wiring it into a receiver (one call)
 //!
-//! `hoppy receive` does it in `main.rs`; `hoppyw` (gui.rs) does the same where it starts
+//! `hoppy receive` does it in `main.rs`; `hoppyw` (`gui/tray.rs`) does the same where it starts
 //! receiving (`tray_mode`), with its own [`ControlUi`] (`GuiControlUi`: a themed dialog
 //! instead of the console, balloons for [`ControlUi::link_opened`] / `link_closed`):
 //!

@@ -42,7 +42,7 @@ Design notes: `docs/architecture.md`. Wire rules: `docs/protocol.md`.
 - `#[cfg(windows)]` code lives only in `crates/hoppy-cli/src/platform.rs`. It cannot be
   compiled on Linux without the Windows target, so keep it tiny and let CI (windows-latest)
   check it. The Linux desktop backend (`crates/hoppy-cli/src/linux/`, non-Windows non-macOS)
-  has the same `platform::ui` API, so `gui.rs` is compiled, linted and tested on Linux;
+  has the same `platform::ui` API, so `gui/` is compiled, linted and tested on Linux;
   logic that can be pure (string table, buffer parsing, argv builders) is unit-tested there.
   The macOS backend (`crates/hoppy-cli/src/macos/`, `.claude/skills/hoppy-macos/SKILL.md`)
   keeps AppKit in `#[cfg(target_os = "macos")]` files that only the macos CI job compiles;

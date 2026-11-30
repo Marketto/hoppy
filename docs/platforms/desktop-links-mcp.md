@@ -16,7 +16,7 @@ each *Both ways* / *Send only* / *Receive only* / *None*, plus the AI mode *Ask*
 *Copy*) and *Connect to Claude Code…* (runs the `claude mcp add` below, or shows it with a
 Copy button when `claude` is not found). Requests from other devices and every link an AI or
 a command asks for are themed questions with the safe answer first. Details:
-[windows.md "Links and messages"](windows.md#links-and-messages) (`crates/hoppy-cli/src/gui.rs`).
+[windows.md "Links and messages"](windows.md#links-and-messages) (`crates/hoppy-cli/src/gui/links_ui.rs`).
 
 ## Control channel (local plumbing, not wire protocol)
 

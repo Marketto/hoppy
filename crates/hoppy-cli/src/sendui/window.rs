@@ -3,13 +3,13 @@
 //! `hoppyw dialog` (`super::host`) use the same window through [`run_with`].
 //!
 //! Main thread only (macOS and GTK require it). [`run`] owns the event loop until the
-//! window closes; `gui.rs` passes a handler that gets [`Input`]s (the page is ready, a
+//! window closes; `gui/send.rs` passes a handler that gets [`Input`]s (the page is ready, a
 //! validated [`Action`], a worker's wake-up) and answers through [`Control`] (render a
 //! [`View`], keep on top, close). Workers wake the loop with a [`Waker`].
 //!
 //! [`run`] returns [`Unavailable`] *before anything was shown* when the webview cannot
 //! start (no WebView2 runtime, no display, WebKitGTK failing, the page not loading within
-//! [`READY_TIMEOUT`]); `gui.rs` then uses the native device picker, so sending never
+//! [`READY_TIMEOUT`]); `gui/send.rs` then uses the native device picker, so sending never
 //! breaks. The window stays hidden until the page says it is ready (no blank flash).
 //!
 //! Security (ADR 0011): the page and its fonts come from the binary (`hoppy:` protocol);
