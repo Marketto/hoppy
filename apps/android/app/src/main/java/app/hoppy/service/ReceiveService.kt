@@ -19,6 +19,7 @@ import app.hoppy.Prefs
 import app.hoppy.legal.Legal
 import app.hoppy.R
 import app.hoppy.core.CallbackReceiver
+import app.hoppy.core.ConnectionLimit
 import app.hoppy.core.InboxMessage
 import app.hoppy.core.Link
 import app.hoppy.core.LinkAi
@@ -59,6 +60,7 @@ import kotlin.concurrent.thread
 class ReceiveService : Service() {
     private var server: ServerSocket? = null
     private val pool: ExecutorService = Executors.newCachedThreadPool()
+    private val limit = ConnectionLimit()
     @Volatile private var lastProgressUpdate = 0L
     /** An Accept/Decline prompt is showing (direct or callback offer). */
     private val deciding = AtomicBoolean(false)
@@ -145,6 +147,12 @@ class ReceiveService : Service() {
         Node.receivePort = socket.localPort
         while (running) {
             val client = runCatching { socket.accept() }.getOrNull() ?: break
+            // Over the connection caps: closed unread (an idle flood cannot pin pool threads).
+            val permit = limit.tryAcquire(client.inetAddress)
+            if (permit == null) {
+                runCatching { client.close() }
+                continue
+            }
             track(client)
             runCatching {
                 pool.execute {
@@ -153,9 +161,10 @@ class ReceiveService : Service() {
                         if (local == null) runCatching { client.close() } else serve { TransferServer.handle(client, sink, it, local) }
                     } finally {
                         sockets -= client
+                        permit.close()
                     }
                 }
-            }.onFailure { sockets -= client; runCatching { client.close() } } // pool shut down
+            }.onFailure { sockets -= client; runCatching { client.close() }; permit.close() } // pool shut down
         }
     }
 

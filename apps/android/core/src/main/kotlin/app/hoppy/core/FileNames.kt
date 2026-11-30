@@ -42,17 +42,17 @@ object FileNames {
     private fun take(s: String, codePoints: Int): String =
         s.substring(0, s.offsetByCodePoints(0, minOf(codePoints, s.codePointCount(0, s.length))))
 
-    /** `name`, `name (1).ext`, `name (2).ext`, … — first that does not exist in [dir]. */
-    fun uniqueFile(dir: File, name: String): File {
-        val first = File(dir, name)
-        if (!first.exists()) return first
+    /**
+     * `name`, `name (1).ext`, `name (2).ext`, … — first that does not exist in [dir]. Only a
+     * hint (another thread may take it first): code that creates or publishes a file walks
+     * [candidates] with an exclusive operation instead.
+     */
+    fun uniqueFile(dir: File, name: String): File = candidates(dir, name).first { !it.exists() }
+
+    /** `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless. */
+    fun candidates(dir: File, name: String): Sequence<File> {
         val dot = name.lastIndexOf('.')
         val (stem, ext) = if (dot > 0) name.substring(0, dot) to name.substring(dot) else name to ""
-        var n = 1
-        while (true) {
-            val f = File(dir, "$stem ($n)$ext")
-            if (!f.exists()) return f
-            n++
-        }
+        return sequenceOf(File(dir, name)) + generateSequence(1) { it + 1 }.map { File(dir, "$stem ($it)$ext") }
     }
 }

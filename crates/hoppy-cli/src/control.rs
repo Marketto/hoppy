@@ -34,7 +34,8 @@
 //! ([`ControlUi::confirm_ai_link`], showing who asked and the trust state); the peer's user
 //! is asked too (spec §8.3). For `requested_by: "ai"`: a device name resolves only among
 //! trusted devices (Known/Verified, or with an open link; a new device needs its exact id);
-//! on a link with `ai: off` everything is refused here; on `ask` files need the local user
+//! to a device whose link is `ai: off` everything is refused here (with or without that link,
+//! even if it is receive-only); on `ask` files need the local user
 //! ([`ControlUi::confirm_ai_files`]) and the peer's user confirms each message; `auto` →
 //! delivered; without a link only trusted devices (the peer's user is asked). For every
 //! requester a trusted device wins over an unknown namesake.
@@ -1036,16 +1037,24 @@ impl ControlState {
 
     /// ADR 0012: an AI may not use a link opened with `ai: off`, and without a link it may
     /// send only to a trusted device ([`Self::is_trusted`]; the other user is still asked).
+    /// The `off` rule follows the device: a receive-only `ai: off` link is not used to send,
+    /// yet it still forbids an AI the plain-offer fallback to that device (the link would
+    /// otherwise even make the device count as trusted).
     fn check_ai_allowed(&self, req: &Value, peer: &Peer, link: Option<&Link>) -> Result<()> {
         if requested_by(req) != "ai" {
             return Ok(());
         }
-        match link {
-            Some(l) if l.ai == LinkAi::Off => bail!(
+        let device_link = link
+            .cloned()
+            .or_else(|| self.links().table.for_peer(&peer.device.id));
+        if let Some(l) = device_link.filter(|l| l.ai == LinkAi::Off) {
+            bail!(
                 "the link with {} was opened without AI use (ai: off): ask the user to open a \
                  link that allows it",
                 display_name(&l.peer_name)
-            ),
+            );
+        }
+        match link {
             Some(_) => Ok(()),
             None if self.is_trusted(&peer.device.id) => Ok(()),
             None => bail!(
@@ -1673,6 +1682,28 @@ mod tests {
         assert!(st.check_ai_allowed(&json!({}), &stranger, None).is_ok());
         pin(&st, "q", "Stranger", "ff00");
         assert!(st.check_ai_allowed(&ai, &stranger, None).is_ok());
+        // A receive-only `ai: off` link: nothing to send on (`sending_link` is None), but an AI
+        // still may not fall back to a plain offer to that device; the CLI may.
+        let recv_off = Link::new(
+            "ffeeddccbbaa99887766554433221100",
+            "p",
+            "Peer",
+            [1; 32],
+            LinkDir::RecvOnly,
+            LinkAi::Off,
+            true,
+        );
+        st.links().table.insert(recv_off).unwrap();
+        let e = st.check_ai_allowed(&ai, &peer, None).unwrap_err();
+        assert!(e.to_string().contains("ai: off"), "{e}");
+        assert!(st.check_ai_allowed(&json!({}), &peer, None).is_ok());
+        st.links()
+            .table
+            .set_ai("ffeeddccbbaa99887766554433221100", LinkAi::Ask);
+        assert!(
+            st.check_ai_allowed(&ai, &peer, None).is_ok(),
+            "ask: allowed"
+        );
     }
 
     #[test]

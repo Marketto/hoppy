@@ -444,4 +444,87 @@ class CoreTest {
         assertTrue(a.peers().isEmpty())
         a.stop()
     }
+
+    /** Many receives of the same name publishing at once: none overwrites another (Rust: same test). */
+    private fun concurrentPublish(publish: (File, File, String) -> File) {
+        val n = 12
+        val dir = Files.createTempDirectory("pub").toFile()
+        File(dir, "a.txt").writeText("already here")
+        val barrier = java.util.concurrent.CyclicBarrier(n)
+        val results = java.util.concurrent.ConcurrentLinkedQueue<File>()
+        val threads = (0 until n).map { i ->
+            thread {
+                val part = File(dir, "part$i").apply { writeText("content $i") }
+                barrier.await()
+                results += publish(part, dir, "a.txt")
+            }
+        }
+        threads.forEach { it.join() }
+        assertEquals(n, results.map { it.path }.toSet().size, "every publish got its own name")
+        assertEquals((0 until n).map { "content $it" }.sorted(), results.map { it.readText() }.sorted())
+        assertEquals("already here", File(dir, "a.txt").readText())
+        assertEquals(n + 1, dir.listFiles()!!.size, "part files are gone")
+    }
+
+    @Test
+    fun concurrentPublishNeverOverwrites() = concurrentPublish(DirectorySink::publish)
+
+    @Test
+    fun concurrentPublishWithoutHardLinksNeverOverwrites() = concurrentPublish { part, dir, name ->
+        FileNames.candidates(dir, name).first { DirectorySink.publishLocked(part, it) }
+    }
+
+    @Test
+    fun parallelReceivesOfTheSameNameNeverOverwrite() {
+        val n = 6
+        val dst = Files.createTempDirectory("dst").toFile()
+        val (port, t) = serveParallel(dst, Recorder(accept = true), rxLocal, n)
+        val barrier = java.util.concurrent.CyclicBarrier(n)
+        val senders = (0 until n).map { i ->
+            thread {
+                val src = Files.createTempDirectory("src").toFile()
+                val f = File(src, "same.txt").apply { writeText("from sender $i") }
+                val sender = Local.ephemeral(DeviceInfo("s$i", "S$i", "linux"))
+                barrier.await()
+                TransferClient.send(InetAddress.getLoopbackAddress(), port, sender, listOf(FileSource(f)))
+            }
+        }
+        senders.forEach { it.join() }
+        t.join(10_000)
+        val got = dst.listFiles()!!.map { it.readText() }.sorted()
+        assertEquals((0 until n).map { "from sender $it" }.sorted(), got)
+    }
+
+    /** Serves [n] connections at the same time, one thread each (like the Android service). */
+    private fun serveParallel(dir: File, handler: ReceiveHandler, rx: Local, n: Int): Pair<Int, Thread> {
+        val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        val t = thread {
+            server.use { ss ->
+                (0 until n).map { _ -> ss.accept().let { c -> thread { TransferServer.handle(c, DirectorySink(dir), handler, rx) } } }
+                    .forEach { it.join() }
+            }
+        }
+        return server.localPort to t
+    }
+
+    @Test
+    fun connectionLimitCapsPerIpAndTotal() {
+        val limit = ConnectionLimit()
+        val a = InetAddress.getByName("192.168.1.9")
+        val held = (0 until ConnectionLimit.MAX_CONNECTIONS_PER_IP).map { limit.tryAcquire(a)!! }.toMutableList()
+        assertNull(limit.tryAcquire(a), "per-IP cap")
+        assertNull(limit.tryAcquire(InetAddress.getByName("::ffff:192.168.1.9")), "mapped IPv6 is the same source")
+        held.removeAt(0).close()
+        held += limit.tryAcquire(a)!!
+        while (held.size < ConnectionLimit.MAX_CONNECTIONS) {
+            val i = held.size
+            held += limit.tryAcquire(InetAddress.getByAddress(byteArrayOf(10, 0, (i / 4).toByte(), i.toByte())))!!
+        }
+        assertNull(limit.tryAcquire(InetAddress.getByName("10.9.9.9")), "global cap")
+        held.first().close()
+        held.first().close() // closing twice frees one slot only
+        assertEquals(ConnectionLimit.MAX_CONNECTIONS - 1, limit.open())
+        held.forEach { it.close() }
+        assertEquals(0, limit.open())
+    }
 }

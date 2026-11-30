@@ -15,6 +15,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 
 /** Something to send: Android wraps content URIs, tests wrap files. */
@@ -645,12 +648,14 @@ interface PendingFile {
     fun abort()
 }
 
-/** Writes `name.hoppy-part` then renames, like the Rust core. */
+/** Writes `name.hoppy-part` then publishes it without ever overwriting, like the Rust core. */
 class DirectorySink(private val dir: File) : FileSink {
     override fun create(name: String, size: Long): PendingFile {
         dir.mkdirs()
-        val part = FileNames.uniqueFile(dir, "$name.hoppy-part")
-        if (!part.createNewFile()) throw IOException("cannot create $part")
+        // Exclusive create: two parallel receives of the same name never share a part file.
+        val part = FileNames.candidates(dir, "$name.hoppy-part").first { f ->
+            if (f.createNewFile()) true else if (f.exists()) false else throw IOException("cannot create $f")
+        }
         val stream = FileOutputStream(part)
         return object : PendingFile {
             var closed = false
@@ -660,14 +665,52 @@ class DirectorySink(private val dir: File) : FileSink {
                 stream.fd.sync()
                 output.close()
                 closed = true
-                val target = FileNames.uniqueFile(dir, name)
-                if (!part.renameTo(target)) throw IOException("cannot rename $part")
-                return target.path
+                return publish(part, dir, name).path
             }
             override fun abort() {
                 if (!closed) runCatching { output.close() }
                 closed = true
                 part.delete()
+            }
+        }
+    }
+
+    companion object {
+        private val publishLock = Any()
+
+        /**
+         * Moves [part] to the first free `name`, `name (1)`, … in [dir], never replacing a file.
+         * "exists? then rename" races: two receives of the same name pick the same target and
+         * the second rename replaces the first file. A hard link fails if the name is taken,
+         * so each receive gets its own; then the part name is removed. Filesystems without
+         * hard links fall back to check + move (no REPLACE_EXISTING) under a process-wide lock.
+         * Same rule as Rust `publish_no_replace`.
+         */
+        fun publish(part: File, dir: File, name: String): File {
+            for (target in FileNames.candidates(dir, name)) {
+                try {
+                    Files.createLink(target.toPath(), part.toPath())
+                    part.delete() // both names hold the data; a leftover part is only clutter
+                    return target
+                } catch (e: FileAlreadyExistsException) {
+                    continue
+                } catch (e: UnsupportedOperationException) {
+                    if (publishLocked(part, target)) return target
+                } catch (e: IOException) {
+                    if (publishLocked(part, target)) return target
+                }
+            }
+            error("candidates is endless")
+        }
+
+        /** Fallback of [publish]: false = [target] is taken (even a dangling link), try the next. */
+        internal fun publishLocked(part: File, target: File): Boolean = synchronized(publishLock) {
+            if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+            try {
+                Files.move(part.toPath(), target.toPath()) // no REPLACE_EXISTING
+                true
+            } catch (e: FileAlreadyExistsException) {
+                false // another process took it in between
             }
         }
     }
@@ -718,6 +761,46 @@ interface ReceiveHandler {
 
     /** A message was delivered to `local.links.inbox`. */
     fun onMessage(from: InetAddress, message: InboxMessage) {}
+}
+
+/**
+ * Counts the connections a receiver is serving: over [MAX_CONNECTIONS] in total or
+ * [MAX_CONNECTIONS_PER_IP] from one source IP, a new connection is closed at once, unread, so
+ * a flood of idle connections cannot pin one thread each. Same rule as Rust `guard::ConnectionLimit`.
+ */
+class ConnectionLimit {
+    private var total = 0
+    private val perIp = HashMap<String, Int>()
+
+    /** A slot for a connection from [ip] (close it to free the slot), or null if a cap is reached. */
+    @Synchronized
+    fun tryAcquire(ip: InetAddress): AutoCloseable? {
+        val key = ip.hostAddress?.substringBefore('%') ?: "?"
+        val fromIp = perIp[key] ?: 0
+        if (total >= MAX_CONNECTIONS || fromIp >= MAX_CONNECTIONS_PER_IP) return null
+        total++
+        perIp[key] = fromIp + 1
+        var open = true
+        return AutoCloseable {
+            synchronized(this) {
+                if (open) {
+                    open = false
+                    total--
+                    val n = (perIp[key] ?: 1) - 1
+                    if (n <= 0) perIp.remove(key) else perIp[key] = n
+                }
+            }
+        }
+    }
+
+    /** Connections being served now. */
+    @Synchronized
+    fun open(): Int = total
+
+    companion object {
+        const val MAX_CONNECTIONS = 32
+        const val MAX_CONNECTIONS_PER_IP = 8
+    }
 }
 
 object TransferServer {

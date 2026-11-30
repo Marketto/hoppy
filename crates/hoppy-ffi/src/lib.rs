@@ -60,6 +60,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hoppy_core::guard::ConnectionLimit;
 use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::sanitize::{display_text, sanitize_file_name};
 use hoppy_core::transfer::receive_one;
@@ -775,14 +776,20 @@ fn accept_loop(
     handler: Arc<Handler>,
     stop: &AtomicBool,
 ) {
+    // Same caps as `transfer::serve`: a flood of idle connections cannot pin threads.
+    let limit = ConnectionLimit::new();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, from)) => {
+                let Some(permit) = limit.try_acquire(from.ip()) else {
+                    continue; // over a cap: `stream` drops here, closed unread
+                };
                 let _ = stream.set_nonblocking(false);
                 let (dir, handler, local) = (dir.clone(), handler.clone(), local.clone());
                 let _ = thread::Builder::new()
                     .name("hoppy-ffi-receive".into())
                     .spawn(move || {
+                        let _permit = permit;
                         if let Some(result) =
                             receive_one(stream, from, &dir, &local, handler.as_ref())
                         {

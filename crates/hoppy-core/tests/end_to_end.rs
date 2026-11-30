@@ -192,6 +192,73 @@ fn name_clash_gets_counter() {
 }
 
 #[test]
+fn parallel_receives_of_the_same_name_never_overwrite() {
+    const SENDERS: usize = 6;
+    let (addr, out, rec) = start_receiver(true);
+    let barrier = Arc::new(std::sync::Barrier::new(SENDERS));
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|i| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let src = tempfile::tempdir().unwrap();
+                let path = src.path().join("same.txt");
+                fs::write(&path, format!("from sender {i}")).unwrap();
+                let me = local(&format!("s{i}"), &format!("S{i}"));
+                barrier.wait();
+                send_files(addr, &me, &[path], &mut |_| {}).unwrap()
+            })
+        })
+        .collect();
+    for s in senders {
+        assert_eq!(s.join().unwrap(), SendOutcome::Delivered);
+    }
+    for _ in 0..SENDERS {
+        wait_finished(&rec).unwrap();
+    }
+    let mut got: Vec<String> = fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = (0..SENDERS).map(|i| format!("from sender {i}")).collect();
+    want.sort();
+    assert_eq!(got, want, "every file kept, none overwritten, no part left");
+}
+
+#[test]
+fn idle_connection_flood_is_capped_per_ip() {
+    let (addr, _out, rec) = start_receiver(true);
+    // Idle connections that never send a hello each hold a slot (up to the 30 s timeout).
+    let idle: Vec<TcpStream> = (0..hoppy_core::guard::MAX_CONNECTIONS_PER_IP)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let mut extra = TcpStream::connect(addr).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    match extra.read(&mut byte) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("over the per-IP cap the connection must be closed at once: {other:?}"),
+    }
+    // Closing the idle ones frees the slots: a real send goes through again.
+    drop(idle);
+    thread::sleep(Duration::from_millis(300));
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("x.txt"), "x").unwrap();
+    let outcome = send_files(
+        addr,
+        &local("a", "A"),
+        &[src.path().join("x.txt")],
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome, SendOutcome::Delivered);
+    wait_finished(&rec).unwrap();
+}
+
+#[test]
 fn declined_offer_reports_reason() {
     let (addr, out, _rec) = start_receiver(false);
     let src = tempfile::tempdir().unwrap();

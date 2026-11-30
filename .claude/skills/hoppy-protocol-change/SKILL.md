@@ -13,6 +13,7 @@ The protocol has **three implementations** that must agree byte for byte:
 | discovery | `crates/hoppy-core/src/discovery.rs` | `.../core/Discovery.kt` | `hoppy_ref.py` `announcer` / `peers` |
 | transfer | `crates/hoppy-core/src/transfer.rs` | `.../core/Transfer.kt` | `hoppy_ref.py` `send` / `handle` |
 | names (§4) | `crates/hoppy-core/src/sanitize.rs` | `.../core/FileNames.kt` | `hoppy_ref.py` `sanitize` |
+| links and messages (§8) | `crates/hoppy-core/src/links.rs` | `.../core/Links.kt` | `hoppy_ref.py` `LinkTable` / `judge` / `Inbox` |
 
 ## Steps
 
