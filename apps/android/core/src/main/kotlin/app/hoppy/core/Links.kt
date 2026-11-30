@@ -83,8 +83,14 @@ object LinkRules {
     const val MAX_TEXT_BYTES = 65_536
     const val INBOX_MAX_MESSAGES = 256
     const val INBOX_MAX_BYTES = 4L * 1024 * 1024
-    /** `links` value advertised by nodes implementing §8. */
-    const val LINKS_VERSION = 1
+    /** `links` value advertised by this node: 2 = §8 with channels (§8.5). */
+    const val LINKS_VERSION = 2
+    /** Lowest `links` value a peer must advertise to take `link` / `message` / `channel` (spec §8.1, §8.5). */
+    const val LINKS_MIN = 1
+    /** Channel label (spec §8.5): 1–64 of `A–Z a–z 0–9 . _ -`. */
+    const val MAX_CHANNEL_LEN = 64
+    /** The default channel in [InboxMessage.channel] (an offer without `channel`). */
+    const val DEFAULT_CHANNEL = ""
 
     /** 128 bits from a CSPRNG as 32 lowercase hex chars (same shape as a callback token). */
     fun newId(): String = Protocol.newToken()
@@ -95,7 +101,20 @@ object LinkRules {
     fun lenient(v: Any?): Int? = Protocol.lenientCrypto(v)
 
     /** The peer can take `link` / `message` (spec §8.1). */
-    fun supported(peer: Peer): Boolean = (peer.links ?: 0) >= LINKS_VERSION && peer.encrypts
+    fun supported(peer: Peer): Boolean = (peer.links ?: 0) >= LINKS_MIN && peer.encrypts
+
+    /** A valid `channel` value (spec §8.5). */
+    fun isValidChannel(c: String?): Boolean =
+        c != null && c.length in 1..MAX_CHANNEL_LEN &&
+            c.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '_' || it == '-' }
+
+    /** The Offer's `channel` (spec §8.5): absent / `null` → null; anything malformed → [InvalidOfferException]. */
+    internal fun parseChannel(v: Any?): String? {
+        if (v == null) return null
+        val c = v as? String ?: throw InvalidOfferException("channel is not a string")
+        if (!isValidChannel(c)) throw InvalidOfferException("malformed channel")
+        return c
+    }
 
     @Suppress("UNCHECKED_CAST")
     internal fun parseLink(v: Any?): LinkField? {
@@ -201,9 +220,10 @@ object LinkRules {
         val message = offer.message
         val empty = offer.files.isEmpty()
         return when {
-            (link != null || message != null) && !encrypted -> "invalid_offer"
-            // Shape of link / message first (same order as the Rust core).
-            link?.op == LinkOp.OPEN || link?.op == LinkOp.CLOSE -> if (!empty || message != null) "invalid_offer" else null
+            (link != null || message != null || offer.channel != null) && !encrypted -> "invalid_offer"
+            // Shape of link / message first (same order as the Rust core); no channel on open/close (§8.5).
+            link?.op == LinkOp.OPEN || link?.op == LinkOp.CLOSE ->
+                if (!empty || message != null || offer.channel != null) "invalid_offer" else null
             message != null -> if (!empty) "invalid_offer" else null
             empty -> "invalid_offer"
             offer.files.size > Protocol.MAX_FILES -> "too_many_files"
@@ -281,7 +301,11 @@ data class Link(
     val createdMs: Long,
 )
 
-/** A delivered message (spec §8.3). [linkId] null: sent without a link (the user was asked). */
+/**
+ * A delivered message (spec §8.3), or a delivered files offer that carried a channel (§8.5:
+ * [kind] [FILES], [files] = the published names, [text] = them one per line; no contents).
+ * [linkId] null: sent without a link. [channel]: [LinkRules.DEFAULT_CHANNEL] when absent.
+ */
 data class InboxMessage(
     val seq: Long,
     val peerId: String,
@@ -291,11 +315,24 @@ data class InboxMessage(
     val linkId: String?,
     /** Wall clock, ms (display only). */
     val receivedAt: Long,
+    val channel: String = LinkRules.DEFAULT_CHANNEL,
+    val files: List<String> = emptyList(),
 ) {
     val bytes: Int get() = text.toByteArray(Charsets.UTF_8).size
+
+    val isFiles: Boolean get() = kind == FILES
+
+    companion object {
+        /** [kind] of a files entry (local only, never on the wire). */
+        const val FILES = "files"
+    }
 }
 
-/** Messages delivered to this device: ≤ 256, ≤ 4 MiB of text, oldest dropped first. Never on disk. */
+/**
+ * Messages delivered to this device: ≤ 256, ≤ 4 MiB of text, oldest dropped first. Never on
+ * disk. Entries are filed per channel (spec §8.5): [take] consumes one channel's entries (an
+ * AI reader), [messages] shows everything without consuming (the app's list).
+ */
 class Inbox {
     private val list = ArrayDeque<InboxMessage>()
     private var bytes = 0L
@@ -305,12 +342,31 @@ class Inbox {
     fun addListener(l: () -> Unit) { listeners += l }
     fun removeListener(l: () -> Unit) { listeners -= l }
 
-    fun add(peer: DeviceInfo, message: Message, linkId: String?): InboxMessage = add(peer.id, peer.name, message, linkId)
+    fun add(peer: DeviceInfo, message: Message, linkId: String?, channel: String? = null): InboxMessage =
+        add(peer.id, peer.name, message, linkId, channel)
 
-    /** [peerId]/[peerName]: from the session's handshake, never from the offer. */
-    fun add(peerId: String, peerName: String, message: Message, linkId: String?): InboxMessage {
+    /** [peerId]/[peerName]: from the session's handshake, never from the offer. [channel] null = default. */
+    fun add(peerId: String, peerName: String, message: Message, linkId: String?, channel: String? = null): InboxMessage =
+        push(peerId, peerName, message.kind, message.text, linkId, channel, emptyList())
+
+    /** A delivered files offer that carried [channel] (spec §8.5): the published [names] only. */
+    fun addFiles(peerId: String, peerName: String, names: List<String>, linkId: String?, channel: String): InboxMessage =
+        push(peerId, peerName, InboxMessage.FILES, names.joinToString("\n"), linkId, channel, names.toList())
+
+    private fun push(
+        peerId: String,
+        peerName: String,
+        kind: String,
+        text: String,
+        linkId: String?,
+        channel: String?,
+        files: List<String>,
+    ): InboxMessage {
         val m = synchronized(this) {
-            val m = InboxMessage(nextSeq++, peerId, peerName, message.kind, message.text, linkId, System.currentTimeMillis())
+            val m = InboxMessage(
+                nextSeq++, peerId, peerName, kind, text, linkId, System.currentTimeMillis(),
+                channel ?: LinkRules.DEFAULT_CHANNEL, files,
+            )
             list.addLast(m)
             bytes += m.bytes
             while (list.size > LinkRules.INBOX_MAX_MESSAGES || bytes > LinkRules.INBOX_MAX_BYTES) {
@@ -328,6 +384,24 @@ class Inbox {
 
     @Synchronized
     fun get(seq: Long): InboxMessage? = list.firstOrNull { it.seq == seq }
+
+    /**
+     * Consuming read of one channel (spec §8.5): returns its entries, oldest first, and removes
+     * them, so another reader of that channel never gets them. [channel] null or "" = default.
+     */
+    fun take(channel: String? = null): List<InboxMessage> {
+        val c = channel ?: LinkRules.DEFAULT_CHANNEL
+        val taken = synchronized(this) {
+            val out = list.filter { it.channel == c }
+            if (out.isNotEmpty()) {
+                list.removeAll { it.channel == c }
+                bytes -= out.sumOf { it.bytes.toLong() }
+            }
+            out
+        }
+        if (taken.isNotEmpty()) notifyListeners()
+        return taken
+    }
 
     @Synchronized
     fun totalBytes(): Long = bytes

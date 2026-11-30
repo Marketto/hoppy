@@ -80,7 +80,7 @@ object Protocol {
 
     /**
      * "HOPC" 0x00 + JSON frame {"id":receiverId,"token":token} (spec §6); v1 receivers
-     * append `"crypto":1` (spec §7.1), nodes implementing links then `"links":1` (spec §8.1).
+     * append `"crypto":1` (spec §7.1), nodes implementing links then `"links":2` (spec §8.1, §8.5).
      */
     fun writeCallbackHello(out: OutputStream, receiverId: String, token: String, crypto: Boolean = true, links: Boolean = false) {
         out.write(CALLBACK_MAGIC)
@@ -145,14 +145,16 @@ data class DeviceInfo(val id: String, val name: String, val platform: String) {
 data class FileEntry(val name: String, val size: Long)
 
 /**
- * Offer (spec §3) with the optional [link] and [message] of spec §8.2 (encrypted sessions
- * only; validity: [LinkRules.check]).
+ * Offer (spec §3) with the optional [link] and [message] of spec §8.2 and [channel] of §8.5
+ * (encrypted sessions only; validity: [LinkRules.check]). Serialized in the order sender,
+ * files, link, channel, message.
  */
 data class Offer(
     val sender: DeviceInfo,
     val files: List<FileEntry>,
     val link: LinkField? = null,
     val message: Message? = null,
+    val channel: String? = null,
 ) {
     val totalSize: Long get() = files.sumOf { it.size }
 
@@ -161,11 +163,12 @@ data class Offer(
         "files" to files.map { linkedMapOf("name" to it.name, "size" to it.size) },
     ).apply {
         if (link != null) put("link", link.toMap())
+        if (channel != null) put("channel", channel)
         if (message != null) put("message", message.toMap())
     }
 
     companion object {
-        /** [InvalidOfferException] for a malformed `link` / `message` (answer `invalid_offer`). */
+        /** [InvalidOfferException] for a malformed `link` / `message` / `channel` (answer `invalid_offer`). */
         @Suppress("UNCHECKED_CAST")
         fun from(m: Map<String, Any?>): Offer {
             val sender = m["sender"] as? Map<String, Any?> ?: throw ProtocolException("missing sender")
@@ -176,7 +179,10 @@ data class Offer(
                 if (size < 0) throw ProtocolException("negative size")
                 FileEntry(f.str("name"), size)
             }
-            return Offer(DeviceInfo.from(sender), entries, LinkRules.parseLink(m["link"]), LinkRules.parseMessage(m["message"]))
+            return Offer(
+                DeviceInfo.from(sender), entries, LinkRules.parseLink(m["link"]), LinkRules.parseMessage(m["message"]),
+                LinkRules.parseChannel(m["channel"]),
+            )
         }
     }
 }

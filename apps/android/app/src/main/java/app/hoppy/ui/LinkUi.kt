@@ -105,10 +105,22 @@ object LinkUi {
         if (Build.VERSION.SDK_INT < 33) Toast.makeText(ctx, R.string.message_copied, Toast.LENGTH_SHORT).show()
     }
 
-    fun title(ctx: Context, m: InboxMessage): String = ctx.getString(
-        if (m.kind == Message.PROMPT) R.string.message_prompt_from else R.string.message_from,
-        SafeText.label(m.peerName),
-    )
+    /** "AI prompt from X", "Files from X" (a files offer filed under a channel), + " · channel Y" off the default channel. */
+    fun title(ctx: Context, m: InboxMessage): String {
+        val base = ctx.getString(
+            when {
+                m.isFiles -> R.string.message_files_from
+                m.kind == Message.PROMPT -> R.string.message_prompt_from
+                else -> R.string.message_from
+            },
+            SafeText.label(m.peerName),
+        )
+        return base + channelSuffix(ctx, m.channel)
+    }
+
+    /** " · channel Y" (protocol §8.5), or "" for the default channel. Channels are plain ASCII (validated by the core). */
+    fun channelSuffix(ctx: Context, channel: String?): String =
+        if (channel.isNullOrEmpty()) "" else " · " + ctx.getString(R.string.message_channel, channel)
 
     /** Received messages, newest first; tap copies one; *Clear* empties the inbox. */
     fun showMessages(activity: Activity) {

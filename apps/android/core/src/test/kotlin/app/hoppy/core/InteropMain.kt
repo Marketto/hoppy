@@ -13,20 +13,31 @@ import kotlin.system.exitProcess
  *   send HOST PORT FILE...                    receive DIR PORT [UDP_PORT]
  *   send-peer UDP_PORT [--no-direct] FILE...  (discovers 127.0.0.1:UDP_PORT; callback, spec §6)
  *   peers SEED_PORT
- *   link UDP_PORT DIR AI [FILE...]   (spec §8: open a link (DIR/AI from this side), send FILEs on it,
+ *   link UDP_PORT DIR AI [--channel NAME] [FILE...]
+ *                                    (spec §8: open a link (DIR/AI from this side), send FILEs on it,
  *                                     a `prompt` message if AI != off, close, then use the closed
  *                                     link once more (must be `link_unknown`); prints each step)
- *   msg UDP_PORT TEXT                (a message without a link: the receiver asks)
+ *   msg UDP_PORT TEXT [--channel NAME]  (a message without a link: the receiver asks)
+ *
+ * `--channel NAME` (spec §8.5) puts `channel` on the files and the messages sent.
  *
  * `receive` implements §8 like `hoppy receive --yes`: it accepts link requests and messages
  * without asking and prints "link open dir=<its view> ai=<ai>", "message <kind> <text>".
+ * Every inbox entry is also printed as one JSON line (spec §8.5), e.g.
+ * {"event":"inbox","channel":"a","kind":"prompt","link":true,"text":"hi"} or
+ * {"event":"inbox","channel":"a","kind":"files","link":true,"files":["x.bin"]}
+ * (`channel` is "" for the default channel).
  *
  * Identity: with HOPPY_KT_DIR set, the key and trust store live there (identity.key,
  * trust.json) and are shared by every process, like Android's filesDir; else in memory.
  * HOPPY_KT_ID overrides the device id (default `kotlin-interop`).
  * Output: sessions print "🔒 encrypted · <trust> · <4 emoji>" or "NOT encrypted".
  */
-fun main(args: Array<String>) {
+fun main(argv: Array<String>) {
+    // `--channel NAME` may appear anywhere after the command (spec §8.5).
+    val channelAt = argv.indexOf("--channel")
+    val channel = if (channelAt >= 0) argv.getOrNull(channelAt + 1) ?: error("--channel needs a NAME") else null
+    val args = if (channelAt >= 0) argv.filterIndexed { i, _ -> i != channelAt && i != channelAt + 1 }.toTypedArray() else argv
     // HOPPY_KT_ID: a second Kotlin node on the same machine (Kotlin ↔ Kotlin link tests).
     val me = System.getenv("HOPPY_KT_ID")?.let { DeviceInfo(it, "InteropKotlin-$it", "android") }
         ?: DeviceInfo("kotlin-interop", "InteropKotlin", "android")
@@ -57,6 +68,19 @@ fun main(args: Array<String>) {
             val server = ServerSocket(rest[1].toInt())
             val node = (rest.getOrNull(2)?.let { DiscoveryNode(me, bindPort = it.toInt(), useMulticast = false) } ?: DiscoveryNode(me))
                 .apply { transferPort = server.localPort; links = local.links; start() }
+            val inbox = local.links!!.inbox
+            var printed = 0L
+            inbox.addListener {
+                synchronized(inbox) {
+                    for (e in inbox.messages().filter { it.seq > printed }) {
+                        printed = e.seq
+                        val event = linkedMapOf<String, Any?>("event" to "inbox", "channel" to e.channel, "kind" to e.kind, "link" to (e.linkId != null))
+                        if (e.isFiles) event["files"] = e.files else event["text"] = e.text
+                        println(Json.encode(event))
+                    }
+                }
+                System.out.flush()
+            }
             println("receiving on ${server.localPort} fingerprint ${local.fingerprint}")
             System.out.flush()
             val handler = object : ReceiveHandler {
@@ -75,7 +99,7 @@ fun main(args: Array<String>) {
                 override fun onMessage(from: InetAddress, message: InboxMessage) =
                     println("message ${message.kind} ${if (message.linkId != null) "link" else "nolink"} ${message.text}")
                 override fun onFinished(from: InetAddress, offer: Offer, saved: List<String>, error: String?) =
-                    println("finished ${saved.size} error=$error")
+                    println("finished ${saved.size} error=$error" + (offer.channel?.let { " channel=$it" } ?: ""))
                 override fun onBlocked(from: InetAddress, offer: Offer, session: SessionInfo, reason: String) =
                     println("blocked ${offer.sender.name}: $reason")
                 override fun onWarning(from: InetAddress, warning: Warning) = when (warning) {
@@ -120,7 +144,7 @@ fun main(args: Array<String>) {
             val peer = node.peers().firstOrNull() ?: run { System.err.println("no peer"); exitProcess(1) }
             val outcome = runCatching {
                 if (args[0] == "msg") {
-                    TransferClient.sendMessage(peer, local, Message(Message.TEXT, args[2]), node, printer)
+                    TransferClient.sendMessage(peer, local, Message(Message.TEXT, args[2]), node, printer, channel = channel)
                 } else {
                     val dir = LinkDir.fromWire(args[2]) ?: error("DIR: send|recv|both")
                     val ai = LinkAi.fromWire(args[3]) ?: error("AI: off|ask|auto")
@@ -131,11 +155,11 @@ fun main(args: Array<String>) {
                     val files = args.drop(4).map { FileSource(File(it)) }
                     var last: SendOutcome = opened
                     if (files.isNotEmpty()) {
-                        last = TransferClient.sendToPeer(peer, local, files, node, printer, link)
+                        last = TransferClient.sendToPeer(peer, local, files, node, printer, link, channel)
                         println("files $last")
                     }
                     if (last == SendOutcome.Delivered && ai != LinkAi.OFF) {
-                        last = TransferClient.sendMessage(peer, local, Message(Message.PROMPT, "hello from kotlin"), node, printer, link)
+                        last = TransferClient.sendMessage(peer, local, Message(Message.PROMPT, "hello from kotlin"), node, printer, link, channel)
                         println("message $last")
                     }
                     println("close ${TransferClient.closeLink(peer, local, link, node)}")
@@ -168,7 +192,8 @@ fun main(args: Array<String>) {
         else -> {
             System.err.println(
                 "usage: send HOST PORT FILE... | receive DIR PORT [UDP_PORT] | " +
-                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT | link UDP_PORT DIR AI [FILE...] | msg UDP_PORT TEXT",
+                    "send-peer UDP_PORT [--no-direct] FILE... | peers SEED_PORT | link UDP_PORT DIR AI [--channel NAME] [FILE...] | " +
+                    "msg UDP_PORT TEXT [--channel NAME]",
             )
             exitProcess(2)
         }

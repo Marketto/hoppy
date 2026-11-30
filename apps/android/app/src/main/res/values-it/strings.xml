@@ -171,6 +171,8 @@
     <string name="message_copied">Copiato</string>
     <string name="message_from">Messaggio da %1$s</string>
     <string name="message_prompt_from">Prompt IA da %1$s</string>
+    <string name="message_files_from">File da %1$s</string>
+    <string name="message_channel">canale %1$s</string>
     <string name="message_request_title">%1$s vuole inviarti un messaggio</string>
     <string name="message_untrusted">Testo da un altro dispositivo: controllalo prima di darlo a un\'IA.</string>
     <string name="accept_always">Accetta sempre (fino alla chiusura)</string>

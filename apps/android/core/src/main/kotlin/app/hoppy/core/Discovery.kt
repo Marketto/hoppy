@@ -66,7 +66,7 @@ interface CallbackTicket : AutoCloseable {
 
 /**
  * LAN discovery (spec §2), pure java.net. Every datagram carries `"crypto":1` (spec §7.1),
- * and `"links":1` while [links] is set (spec §8.1). On Android the caller must hold a
+ * and `"links":2` while [links] is set (spec §8.1, §8.5). On Android the caller must hold a
  * WifiManager.MulticastLock while this runs.
  *
  * [transferPort] can change at runtime: 0 = send-only node (queries, never announces).
@@ -102,7 +102,7 @@ class DiscoveryNode(
     @Volatile var callbackHandler: ((CallbackRequest) -> Unit)? = null
 
     /**
-     * The process's link table (spec §8): when set, datagrams advertise `"links":1`, and
+     * The process's link table (spec §8): when set, datagrams advertise `"links":2`, and
      * every announce/query/callback keeps the sender's links alive, `bye` ends them, and links idle
      * for 60 s end (checked every announce interval).
      */

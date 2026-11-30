@@ -223,7 +223,10 @@ class ReceiveService : Service() {
             val text = SafeText.messagePreview(message.text, 600) + "\n" + getString(R.string.message_untrusted)
             val peer = session.peer?.takeIf { session.encrypted }
             val answer = askOneAtATime(Answer.DECLINE) {
-                askUser(getString(R.string.message_request_title, name), text, session, offerAlways = peer != null)
+                askUser(
+                    getString(R.string.message_request_title, name) + LinkUi.channelSuffix(this@ReceiveService, offer.channel),
+                    text, session, offerAlways = peer != null,
+                )
             }
             if (answer == Answer.ALWAYS && peer != null) alwaysAcceptMessages(peer, link)
             return answer != Answer.DECLINE

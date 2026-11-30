@@ -196,14 +196,19 @@ object TransferClient {
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
         link: Link? = null,
+        channel: String? = null,
     ): SendOutcome {
         require(sources.isNotEmpty()) { "nothing to send" }
+        requireChannel(channel)
+        val entries = sources.map { FileEntry(it.name, it.size) }
         if (link == null) {
-            return exchange(peer, local, Offer(local.device, sources.map { FileEntry(it.name, it.size) }), sources, node, listener)
+            // A channel (spec §8.5) needs a peer with `links ≥ 1` and an encrypted session.
+            if (channel != null) requireLinks(peer, local)
+            return exchange(peer, local, Offer(local.device, entries, channel = channel), sources, node, listener)
         }
         // On a link (spec §8.3 `use`): the receiver accepts without asking.
         requireLinks(peer, local)
-        val offer = Offer(local.device, sources.map { FileEntry(it.name, it.size) }, LinkField(LinkOp.USE, link.id))
+        val offer = Offer(local.device, entries, LinkField(LinkOp.USE, link.id), channel = channel)
         return onLink(local, link) { exchange(peer, local, offer, sources, node, listener, pinnedTo(link)) }
     }
 
@@ -265,7 +270,8 @@ object TransferClient {
 
     /**
      * Sends a text message (spec §8.2 `message`): on [link] if given (delivered per its `ai`),
-     * else without one (the peer's user is asked). Blocking.
+     * else without one (the peer's user is asked). [channel] (spec §8.5): the receiver files it
+     * under that channel; null = default. Blocking.
      */
     fun sendMessage(
         peer: Peer,
@@ -274,13 +280,22 @@ object TransferClient {
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
         link: Link? = null,
+        channel: String? = null,
     ): SendOutcome {
         requireLinks(peer, local)
+        requireChannel(channel)
         val bytes = message.text.toByteArray(Charsets.UTF_8).size
         require(bytes in 1..LinkRules.MAX_TEXT_BYTES) { "message text must be 1–${LinkRules.MAX_TEXT_BYTES} bytes" }
-        if (link == null) return exchange(peer, local, Offer(local.device, emptyList(), message = message), emptyList(), node, listener)
-        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.USE, link.id), message)
+        if (link == null) {
+            val offer = Offer(local.device, emptyList(), message = message, channel = channel)
+            return exchange(peer, local, offer, emptyList(), node, listener)
+        }
+        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.USE, link.id), message, channel)
         return onLink(local, link) { exchange(peer, local, offer, emptyList(), node, listener, pinnedTo(link)) }
+    }
+
+    private fun requireChannel(channel: String?) {
+        require(channel == null || LinkRules.isValidChannel(channel)) { "channel must be 1–64 of A–Z a–z 0–9 . _ -" }
     }
 
     private fun requireLinks(peer: Peer, local: Local): Links {
@@ -517,8 +532,8 @@ object TransferClient {
         listener: SendListener,
     ): SendOutcome {
         // Links and messages exist only inside encrypted sessions (spec §8).
-        if (secure == null && (offer.link != null || offer.message != null)) {
-            throw UnencryptedException("links and messages need an encrypted session")
+        if (secure == null && (offer.link != null || offer.message != null || offer.channel != null)) {
+            throw UnencryptedException("links, messages and channels need an encrypted session")
         }
         val total = offer.totalSize
         socket.tcpNoDelay = true
@@ -882,7 +897,7 @@ object TransferServer {
         fun deliver(message: Message, link: Link?) {
             // Sender identity from the handshake, never from the offer.
             Protocol.writeJson(out, mapOf("accept" to true))
-            val delivered = links!!.inbox.add(peer!!.id, peer.name, message, link?.id)
+            val delivered = links!!.inbox.add(peer!!.id, peer.name, message, link?.id, offer.channel)
             Protocol.writeJson(out, mapOf("ok" to true))
             out.flush()
             handler.onMessage(from, delivered)
@@ -987,6 +1002,12 @@ object TransferServer {
         val error = if (failed.isEmpty()) null else "hash mismatch: ${failed.joinToString(", ")}"
         Protocol.writeJson(out, if (error == null) mapOf("ok" to true) else mapOf("ok" to false, "error" to error))
         out.flush()
+        // Spec §8.5: a delivered files offer with a channel tells that channel's reader (names only).
+        val channel = offer.channel
+        if (error == null && channel != null && links != null && peer != null && saved.isNotEmpty()) {
+            val published = saved.map { it.substringAfterLast('/').substringAfterLast('\\') }
+            links.inbox.addFiles(peer.id, peer.name, published, offer.link?.id, channel)
+        }
         handler.onFinished(from, offer, saved, error)
     }
 
