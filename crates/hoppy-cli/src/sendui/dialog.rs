@@ -23,13 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Action, Badge, Button, CodePanelView, EmojiView, FactView, GroupView, Mascot, MessageView,
-    OptionView, PanelState, RowView, Screen, Tone, View,
+    OptionView, PanelState, RememberView, RowView, Screen, Tone, View,
 };
 use crate::gui::{
     self, BTN_ACCEPT, BTN_CHECK_UPDATES, BTN_CLOSE, BTN_DECLINE, BTN_DIAGNOSTICS, BTN_GITHUB,
     BTN_LEGAL, BTN_MATCH, Strings, code_view, fill, security_note,
 };
-use crate::verify::{CodeView, DialogKind, DialogView};
+use crate::verify::{CodeView, DialogKind, DialogView, Remember};
 use crate::{display_file_name, display_name, display_platform, display_text, human};
 
 /// Accept-type buttons stay disabled this long after the window appears, so a click or a
@@ -241,6 +241,9 @@ pub struct DialogPage {
     /// paste in a terminal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<String>,
+    /// "Don't ask again until Hoppy closes" under the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<Remember>,
 }
 
 impl From<&DialogView> for DialogPage {
@@ -254,6 +257,7 @@ impl From<&DialogView> for DialogPage {
             buttons: v.buttons.iter().take(MAX_BUTTONS).cloned().collect(),
             timeout_secs: v.timeout.map(|t| t.as_secs().max(1)),
             copy: None,
+            remember: v.remember.clone(),
         }
     }
 }
@@ -341,6 +345,10 @@ pub struct MessagePage {
     /// Ask before delivering it (link `ai: ask`, or a message without a link).
     pub ask: bool,
     pub timeout_secs: Option<u64>,
+    /// "Don't ask again until Hoppy closes" (only while asking): [`MSG_ACCEPT`] with the box
+    /// ticked answers [`MSG_ACCEPT_ALWAYS`]. Build it with [`MessagePage::remembering`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<Remember>,
 }
 
 impl MessagePage {
@@ -353,7 +361,39 @@ impl MessagePage {
             text: clean_message(text),
             ask,
             timeout_secs: ask.then(|| gui::ASK_TIMEOUT.as_secs()),
+            remember: None,
         }
+    }
+
+    /// Adds the "don't ask again until Hoppy closes" checkbox to a question: `on_link` = the
+    /// message came on a link (the tick applies to that link), else to the device.
+    pub fn remembering(mut self, s: &Strings, on_link: bool) -> Self {
+        let t = texts(s.italian);
+        let hint = if on_link {
+            fill(t.remember_msg_link, &[("name", &self.name)])
+        } else {
+            fill(t.remember_msg_device, &[("name", &self.name)])
+        };
+        self.remember = Some(Remember {
+            label: t.remember.to_owned(),
+            hint,
+            button: t.remember_msg_button.to_owned(),
+            accept: MSG_ACCEPT,
+            always: MSG_ACCEPT_ALWAYS,
+        });
+        self
+    }
+}
+
+/// "Don't ask again until Hoppy closes" for an accepting `accept` button of a generic dialog
+/// (`gui::ai_link_dialog`, `gui::ai_files_dialog`), answered as `always`.
+pub fn remember(s: &Strings, hint: String, button: &str, accept: u32, always: u32) -> Remember {
+    Remember {
+        label: texts(s.italian).remember.to_owned(),
+        hint,
+        button: button.to_owned(),
+        accept,
+        always,
     }
 }
 
@@ -383,6 +423,14 @@ pub struct ActiveLink {
     pub name: String,
     pub way: LinkWay,
     pub ai: AiMode,
+    /// AI messages arrive without asking because the user ticked "don't ask again until
+    /// Hoppy closes" (shown as "automatic until Hoppy closes").
+    #[serde(default)]
+    pub auto_until_exit: bool,
+    /// Not a link: a device whose messages without a link arrive without asking until Hoppy
+    /// closes; its button is "Ask again".
+    #[serde(default)]
+    pub device_only: bool,
 }
 
 impl ActiveLink {
@@ -391,6 +439,33 @@ impl ActiveLink {
             name: display_name(peer_name),
             way,
             ai,
+            auto_until_exit: false,
+            device_only: false,
+        }
+    }
+
+    /// A device whose messages without a link the user stopped asking about.
+    pub fn trusted_device(peer_name: &str) -> Self {
+        ActiveLink {
+            name: display_name(peer_name),
+            way: LinkWay::Both,
+            ai: AiMode::Auto,
+            auto_until_exit: true,
+            device_only: true,
+        }
+    }
+
+    /// Marks the messages as automatic until Hoppy closes (the user's tick).
+    pub fn until_exit(mut self, on: bool) -> Self {
+        self.auto_until_exit = on;
+        self
+    }
+
+    fn ai_line(&self, t: &Texts) -> String {
+        if self.auto_until_exit {
+            t.links_auto_until_exit.to_owned()
+        } else {
+            ai_text(t, self.ai).to_owned()
         }
     }
 }
@@ -474,7 +549,11 @@ impl Page {
     /// Logical window size.
     pub fn size(&self) -> (f64, f64) {
         match self {
-            Page::Dialog(p) if p.code.is_none() && p.text.chars().count() < 260 => (420.0, 470.0),
+            Page::Dialog(p)
+                if p.code.is_none() && p.remember.is_none() && p.text.chars().count() < 260 =>
+            {
+                (420.0, 470.0)
+            }
             Page::About(_) => (420.0, 560.0),
             _ => (420.0, 600.0),
         }
@@ -491,12 +570,18 @@ impl Page {
                     && p.copy
                         .as_ref()
                         .is_none_or(|c| c.chars().count() <= MESSAGE_SHOWN_MAX)
+                    && p.remember.as_ref().is_none_or(|r| r.fits(&p.buttons))
             }
             Page::Offer(p) => p.files.len() <= OFFER_FILES_SHOWN,
             Page::Trusted { rows } => rows.len() <= MAX_ROWS,
             Page::Links { rows } => rows.len() <= MAX_ROWS,
             Page::Devices { rows } => rows.len() <= MAX_ROWS,
-            Page::Message(p) => p.text.chars().count() <= MESSAGE_SHOWN_MAX,
+            Page::Message(p) => {
+                p.text.chars().count() <= MESSAGE_SHOWN_MAX
+                    && p.remember.as_ref().is_none_or(|r| {
+                        p.ask && (r.accept, r.always) == (MSG_ACCEPT, MSG_ACCEPT_ALWAYS)
+                    })
+            }
             _ => true,
         }
     }
@@ -544,6 +629,8 @@ pub const LINK_OPEN: u32 = 105;
 pub const MSG_DECLINE: u32 = 111;
 pub const MSG_ACCEPT: u32 = 112;
 pub const MSG_CLOSE: u32 = 113;
+/// "Receive" with "don't ask again until Hoppy closes" ticked (native: its own button).
+pub const MSG_ACCEPT_ALWAYS: u32 = 114;
 pub const LIST_DONE: u32 = 121;
 
 /// A dialog on screen: the page plus what the user did so far.
@@ -554,6 +641,8 @@ pub struct DialogFlow {
     way: LinkWay,
     ai: AiMode,
     copied: bool,
+    /// The "don't ask again" box is ticked.
+    remember: bool,
     /// Rows already acted on (unlinked).
     done: Vec<bool>,
 }
@@ -575,6 +664,7 @@ impl DialogFlow {
             way,
             ai,
             copied: false,
+            remember: false,
             done: vec![false; rows],
         }
     }
@@ -591,6 +681,15 @@ impl DialogFlow {
 
     pub fn arm(&mut self) {
         self.armed = true;
+    }
+
+    /// The page's "don't ask again" checkbox, if it has one.
+    fn remember_box(&self) -> Option<&Remember> {
+        match &self.page {
+            Page::Dialog(p) => p.remember.as_ref(),
+            Page::Message(p) if p.ask => p.remember.as_ref(),
+            _ => None,
+        }
     }
 
     /// The window's title.
@@ -718,6 +817,12 @@ impl DialogFlow {
                 }
                 Vec::new()
             }
+            Action::Remember { on } => {
+                if self.remember_box().is_some() {
+                    self.remember = on;
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -729,7 +834,10 @@ impl DialogFlow {
                 ai: self.ai,
             }),
             (Page::LinkOpen(_) | Page::Devices { .. }, _) | (_, LIST_DONE) => None,
-            _ => Some(Reply::Choice { id }),
+            _ => match self.remember_box() {
+                Some(r) if self.remember && id == r.accept => Some(Reply::Choice { id: r.always }),
+                _ => Some(Reply::Choice { id }),
+            },
         }
     }
 
@@ -745,6 +853,11 @@ impl DialogFlow {
                 b
             })
             .collect();
+        v.remember = self.remember_box().map(|r| RememberView {
+            label: r.label.clone(),
+            hint: r.hint.clone(),
+            on: self.remember,
+        });
         match &self.page {
             Page::Offer(p) => {
                 v.screen = Screen::Offer;
@@ -982,18 +1095,34 @@ impl DialogFlow {
                     .zip(&self.done)
                     .map(|(r, &done)| RowView {
                         name: r.name.clone(),
-                        detail: format!(
-                            "{} · {}: {}",
-                            way_text(t, r.way, &r.name),
-                            t.ai_label,
-                            ai_text(t, r.ai)
-                        ),
+                        detail: if r.device_only {
+                            t.device_auto_detail.to_owned()
+                        } else {
+                            format!(
+                                "{} · {}: {}",
+                                way_text(t, r.way, &r.name),
+                                t.ai_label,
+                                r.ai_line(t)
+                            )
+                        },
                         badge: None,
                         badge_label: String::new(),
-                        button: t.unlink.to_owned(),
-                        aria: fill(t.unlink_aria, &[("name", &r.name)]),
+                        button: if r.device_only { t.ask_again } else { t.unlink }.to_owned(),
+                        aria: fill(
+                            if r.device_only {
+                                t.ask_again_aria
+                            } else {
+                                t.unlink_aria
+                            },
+                            &[("name", &r.name)],
+                        ),
                         done,
-                        done_label: t.unlinked.to_owned(),
+                        done_label: if r.device_only {
+                            t.asks_again
+                        } else {
+                            t.unlinked
+                        }
+                        .to_owned(),
                     })
                     .collect();
                 if let Some(i) = self.done.iter().position(|d| !d) {
@@ -1133,6 +1262,7 @@ pub fn link_request_fallback(s: &Strings, p: &LinkRequest) -> DialogView {
         buttons,
         timeout: Some(Duration::from_secs(p.timeout_secs.max(1))),
         kind: DialogKind::Confirm,
+        remember: None,
     }
 }
 
@@ -1185,10 +1315,14 @@ pub fn message_fallback(s: &Strings, p: &MessagePage) -> DialogView {
         text: display_text(&p.text.replace('\n', " ⏎ "), 1200),
         note: t.msg_untrusted.to_owned(),
         buttons: if p.ask {
-            vec![
+            let mut b = vec![
                 (MSG_DECLINE, s.decline.to_owned()),
                 (MSG_ACCEPT, t.msg_accept.to_owned()),
-            ]
+            ];
+            if let Some(r) = &p.remember {
+                b.push((MSG_ACCEPT_ALWAYS, r.button.clone()));
+            }
+            b
         } else {
             vec![(MSG_CLOSE, s.close.to_owned())]
         },
@@ -1206,12 +1340,29 @@ pub fn links_fallback(s: &Strings, rows: &[ActiveLink], done: &[bool]) -> Dialog
     let mut lines = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let closed = done.get(i).copied().unwrap_or(false);
+        let (detail, done_label, aria) = if r.device_only {
+            (
+                t.device_auto_detail.to_owned(),
+                t.asks_again,
+                t.ask_again_aria,
+            )
+        } else {
+            (
+                format!(
+                    "{} · {}: {}",
+                    way_text(t, r.way, &r.name),
+                    t.ai_label,
+                    r.ai_line(t)
+                ),
+                t.unlinked,
+                t.unlink_aria,
+            )
+        };
         lines.push(format!(
-            "• {} — {}{}",
+            "• {} — {detail}{}",
             r.name,
-            way_text(t, r.way, &r.name),
             if closed {
-                format!(" ({})", t.unlinked)
+                format!(" ({done_label})")
             } else {
                 String::new()
             }
@@ -1219,7 +1370,7 @@ pub fn links_fallback(s: &Strings, rows: &[ActiveLink], done: &[bool]) -> Dialog
         if !closed && buttons.len() < 4 {
             buttons.push((
                 FALLBACK_ROW_FIRST + i as u32,
-                fill(t.unlink_aria, &[("name", &r.name)]),
+                fill(aria, &[("name", &r.name)]),
             ));
         }
     }
@@ -1328,6 +1479,18 @@ pub struct Texts {
     pub pick_text: &'static str,
     pub pick_aria: &'static str,
     pub linked_already: &'static str,
+    pub remember: &'static str,
+    pub remember_msg_link: &'static str,
+    pub remember_msg_device: &'static str,
+    pub remember_msg_button: &'static str,
+    pub remember_files: &'static str,
+    pub remember_link: &'static str,
+    pub remember_yes_button: &'static str,
+    pub links_auto_until_exit: &'static str,
+    pub device_auto_detail: &'static str,
+    pub ask_again: &'static str,
+    pub ask_again_aria: &'static str,
+    pub asks_again: &'static str,
 }
 
 pub const IT: Texts = Texts {
@@ -1359,10 +1522,10 @@ pub const IT: Texts = Texts {
     ai_label: "Messaggi IA",
     ai_off: "No (solo file)",
     ai_ask: "Chiedi ogni volta",
-    ai_auto: "Automatici",
+    ai_auto: "Automatici (nessuna conferma)",
     ai_off_hint: "Il collegamento porta solo file",
-    ai_ask_hint: "Chi riceve conferma ogni messaggio",
-    ai_auto_hint: "I messaggi arrivano senza chiedere",
+    ai_ask_hint: "Predefinito: chi riceve conferma ogni messaggio o prompt dell'IA",
+    ai_auto_hint: "Nessuna conferma: messaggi e prompt dell'IA arrivano subito",
     ai_auto_warn: "⚠ I messaggi IA arriveranno senza chiedere conferma: scegli «Automatici» solo con un tuo dispositivo.",
     security: "Sicurezza",
     trust_verified: "✓ Verificato",
@@ -1397,6 +1560,18 @@ pub const IT: Texts = Texts {
     pick_text: "Scegli il dispositivo: poi decidi cosa può passare. Anche sull'altro dispositivo verrà chiesto il permesso.",
     pick_aria: "Collega a {name}",
     linked_already: "già collegato",
+    remember: "Non chiedermelo più finché Hoppy resta aperto",
+    remember_msg_link: "Vale per i messaggi di questo collegamento con {name}. Alla chiusura di Hoppy torna a chiedere.",
+    remember_msg_device: "Vale per i messaggi di {name} (solo con la sua chiave attuale). Alla chiusura di Hoppy torna a chiedere.",
+    remember_msg_button: "Ricevi e non chiedere più",
+    remember_files: "Vale per i file che l'IA invia a {name} sui collegamenti. Alla chiusura di Hoppy torna a chiedere.",
+    remember_link: "Vale per i collegamenti con {name} con queste stesse opzioni. Alla chiusura di Hoppy torna a chiedere.",
+    remember_yes_button: "Sì, e non chiedere più",
+    links_auto_until_exit: "automatici finché Hoppy resta aperto",
+    device_auto_detail: "Messaggi IA senza collegamento: automatici finché Hoppy resta aperto",
+    ask_again: "Chiedi di nuovo",
+    ask_again_aria: "Chiedi di nuovo per i messaggi di {name}",
+    asks_again: "Chiede di nuovo",
 };
 
 pub const EN: Texts = Texts {
@@ -1428,10 +1603,10 @@ pub const EN: Texts = Texts {
     ai_label: "AI messages",
     ai_off: "Off (files only)",
     ai_ask: "Ask each time",
-    ai_auto: "Automatic",
+    ai_auto: "Automatic (no confirmation)",
     ai_off_hint: "The link carries files only",
-    ai_ask_hint: "The receiver confirms each message",
-    ai_auto_hint: "Messages arrive without asking",
+    ai_ask_hint: "Default: the receiver confirms each AI message or prompt",
+    ai_auto_hint: "No confirmation: AI messages and prompts arrive at once",
     ai_auto_warn: "⚠ AI messages will arrive without asking: choose “Automatic” only with a device of yours.",
     security: "Security",
     trust_verified: "✓ Verified",
@@ -1466,6 +1641,18 @@ pub const EN: Texts = Texts {
     pick_text: "Choose the device, then what may pass. The other device will be asked too.",
     pick_aria: "Link to {name}",
     linked_already: "already linked",
+    remember: "Don't ask again until Hoppy closes",
+    remember_msg_link: "For the messages of this link with {name}. Hoppy asks again after it closes.",
+    remember_msg_device: "For the messages from {name} (only with its current key). Hoppy asks again after it closes.",
+    remember_msg_button: "Receive, don't ask again",
+    remember_files: "For the files the AI sends to {name} on links. Hoppy asks again after it closes.",
+    remember_link: "For links with {name} with these same options. Hoppy asks again after it closes.",
+    remember_yes_button: "Yes, don't ask again",
+    links_auto_until_exit: "automatic until Hoppy closes",
+    device_auto_detail: "AI messages without a link: automatic until Hoppy closes",
+    ask_again: "Ask again",
+    ask_again_aria: "Ask again for messages from {name}",
+    asks_again: "Asks again",
 };
 
 pub fn texts(italian: bool) -> &'static Texts {
@@ -1534,6 +1721,7 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 buttons: vec![(BTN_CLOSE, t.ok.into())],
                 timeout_secs: None,
                 copy: None,
+                remember: None,
             }),
         ),
         (
@@ -1593,11 +1781,51 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
             )),
         ),
         (
+            "message_ask",
+            Page::Message(
+                MessagePage::new(
+                    "PC-Studio",
+                    MessageKind::Prompt,
+                    "Riprendi dal punto 3 e dimmi quando hai finito.",
+                    true,
+                )
+                .remembering(s, true),
+            ),
+        ),
+        (
+            "ai_files",
+            Page::Dialog(
+                (&gui::ai_files_dialog(
+                    s,
+                    &sample_peer(),
+                    hoppy_core::LinkAi::Ask,
+                    &[std::path::PathBuf::from("/home/marco/Documenti/relazione.pdf")],
+                ))
+                    .into(),
+            ),
+        ),
+        (
+            "ai_link",
+            Page::Dialog(
+                (&gui::ai_link_dialog(
+                    s,
+                    &sample_peer(),
+                    hoppy_core::LinkDir::Both,
+                    hoppy_core::LinkAi::Ask,
+                    "ai",
+                    Some(TrustState::Known),
+                    "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+                ))
+                    .into(),
+            ),
+        ),
+        (
             "links",
             Page::Links {
                 rows: vec![
-                    ActiveLink::new("PC-Studio", LinkWay::Both, AiMode::Ask),
+                    ActiveLink::new("PC-Studio", LinkWay::Both, AiMode::Auto).until_exit(true),
                     ActiveLink::new("Pixel di Marco", LinkWay::RecvOnly, AiMode::Off),
+                    ActiveLink::trusted_device("MacBook Air"),
                 ],
             },
         ),
@@ -1630,6 +1858,20 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
             )),
         ),
     ]
+}
+
+/// A made-up nearby device for the samples.
+fn sample_peer() -> hoppy_core::Peer {
+    hoppy_core::Peer {
+        device: DeviceInfo {
+            id: "a1b2c3d4".into(),
+            name: "PC-Studio".into(),
+            platform: "windows".into(),
+        },
+        addr: std::net::SocketAddr::from(([192, 0, 2, 10], 47471)),
+        crypto: Some(1),
+        links: Some(1),
+    }
 }
 
 /// [`sample_pages`] as they look (armed: the audit checks the enabled buttons).
@@ -1852,6 +2094,105 @@ mod tests {
         assert_eq!(c.action(choose(LINK_CANCEL), &IT), [Step::Finish(None)]);
     }
 
+    /// "Don't ask again until Hoppy closes": unticked by default; the ticked box turns only
+    /// the accepting button into its "always" answer; native dialogs get a last button.
+    #[test]
+    fn remember_box_maps_to_the_always_answer() {
+        for (on_link, hint) in [(true, "this link"), (false, "from PC")] {
+            let page =
+                MessagePage::new("PC", MessageKind::Prompt, "x", true).remembering(&EN, on_link);
+            assert!(Page::Message(page.clone()).valid());
+            let r = page.remember.as_ref().unwrap();
+            assert!(r.hint.contains(hint), "{}", r.hint);
+            let mut f = DialogFlow::new(Page::Message(page.clone()));
+            f.arm();
+            let v = f.view(&EN);
+            let rv = v.remember.unwrap();
+            assert!(!rv.on && rv.label == super::EN.remember);
+            assert_eq!(v.focus, "btn:choose:111", "Decline keeps the focus");
+            // Unticked: a plain accept.
+            assert_eq!(
+                f.clone().action(choose(MSG_ACCEPT), &EN),
+                [Step::Finish(Some(Reply::Choice { id: MSG_ACCEPT }))]
+            );
+            f.action(Action::Remember { on: true }, &EN);
+            assert!(f.view(&EN).remember.unwrap().on);
+            // Ticked: Decline is still Decline, Accept becomes "always".
+            assert_eq!(
+                f.clone().action(choose(MSG_DECLINE), &EN),
+                [Step::Finish(Some(Reply::Choice { id: MSG_DECLINE }))]
+            );
+            assert_eq!(
+                f.clone().action(choose(MSG_ACCEPT), &EN),
+                [Step::Finish(Some(Reply::Choice {
+                    id: MSG_ACCEPT_ALWAYS
+                }))]
+            );
+            // Closed / Esc: the default, whatever the box says.
+            assert_eq!(f.action(Action::Escape, &EN), [Step::Finish(None)]);
+            // Native: Decline first, then Receive, then "Receive, don't ask again".
+            let native = message_fallback(&EN, &page);
+            let ids: Vec<u32> = native.buttons.iter().map(|b| b.0).collect();
+            assert_eq!(ids, [MSG_DECLINE, MSG_ACCEPT, MSG_ACCEPT_ALWAYS]);
+        }
+        // Without `remembering`, or on a page that only shows a message: no box, and the
+        // action changes nothing.
+        let mut plain = DialogFlow::new(Page::Message(MessagePage::new(
+            "PC",
+            MessageKind::Text,
+            "x",
+            true,
+        )));
+        plain.arm();
+        plain.action(Action::Remember { on: true }, &EN);
+        assert!(plain.view(&EN).remember.is_none());
+        assert_eq!(
+            plain.action(choose(MSG_ACCEPT), &EN),
+            [Step::Finish(Some(Reply::Choice { id: MSG_ACCEPT }))]
+        );
+        let mut shown = MessagePage::new("PC", MessageKind::Text, "x", false);
+        shown.remember = MessagePage::new("PC", MessageKind::Text, "x", true)
+            .remembering(&EN, false)
+            .remember;
+        assert!(!Page::Message(shown).valid(), "a box needs a question");
+        // A generic dialog: the box goes with its accept id; native gets the extra button.
+        let view = DialogView {
+            buttons: vec![(BTN_DECLINE, "No".into()), (BTN_ACCEPT, "Yes".into())],
+            remember: Some(remember(&EN, "h".into(), "Yes, always", BTN_ACCEPT, 13)),
+            kind: DialogKind::Warning,
+            ..Default::default()
+        };
+        let page = DialogPage::from(&view);
+        assert!(Page::Dialog(page.clone()).valid());
+        let mut f = DialogFlow::new(Page::Dialog(page.clone()));
+        f.arm();
+        f.action(Action::Remember { on: true }, &EN);
+        assert_eq!(
+            f.action(choose(BTN_ACCEPT), &EN),
+            [Step::Finish(Some(Reply::Choice { id: 13 }))]
+        );
+        let native = view.native();
+        assert_eq!(
+            native.buttons.last().unwrap(),
+            &(13, "Yes, always".to_owned())
+        );
+        assert_eq!(native.default_id(), BTN_DECLINE);
+        assert!(native.remember.is_none());
+        // Bad shapes are refused by the child.
+        let mut bad = page.clone();
+        bad.remember.as_mut().unwrap().always = BTN_DECLINE;
+        assert!(!Page::Dialog(bad.clone()).valid());
+        bad.remember.as_mut().unwrap().always = 0;
+        assert!(!Page::Dialog(bad).valid());
+        // The IPC message is validated like the others.
+        assert_eq!(
+            parse_action(r#"{"t":"remember","on":true}"#),
+            Some(Action::Remember { on: true })
+        );
+        assert_eq!(parse_action(r#"{"t":"remember","on":true,"x":1}"#), None);
+        assert_eq!(parse_action(r#"{"t":"remember"}"#), None);
+    }
+
     #[test]
     fn messages_are_cleaned_and_copyable() {
         let p = MessagePage::new(
@@ -2032,6 +2373,7 @@ mod tests {
             buttons: vec![(BTN_CLOSE, "OK".into())],
             timeout_secs: None,
             copy: Some("claude mcp add".into()),
+            remember: None,
         });
         assert!(page.copies() && page.valid());
         let mut f = DialogFlow::new(page);

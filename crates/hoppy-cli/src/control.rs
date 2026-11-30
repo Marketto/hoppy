@@ -99,6 +99,31 @@ const FIND_WAIT: Duration = Duration::from_secs(3);
 pub const NOT_RUNNING: &str =
     "Hoppy is not running: start Hoppy (tray) or `hoppy receive`, then try again";
 
+/// The local user's answer to a [`ControlUi`] question.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Consent {
+    /// No, closed, timed out, busy (the default).
+    #[default]
+    No,
+    Yes,
+    /// Yes, and "don't ask again until Hoppy closes" for this device (bound to its key
+    /// fingerprint; for a link opening, also to the same directions and AI mode): kept in
+    /// [`ControlState`]'s memory only.
+    YesUntilExit,
+}
+
+impl Consent {
+    pub fn allowed(self) -> bool {
+        self != Consent::No
+    }
+}
+
+impl From<bool> for Consent {
+    fn from(yes: bool) -> Self {
+        if yes { Consent::Yes } else { Consent::No }
+    }
+}
+
 /// What the control channel needs from the app's user interface.
 pub trait ControlUi: Send + Sync {
     /// ADR 0012 point 3: a program (`requested_by`: `"ai"` for `hoppy mcp`, `"cli"` for
@@ -106,7 +131,8 @@ pub trait ControlUi: Send + Sync {
     /// showing who asked, the device and `dir` (this device's view) / `ai`. `trust` /
     /// `fingerprint`: what this device remembers about it (`None` / `""` = never seen); spec
     /// §8.4: anything but [`TrustState::Verified`] SHOULD warn "compare the 4 emoji first".
-    /// `false` = no.
+    /// Offer "don't ask again until Hoppy closes" only when `fingerprint` is not empty (a
+    /// [`Consent::YesUntilExit`] for a never-seen device is taken as a plain yes).
     fn confirm_ai_link(
         &self,
         device: &Peer,
@@ -115,11 +141,12 @@ pub trait ControlUi: Send + Sync {
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
-    ) -> bool;
+    ) -> Consent;
     /// ADR 0012: an AI (`requested_by: "ai"`) asks to send `paths` to `device` on a link whose
-    /// AI mode `ai` is not `auto` (`ask`). Blocking; ask the local user. Default: no.
-    fn confirm_ai_files(&self, _device: &Peer, _ai: LinkAi, _paths: &[PathBuf]) -> bool {
-        false
+    /// AI mode `ai` is not `auto` (`ask`). Blocking; ask the local user (may offer "don't ask
+    /// again until Hoppy closes" for this device). Default: no.
+    fn confirm_ai_files(&self, _device: &Peer, _ai: LinkAi, _paths: &[PathBuf]) -> Consent {
+        Consent::No
     }
     /// Something worth a notification (a link opened or closed through this channel).
     fn notify(&self, _text: &str) {}
@@ -203,16 +230,24 @@ pub fn trust_note(trust: Option<TrustState>, fingerprint: &str) -> String {
 }
 
 impl PromptUi {
-    fn ask(&self, title: &str, body: &str) -> bool {
+    /// `remember`: also offer "don't ask again until Hoppy closes" (`scope` says for what).
+    fn ask(&self, title: &str, body: &str, remember: Option<&str>) -> Consent {
         if self.auto_yes {
             println!("\n{body}\n→ allowed automatically (--accept-control-links)");
-            return true;
+            return Consent::Yes;
         }
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             println!("\n{body}\n→ refused: another question is waiting for an answer");
-            return false;
+            return Consent::No;
         };
-        crate::platform::ask_accept(title, body)
+        match remember {
+            None => crate::platform::ask_accept(title, body).into(),
+            Some(scope) => match crate::platform::ask_accept_remember(title, body, scope) {
+                (false, _) => Consent::No,
+                (true, false) => Consent::Yes,
+                (true, true) => Consent::YesUntilExit,
+            },
+        }
     }
 }
 
@@ -225,7 +260,7 @@ impl ControlUi for PromptUi {
         requested_by: &str,
         trust: Option<TrustState>,
         fingerprint: &str,
-    ) -> bool {
+    ) -> Consent {
         let body = format!(
             "{} asks to open a link with {} ({}): {}.\n{}\nThe other device will be asked too.",
             requester_label(requested_by),
@@ -234,10 +269,14 @@ impl ControlUi for PromptUi {
             describe_link(dir, ai),
             trust_note(trust, fingerprint),
         );
-        self.ask("Hoppy — open a link?", &body)
+        let remember = (!fingerprint.is_empty()).then_some(
+            "Don't ask again until Hoppy closes for links with this device with these same \
+             options?",
+        );
+        self.ask("Hoppy — open a link?", &body, remember)
     }
 
-    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> bool {
+    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
         let mut body = format!(
             "{} asks to send {} file(s) to {} on a link with AI messages '{}':",
             requester_label("ai"),
@@ -254,7 +293,14 @@ impl ControlUi for PromptUi {
         if paths.len() > 20 {
             body.push_str(&format!("\n  … and {} more", paths.len() - 20));
         }
-        self.ask("Hoppy — send files for an AI?", &body)
+        self.ask(
+            "Hoppy — send files for an AI?",
+            &body,
+            Some(
+                "Don't ask again until Hoppy closes for files the AI sends to this device on \
+                 links?",
+            ),
+        )
     }
 
     fn notify(&self, text: &str) {
@@ -268,6 +314,51 @@ pub struct ControlState {
     /// Must have links ([`Local::with_links`]).
     pub local: Local,
     pub ui: Arc<dyn ControlUi>,
+    /// What the local user said "don't ask again until Hoppy closes" to (memory only).
+    allowed: Allowances,
+}
+
+/// A question the local user stopped ([`Consent::YesUntilExit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allow {
+    /// `link_open` with exactly these options.
+    Link { dir: LinkDir, ai: LinkAi },
+    /// AI `send_files` on an `ask` link.
+    Files,
+}
+
+/// `(what, device id, key fingerprint)` the local user allowed until this process exits.
+/// Memory only; an empty id or fingerprint never matches, so a device whose key is not known
+/// (or changed: the session would refuse it anyway) is always asked.
+#[derive(Debug, Default)]
+pub struct Allowances(std::sync::Mutex<Vec<(Allow, String, String)>>);
+
+impl Allowances {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Allow, String, String)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn allow(&self, what: Allow, id: &str, fingerprint: &str) {
+        if id.is_empty() || fingerprint.is_empty() {
+            return;
+        }
+        let mut st = self.lock();
+        if !st
+            .iter()
+            .any(|(w, i, f)| *w == what && i == id && f == fingerprint)
+        {
+            st.push((what, id.to_owned(), fingerprint.to_owned()));
+        }
+    }
+
+    pub fn allows(&self, what: &Allow, id: &str, fingerprint: &str) -> bool {
+        !id.is_empty()
+            && !fingerprint.is_empty()
+            && self
+                .lock()
+                .iter()
+                .any(|(w, i, f)| w == what && i == id && f == fingerprint)
+    }
 }
 
 /// Starts the control channel for a receiver: [`ControlState`] + [`serve`]. `local` must
@@ -638,6 +729,7 @@ impl ControlState {
             discovery,
             local,
             ui,
+            allowed: Allowances::default(),
         })
     }
 
@@ -682,6 +774,9 @@ impl ControlState {
             "receiving": self.discovery.transfer_port() != 0,
             "links": self.links().table.list().len(),
             "inbox_last_seq": self.links().inbox.last_seq(),
+            // Devices whose messages without a link arrive here without asking until this
+            // process exits (the local user's "don't ask again"; memory only).
+            "messages_auto": self.links().message_trust.ids(),
         })
     }
 
@@ -703,6 +798,7 @@ impl ControlState {
             "encrypted": p.crypto.unwrap_or(0) >= 1,
             "links": p.supports_links(),
             "link_id": link.map(|l| l.id),
+            "messages_auto": self.links().message_trust.ids().contains(&p.device.id),
         })
     }
 
@@ -857,13 +953,22 @@ impl ControlState {
                 display_name(&peer.device.name)
             );
         }
-        // ADR 0012 point 3: never silent, whoever asked; spec §8.4: show the trust state.
+        // ADR 0012 point 3: never silent, whoever asked, unless the user ticked "don't ask
+        // again until Hoppy closes" for this device (same key) and these options; spec §8.4:
+        // show the trust state.
         let (trust, fingerprint) = self.trust_of(&peer.device.id);
-        if !self
-            .ui
-            .confirm_ai_link(&peer, dir, ai, by, trust, &fingerprint)
-        {
-            bail!("not allowed on this device: the user said no (or did not answer)");
+        let what = Allow::Link { dir, ai };
+        if !self.allowed.allows(&what, &peer.device.id, &fingerprint) {
+            match self
+                .ui
+                .confirm_ai_link(&peer, dir, ai, by, trust, &fingerprint)
+            {
+                Consent::No => {
+                    bail!("not allowed on this device: the user said no (or did not answer)")
+                }
+                Consent::Yes => {}
+                Consent::YesUntilExit => self.allowed.allow(what, &peer.device.id, &fingerprint),
+            }
         }
         let mut code = None;
         let outcome = open_link(
@@ -990,13 +1095,22 @@ impl ControlState {
         let link = Self::sending_link(&target);
         self.check_ai_allowed(req, &target.peer, link)?;
         let name = display_name(&target.peer.device.name);
-        // ADR 0012: files asked by an AI on a link that is not `ai: auto` → the local user.
+        // ADR 0012: files asked by an AI on a link that is not `ai: auto` → the local user
+        // (unless they ticked "don't ask again until Hoppy closes" for this device's key).
         if requested_by(req) == "ai"
             && let Some(l) = link
             && l.ai != LinkAi::Auto
-            && !self.ui.confirm_ai_files(&target.peer, l.ai, &paths)
         {
-            bail!("not sent: the user of this computer said no (or did not answer)");
+            let fp = l.peer_fingerprint();
+            if !self.allowed.allows(&Allow::Files, &l.peer_id, &fp) {
+                match self.ui.confirm_ai_files(&target.peer, l.ai, &paths) {
+                    Consent::No => {
+                        bail!("not sent: the user of this computer said no (or did not answer)")
+                    }
+                    Consent::Yes => {}
+                    Consent::YesUntilExit => self.allowed.allow(Allow::Files, &l.peer_id, &fp),
+                }
+            }
         }
         match link {
             Some(l) => {
@@ -1212,7 +1326,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeUi {
-        answer: bool,
+        answer: Consent,
         asked: Mutex<Vec<String>>,
     }
 
@@ -1225,7 +1339,7 @@ mod tests {
             by: &str,
             trust: Option<TrustState>,
             fp: &str,
-        ) -> bool {
+        ) -> Consent {
             self.asked
                 .lock()
                 .unwrap()
@@ -1233,7 +1347,7 @@ mod tests {
             self.answer
         }
 
-        fn confirm_ai_files(&self, d: &Peer, ai: LinkAi, paths: &[PathBuf]) -> bool {
+        fn confirm_ai_files(&self, d: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
             self.asked.lock().unwrap().push(format!(
                 "files:{}:{}:{}",
                 d.device.id,
@@ -1626,6 +1740,100 @@ mod tests {
         let r = st.handle(&req);
         assert!(r["error"].as_str().unwrap().contains("said no"), "{r}");
         assert_eq!(*ui.asked.lock().unwrap(), ["files:peer-id:ask:1"]);
+    }
+
+    /// "Don't ask again until Hoppy closes": AI files on an `ask` link with that device's key
+    /// are not asked again; another key, or a link opening, still is.
+    #[test]
+    fn until_exit_skips_the_question_for_the_same_key_only() {
+        let ui = Arc::new(FakeUi {
+            answer: Consent::YesUntilExit,
+            ..FakeUi::default()
+        });
+        let st = state_with(ui.clone());
+        let _n = neighbour(&st, "peer-id", "Peer");
+        wait_peers(&st, 1);
+        let link = Link::new(
+            "00112233445566778899aabbccddeeff",
+            "peer-id",
+            "Peer",
+            [1; 32],
+            LinkDir::Both,
+            LinkAi::Ask,
+            true,
+        );
+        st.links().table.insert(link.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.txt");
+        fs::write(&f, b"x").unwrap();
+        let req = json!({"cmd": "send_files", "to": "Peer", "paths": [f], "requested_by": "ai"});
+        // Allowed (the send itself fails: nobody listens there), then not asked again.
+        for _ in 0..2 {
+            let r = st.handle(&req);
+            assert!(
+                !r["error"].as_str().unwrap_or("").contains("said no"),
+                "{r}"
+            );
+        }
+        assert_eq!(ui.asked.lock().unwrap().len(), 1);
+        // The same id with another key (a new link record): asked again.
+        st.links()
+            .table
+            .insert(Link {
+                peer_key: [2; 32],
+                ..link
+            })
+            .unwrap();
+        st.handle(&req);
+        assert_eq!(ui.asked.lock().unwrap().len(), 2);
+        // Empty ids / fingerprints never match.
+        let a = Allowances::default();
+        a.allow(Allow::Files, "x", "");
+        assert!(!a.allows(&Allow::Files, "x", ""));
+        a.allow(
+            Allow::Link {
+                dir: LinkDir::Both,
+                ai: LinkAi::Ask,
+            },
+            "x",
+            "fp",
+        );
+        assert!(a.allows(
+            &Allow::Link {
+                dir: LinkDir::Both,
+                ai: LinkAi::Ask
+            },
+            "x",
+            "fp"
+        ));
+        assert!(!a.allows(
+            &Allow::Link {
+                dir: LinkDir::Both,
+                ai: LinkAi::Auto
+            },
+            "x",
+            "fp"
+        ));
+        assert!(!a.allows(&Allow::Files, "x", "fp"));
+        assert!(!a.allows(
+            &Allow::Link {
+                dir: LinkDir::Both,
+                ai: LinkAi::Ask
+            },
+            "x",
+            "other"
+        ));
+    }
+
+    #[test]
+    fn console_answers_offer_until_exit() {
+        use crate::platform::console_answer;
+        assert_eq!(console_answer("y\n"), (true, false));
+        assert_eq!(console_answer("Sì"), (true, false));
+        assert_eq!(console_answer("a"), (true, true));
+        assert_eq!(console_answer("sempre"), (true, true));
+        assert_eq!(console_answer(""), (false, false), "No is the default");
+        assert_eq!(console_answer("maybe"), (false, false));
     }
 
     #[test]

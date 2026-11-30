@@ -51,6 +51,38 @@ pub fn ask_accept(title: &str, body: &str) -> bool {
     }
 }
 
+/// [`ask_accept`] that may also stop the question until the process exits: `(accepted,
+/// don't ask again)`. Console: `[y/N/a]` (`a` = yes, and don't ask again). Windows: the same
+/// Yes/No box (No default), then, after a yes, a second one with `remember` (No default).
+pub fn ask_accept_remember(title: &str, body: &str, remember: &str) -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        if !win::message_box_yes_no(title, body) {
+            return (false, false);
+        }
+        (true, win::message_box_yes_no(title, remember))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::{self, BufRead, Write};
+        println!("\n{title}\n{body}");
+        print!("Accept? [y/N, a = yes and stop asking: {remember}] ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let _ = io::stdin().lock().read_line(&mut line);
+        console_answer(&line)
+    }
+}
+
+/// A console answer to [`ask_accept_remember`]: `(accepted, don't ask again)`.
+pub fn console_answer(line: &str) -> (bool, bool) {
+    match line.trim().to_lowercase().as_str() {
+        "y" | "yes" | "s" | "si" | "sì" => (true, false),
+        "a" | "always" | "sempre" => (true, true),
+        _ => (false, false),
+    }
+}
+
 /// UI language for `hoppyw` strings: the Windows display language (Linux: the message
 /// locale; macOS: the first preferred language).
 pub fn ui_is_italian() -> bool {

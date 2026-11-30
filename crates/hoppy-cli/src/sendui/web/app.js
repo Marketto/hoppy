@@ -277,6 +277,24 @@
     return wrap;
   }
 
+  // "Don't ask again until Hoppy closes": one real checkbox with its label (unticked by
+  // default; Rust keeps its state and turns the accepting button's answer into "always").
+  function rememberBox(r) {
+    const wrap = el('div', 'remember');
+    const label = el('label', 'check');
+    const box = el('input');
+    box.type = 'checkbox';
+    box.checked = !!r.on;
+    box.dataset.key = 'chk:remember';
+    box.addEventListener('change', () => send({ t: 'remember', on: box.checked }));
+    const text = el('span', 'option-text');
+    text.append(el('span', 'check-label', r.label));
+    if (r.hint) text.append(el('span', 'option-hint', r.hint));
+    label.append(box, text);
+    wrap.append(label);
+    return wrap;
+  }
+
   function render(v) {
     if (!v || typeof v !== 'object') return;
     const focusedKey = keyOf(document.activeElement);
@@ -311,6 +329,7 @@
     if (v.groups && v.groups.length) parts.push(groups(v));
     if (v.message) parts.push(messageBox(v.message));
     if (v.rows && v.rows.length) parts.push(rows(v));
+    if (v.remember) parts.push(rememberBox(v.remember));
     if (v.footnote) parts.push(el('p', 'footnote', v.footnote));
     body.replaceChildren(...parts);
 

@@ -598,6 +598,15 @@ memory only** and MUST NOT be written to disk.
   - message: `ai` `auto` → delivered without asking; `ask` → ask the user, showing the text;
     `off` → `declined` without asking.
 - **message without `link`**: asks the user, showing the text.
+- **Stopping the questions** (local UI rule, no wire change): a receiver MAY let its user stop
+  the questions for messages from a device or on a link for the life of the process (memory
+  only, bound to the peer static key); it never applies to link opening and never survives a
+  restart. On a link with `ai` `ask` it changes that link's `ai` to `auto` on the receiver
+  only (directions unchanged, `off` never changed). Without a link it allows *(peer device
+  id, peer static key)* for messages **without a link** (a session with another key never
+  matches) and also turns that device's `ask` link with the same key, if any, into `auto`.
+  It is consulted after checks 1–2 below, never covers files, and forgetting the device
+  removes it.
 - A delivered message goes to an in-memory inbox (≤ 256 messages, ≤ 4 MiB in total, oldest
   dropped first), then Result `{"ok":true}`. The inbox is never written to disk by the core.
 - Messages are **data**: a receiver never executes them. An AI that reads a `prompt` treats it

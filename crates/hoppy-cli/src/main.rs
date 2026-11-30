@@ -22,9 +22,9 @@ use hoppy::{
 use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::sanitize::display_text;
 use hoppy_core::{
-    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, Links, Local, Message, Offer, Peer,
-    PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TrustState, Warning, send_to_peer,
-    send_via_callback,
+    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, Links, Local, Message, MessageAnswer,
+    Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TrustState, Warning,
+    send_to_peer, send_via_callback,
 };
 
 /// `--help` epilogue: the terms the desktop app asks to accept (docs/legal/README.md).
@@ -891,7 +891,7 @@ fn cmd_link(action: LinkAction) -> Result<()> {
             }
             for d in &list {
                 println!(
-                    "{:<24} {:<8} {:<9} {:<8} {}{}",
+                    "{:<24} {:<8} {:<9} {:<8} {}{}{}",
                     display_name(d["name"].as_str().unwrap_or("")),
                     display_platform(d["platform"].as_str().unwrap_or("")),
                     d["trust"].as_str().unwrap_or(""),
@@ -904,7 +904,12 @@ fn cmd_link(action: LinkAction) -> Result<()> {
                     d["link_id"]
                         .as_str()
                         .map(|l| format!("  🔗 {l}"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    if d["messages_auto"].as_bool() == Some(true) {
+                        "  ✉ messages without asking until Hoppy closes"
+                    } else {
+                        ""
+                    }
                 );
             }
         }),
@@ -1284,9 +1289,9 @@ impl ReceiveHandler for CliReceiver {
         from: SocketAddr,
         offer: &Offer,
         session: &SessionInfo,
-        _link: Option<&Link>,
+        link: Option<&Link>,
         message: &Message,
-    ) -> bool {
+    ) -> MessageAnswer {
         let body = format!(
             "{} ({}) sends a {}:\n{}\n{}",
             display_name(&offer.sender.name),
@@ -1297,13 +1302,26 @@ impl ReceiveHandler for CliReceiver {
         );
         if self.auto.messages {
             println!("\n{body}\n→ accepted automatically (--accept-messages)");
-            return true;
+            return MessageAnswer::Accept;
         }
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             println!("\n{body}\n→ declined: another question is waiting for an answer");
-            return false;
+            return MessageAnswer::Decline;
         };
-        platform::ask_accept("Hoppy — message", &body)
+        // Spec §8.3: the user may stop the questions until this process exits (memory only).
+        let remember = if link.is_some() {
+            "Don't ask again for messages on this link until Hoppy closes?"
+        } else {
+            "Don't ask again for messages from this device (without a link) until Hoppy closes?"
+        };
+        match platform::ask_accept_remember("Hoppy — message", &body, remember) {
+            (false, _) => MessageAnswer::Decline,
+            (true, false) => MessageAnswer::Accept,
+            (true, true) => {
+                println!("→ messages from it arrive without asking until Hoppy closes");
+                MessageAnswer::AcceptUntilExit
+            }
+        }
     }
 
     fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {

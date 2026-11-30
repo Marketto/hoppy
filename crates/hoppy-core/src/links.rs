@@ -358,6 +358,18 @@ impl LinkTable {
         ended.into_iter().map(|(l, _)| l).collect()
     }
 
+    /// Changes the AI mode of the link with this id **on this device only** (memory only,
+    /// like the link; nothing is sent to the peer). Used when the local user ticks "don't ask
+    /// again until Hoppy closes" on a message question (spec §8.3): `ask` → `auto` here, so
+    /// [`judge`] delivers the link's next messages without asking. Directions are unchanged.
+    /// Returns the updated link, `None` if there is no such link.
+    pub fn set_ai(&self, id: &str, ai: LinkAi) -> Option<Link> {
+        let mut st = self.lock();
+        let link = st.links.iter_mut().find(|l| l.id == id)?;
+        link.ai = ai;
+        Some(link.clone())
+    }
+
     /// Records a sign of life of the link's peer (an accepted session on the link).
     pub fn touch(&self, id: &str, now: Instant) {
         if let Some(l) = self.lock().links.iter_mut().find(|l| l.id == id)
@@ -637,17 +649,105 @@ impl Inbox {
     }
 }
 
+/// Devices whose messages **without a link** this user said to stop asking about "until
+/// Hoppy closes" (spec §8.3): `(peer device id, peer static key)` pairs, **memory only**,
+/// never written to disk, gone when the process exits (and when the user forgets the
+/// device: [`Self::revoke`]). Messages on a link follow only the link's `ai`. A session with the same id but another key never matches
+/// (and a KeyChanged sender is blocked by [`judge`] before this is consulted). Never applies
+/// to link opening. Cheap to clone (shared state).
+#[derive(Clone, Default)]
+pub struct MessageTrust(Arc<Mutex<Vec<TrustedPeer>>>);
+
+/// `(peer device id, peer static key)`.
+type TrustedPeer = (String, [u8; 32]);
+
+impl std::fmt::Debug for MessageTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageTrust")
+            .field("devices", &self.lock().len())
+            .finish()
+    }
+}
+
+impl MessageTrust {
+    fn lock(&self) -> MutexGuard<'_, Vec<TrustedPeer>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Messages from `peer_id` with `peer_key` are delivered without asking from now on (for
+    /// this process). Replaces an older entry for the same id.
+    pub fn allow(&self, peer_id: &str, peer_key: &[u8; 32]) {
+        let mut st = self.lock();
+        st.retain(|(id, _)| id != peer_id);
+        st.push((peer_id.to_string(), *peer_key));
+    }
+
+    /// `true` only for the exact id **and** key given to [`Self::allow`].
+    pub fn allows(&self, peer_id: &str, peer_key: &[u8; 32]) -> bool {
+        !peer_id.is_empty()
+            && self
+                .lock()
+                .iter()
+                .any(|(id, key)| id == peer_id && key == peer_key)
+    }
+
+    /// Ask again for this device (e.g. the user forgot it).
+    pub fn revoke(&self, peer_id: &str) {
+        self.lock().retain(|(id, _)| id != peer_id);
+    }
+
+    /// The device ids allowed now (for UIs: "AI messages: automatic").
+    pub fn ids(&self) -> Vec<String> {
+        self.lock().iter().map(|(id, _)| id.clone()).collect()
+    }
+}
+
 /// Link table + inbox of one device: give it to [`crate::Local::with_links`] to accept
 /// links and messages (spec §8.3) and to open links as a sender (spec §8.4).
 #[derive(Debug, Clone, Default)]
 pub struct Links {
     pub table: LinkTable,
     pub inbox: Inbox,
+    /// Devices whose messages arrive without asking until this process exits (the user
+    /// ticked "don't ask again" on a message without a link).
+    pub message_trust: MessageTrust,
 }
 
 impl Links {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Would a message **without a link** from `peer_id` / `peer_key` be delivered without
+    /// asking because the user stopped the questions for that device ([`MessageTrust`])?
+    pub fn messages_trusted(&self, peer_id: &str, peer_key: &[u8; 32]) -> bool {
+        self.message_trust.allows(peer_id, peer_key)
+    }
+
+    /// The user accepted a message and ticked "don't ask again until Hoppy closes" (spec
+    /// §8.3, memory only). On a link (`link` = the link it came on): that link's `ai` becomes
+    /// [`LinkAi::Auto`] here, only if the link still has the same key. Without a link: the
+    /// device (id + key) goes into [`Self::message_trust`], and its link, if any, with the
+    /// same key and `ai: ask`, becomes `auto` too. `ai: off` links are never changed.
+    pub fn stop_asking(&self, peer_id: &str, peer_key: &[u8; 32], link: Option<&Link>) {
+        let upgrade = |l: &Link| {
+            if l.peer_id == peer_id && &l.peer_key == peer_key && l.ai == LinkAi::Ask {
+                self.table.set_ai(&l.id, LinkAi::Auto);
+            }
+        };
+        match link {
+            Some(l) => {
+                if let Some(now) = self.table.get(&l.id) {
+                    upgrade(&now);
+                }
+            }
+            None => {
+                self.message_trust.allow(peer_id, peer_key);
+                if let Some(now) = self.table.for_peer(peer_id) {
+                    upgrade(&now);
+                }
+            }
+        }
     }
 }
 
@@ -747,6 +847,67 @@ mod tests {
             };
             assert_eq!(got, case["expect"].as_str().unwrap(), "{name}");
         }
+    }
+
+    #[test]
+    fn set_ai_changes_only_this_device_view() {
+        let t = LinkTable::new();
+        t.insert(link("a", "pa")).unwrap();
+        assert_eq!(t.set_ai("a", LinkAi::Auto).unwrap().ai, LinkAi::Auto);
+        let l = t.get("a").unwrap();
+        assert_eq!((l.ai, l.dir), (LinkAi::Auto, LinkDir::Both));
+        assert!(t.set_ai("missing", LinkAi::Auto).is_none());
+    }
+
+    #[test]
+    fn stop_asking_on_a_link_upgrades_only_that_link() {
+        let links = Links::new();
+        links.table.insert(link("a", "pa")).unwrap();
+        let l = links.table.get("a").unwrap();
+        links.stop_asking("pa", &[7u8; 32], Some(&l));
+        assert_eq!(links.table.get("a").unwrap().ai, LinkAi::Auto);
+        // On a link: the device itself is not remembered.
+        assert!(!links.messages_trusted("pa", &[7u8; 32]));
+        // Another key (the link was replaced meanwhile, or a stale record): nothing changes.
+        links.table.insert(link("b", "pb")).unwrap();
+        let mut stale = links.table.get("b").unwrap();
+        stale.peer_key = [9u8; 32];
+        links.stop_asking("pb", &[9u8; 32], Some(&stale));
+        assert_eq!(links.table.get("b").unwrap().ai, LinkAi::Ask);
+        // `ai: off` is never upgraded.
+        let mut off = link("c", "pc");
+        off.ai = LinkAi::Off;
+        links.table.insert(off.clone()).unwrap();
+        links.stop_asking("pc", &[7u8; 32], Some(&off));
+        assert_eq!(links.table.get("c").unwrap().ai, LinkAi::Off);
+    }
+
+    #[test]
+    fn message_trust_is_bound_to_the_key() {
+        let links = Links::new();
+        links.table.insert(link("a", "pa")).unwrap();
+        links.stop_asking("pa", &[7u8; 32], None);
+        assert!(links.messages_trusted("pa", &[7u8; 32]));
+        // Same id, another key (KeyChanged, impostor): never matches.
+        assert!(!links.messages_trusted("pa", &[8u8; 32]));
+        assert!(!links.messages_trusted("other", &[7u8; 32]));
+        assert!(!links.messages_trusted("", &[7u8; 32]));
+        // Its `ask` link was upgraded too.
+        assert_eq!(links.table.get("a").unwrap().ai, LinkAi::Auto);
+        assert_eq!(links.message_trust.ids(), ["pa"]);
+        // A new key for the same id replaces the old entry.
+        links.message_trust.allow("pa", &[8u8; 32]);
+        assert!(!links.messages_trusted("pa", &[7u8; 32]));
+        assert!(links.messages_trusted("pa", &[8u8; 32]));
+        links.message_trust.revoke("pa");
+        assert!(!links.messages_trusted("pa", &[8u8; 32]));
+        // Memory only: a new `Links` (a restart) remembers nothing.
+        assert!(!Links::new().messages_trusted("pa", &[7u8; 32]));
+        // The link of a trusted device with another key is not upgraded.
+        let links = Links::new();
+        links.table.insert(link("b", "pb")).unwrap();
+        links.stop_asking("pb", &[1u8; 32], None);
+        assert_eq!(links.table.get("b").unwrap().ai, LinkAi::Ask);
     }
 
     #[test]

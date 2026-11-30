@@ -55,7 +55,8 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
 - `crates/hoppy-cli/src/control.rs`: `control.json` also carries `pid`; each request names who
   asked (`requested_by`: `cli`, `ai`; `tray` only in-process, refused on the socket). A
   `link_open` through the channel always asks the local user first, whoever asked, showing the
-  trust state. An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use a link opened with
+  trust state (unless the user ticked "don't ask again until Hoppy closes" for that device's
+  key with the same directions and AI mode; see the amendment below). An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use a link opened with
   `ai: off` at all (files or messages), refused locally; on an `ask` link its file transfers
   need the local user (`ControlUi::confirm_ai_files`); without a link it may send only to a
   trusted device (Known/Verified, or with an open link), which asks the other user as usual.
@@ -71,6 +72,19 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   per-call tag.
 - `hoppy mcp --install` (`crates/hoppy-cli/src/claude_setup.rs`) runs
   `claude mcp add --scope user hoppy -- <hoppy CLI> mcp`, replacing an older entry.
+- **Amendment (2026-11, "don't ask again until Hoppy closes").** Repeated AI confirmations
+  carry an unticked checkbox (native dialogs: an extra last button; console: `a`), never the
+  default. It is kept **in memory only**, bound to the peer's static key, and ends with the
+  process. Receiver (spec §8.3): on an `ask` link the link's `ai` becomes `auto` on this
+  device only; without a link the device (id + key) goes on an allowlist for messages without
+  a link (`hoppy_core::Links::{message_trust, stop_asking}`, `LinkTable::set_ai`,
+  `MessageAnswer::AcceptUntilExit`), and its `ask` link becomes `auto`. It never covers link
+  openings from other devices or files, `off` links stay `off`, a KeyChanged or other key
+  never matches, and forgetting the device (or "Ask again" in the tray's active-links window,
+  Android's links card *Close*) asks again. AI side (`control.rs`, `Consent::YesUntilExit`):
+  `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
+  with the same options (never for a never-seen device). The "open a link" page keeps `ask`
+  as the default and labels `auto` "no confirmation".
 - The hidden consent bypasses used by automated tests (`hoppy receive --accept-links`,
   `--accept-messages`, `--accept-control-links`) are refused unless `HOPPY_TEST=1`.
 

@@ -98,7 +98,10 @@ PoC UX (no console windows):
   spawns `hoppyw dialog` (JSON page on stdin, JSON reply lines on stdout; exit 2 before
   `shown` = native fallback with the remaining timeout). `DialogView::kind` (`DialogKind`:
   Info / Error / Warning / Confirm) picks mascot, sticker, tone and the primary button
-  (none for Warning/Confirm). Unrequested pages (offer, link request, message, key-changed
+  (none for Warning/Confirm). `verify::Remember` (on `DialogView` / `DialogPage` /
+  `MessagePage::remembering`) = the "don't ask again until Hoppy closes" checkbox: `accept`
+  with the box ticked answers `always` (`BTN_ACCEPT_ALWAYS`, `MSG_ACCEPT_ALWAYS`;
+  `Action::Remember`); natively `DialogView::native()` adds it as a last button. Unrequested pages (offer, link request, message, key-changed
   warning) use `window::Options { take_focus: false }` and `ARM_DELAY`. `View::focus` names
   the first focused element (`btn:choose:<id>`, `row:<i>`, `msg:copy`). Kana-only stickers
   (the WOFF2 subsets have all kana; kanji need `tools/fonts.py --desktop`).

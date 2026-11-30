@@ -506,6 +506,7 @@ mod tests {
             details: None,
             timeout: Some(Duration::from_secs(110)),
             kind: Default::default(),
+            remember: None,
         }
     }
 

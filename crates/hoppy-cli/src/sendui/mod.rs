@@ -159,6 +159,10 @@ pub enum Action {
     },
     /// The page copied the message text to the clipboard.
     Copy,
+    /// The "don't ask again until Hoppy closes" checkbox of a dialog changed.
+    Remember {
+        on: bool,
+    },
 }
 
 /// The legal screen's checkboxes (docs/legal/README.md).
@@ -203,7 +207,7 @@ pub fn parse_action(raw: &str) -> Option<Action> {
         return None;
     };
     let fields = match map.get("t")?.as_str()? {
-        "pick" | "choose" | "row" => 2,
+        "pick" | "choose" | "row" | "remember" => 2,
         "tick" | "opt" => 3,
         _ => 1,
     };
@@ -1086,7 +1090,18 @@ pub struct View {
     pub rows_label: String,
     /// A small last line (the accept question's timeout).
     pub footnote: String,
+    /// "Don't ask again until Hoppy closes" ([`Action::Remember`]), above the buttons.
+    pub remember: Option<RememberView>,
     pub buttons: Vec<Button>,
+}
+
+/// The single checkbox of a dialog (a real `<input type=checkbox>` with its label).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RememberView {
+    pub label: String,
+    /// What it applies to, under the label.
+    pub hint: String,
+    pub on: bool,
 }
 
 impl Default for View {
@@ -1116,6 +1131,7 @@ impl Default for View {
             rows: Vec::new(),
             rows_label: String::new(),
             footnote: String::new(),
+            remember: None,
             buttons: Vec::new(),
         }
     }

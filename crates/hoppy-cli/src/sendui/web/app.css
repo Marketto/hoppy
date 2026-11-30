@@ -448,6 +448,11 @@ html, body {
   cursor: pointer;
 }
 .check span { overflow-wrap: anywhere; }
+/* "Don't ask again until Hoppy closes" under a dialog's question. */
+.remember { margin: 10px 0 0; }
+.remember .check { margin: 0; }
+.remember .check-label { color: var(--text); font-weight: 900; }
+[data-theme="showa"] .remember .check-label, [data-theme="yume"] .remember .check-label, [data-theme="purikura"] .remember .check-label { font-weight: var(--body-weight); }
 
 /* ------------------------------------------------------------------ dialogs (dialog.rs) */
 

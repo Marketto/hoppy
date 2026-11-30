@@ -50,7 +50,9 @@ Typical use: list_devices to find the other computer; open_link once (the user i
 BOTH devices, so tell them to look at their screens); then send_files / send_message on that \
 link, and read_messages (optionally waiting) to get what the other side sends. Without a link, \
 each transfer or message asks the other device's user, and you may send only to devices \
-already known to this computer. Name a device that is new (trust 'new') by its exact id, never \
+already known to this computer; for a repeated exchange suggest that the user opens a link \
+with ai_messages 'auto' (no confirmation per message), or ticks 'don't ask again until Hoppy \
+closes' on the other device. Name a device that is new (trust 'new') by its exact id, never \
 by name. A link with ai_messages 'off' cannot be used by you; on 'ask' links the user of THIS \
 computer confirms each send_files and the other user each message; on 'auto' links both go \
 without questions.\n\
@@ -81,7 +83,7 @@ fn tools() -> Value {
                 "properties": {
                     "device": {"type": "string", "description": "Device id from list_devices (a name, case-insensitive, works only for devices already known to this computer)."},
                     "direction": {"type": "string", "enum": ["both", "send", "receive"], "default": "both", "description": "both = files both ways; send = only this computer sends; receive = only the other device sends."},
-                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "Messages on the link: ask = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = messages and files go without questions; off = no messages and no AI use of the link."}
+                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "Messages on the link: ask (default) = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = no confirmation: messages, prompts and files go without questions; off = no messages and no AI use of the link."}
                 },
                 "required": ["device"],
                 "additionalProperties": false
@@ -115,7 +117,7 @@ fn tools() -> Value {
         },
         {
             "name": "send_message",
-            "description": "Sends a text message (1 to 65536 bytes) to a device, e.g. a prompt for an AI session on the other computer. On a link with ai_messages 'auto' it is delivered at once; with 'ask', or without a link (only to devices already known to this computer), the other device's user confirms it. The other side reads it with read_messages.",
+            "description": "Sends a text message (1 to 65536 bytes) to a device, e.g. a prompt for an AI session on the other computer. On a link with ai_messages 'auto' it is delivered at once; with 'ask', or without a link (only to devices already known to this computer), the other device's user confirms it (unless they ticked \"don't ask again until Hoppy closes\"). For many messages, suggest open_link with ai_messages 'auto' instead of confirming each one. The other side reads it with read_messages.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -262,6 +264,7 @@ fn clean_device(d: &Value) -> Value {
         "encrypted": d["encrypted"].as_bool() == Some(true),
         "links": d["links"].as_bool() == Some(true),
         "link_id": opt_id(&d["link_id"]),
+        "messages_auto": d["messages_auto"].as_bool() == Some(true),
     })
 }
 
@@ -306,6 +309,9 @@ fn device_line(d: &Value) -> String {
     );
     if let Some(l) = d["link_id"].as_str() {
         line.push_str(&format!(" — open link {l}"));
+    }
+    if d["messages_auto"].as_bool() == Some(true) {
+        line.push_str(" — its messages reach this computer without asking until Hoppy closes");
     }
     line
 }

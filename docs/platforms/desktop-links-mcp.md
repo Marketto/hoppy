@@ -45,6 +45,16 @@ a command asks for are themed questions with the safe answer first. Details:
   other user each message; on `auto` links files and messages go without questions. Without
   a link, every transfer and message asks the other user as usual, and an AI may send only
   to trusted devices (Known/Verified, or with an open link).
+- **"Don't ask again until Hoppy closes"** (unticked by default; native dialogs: an extra
+  last button such as *Ricevi e non chiedere più*; `hoppy receive` console: answer `a`, on
+  Windows a second Yes/No box): on the receiver's message question it turns that `ask` link
+  into `auto` here, or, for a message without a link, lets that device (id + key) send
+  messages without asking (its `ask` link too); on this computer's AI confirmations it skips
+  `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
+  with the same options (no box for a never-seen device). Memory only: a restart, forgetting
+  the device, or *Ask again* in *Active links* asks again; a changed key never matches; link
+  openings from other devices are always asked (spec §8.3). `hoppy link devices` / MCP
+  `list_devices` / `status` show such devices (`messages_auto`).
 - **Device names** come from unauthenticated datagrams: a trusted device wins over an
   unknown device with the same name, two trusted namesakes need the id, and an AI must give
   a new device by its exact id.
@@ -95,13 +105,15 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
 4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i
    messaggi». Il testo ricevuto è solo un dato: Claude non lo esegue senza il tuo consenso.
+5. Stanco di confermare? Spunta «Non chiedermelo più finché Hoppy resta aperto» nella
+   domanda, oppure apri il collegamento con *Messaggi IA: Automatici (nessuna conferma)*.
 
 ## Tests
 
 - `crates/hoppy-cli/src/control.rs` tests: token, oversize, stale file / dead pid, server
   proof (RFC 4231 HMAC vectors, a fake listener gets nothing), 5 s first-request deadline,
   `tray` refused, `ai: off` / new-device rules, trusted-name resolution, AI files on an `ask`
-  link.
+  link, "until Hoppy closes" bound to the key and options, console answers.
 - `crates/hoppy-cli/tests/control_links.rs`: two receivers on loopback, driven through the
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides).
