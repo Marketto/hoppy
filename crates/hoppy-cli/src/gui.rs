@@ -3553,6 +3553,7 @@ mod tests {
             },
             addr: "10.0.0.2:47471".parse().unwrap(),
             crypto: Some(1),
+            links: None,
         };
         assert_eq!(peer_label(&peer), "Pixel & co · Android");
         let spoof = Peer {
@@ -3579,6 +3580,8 @@ mod tests {
                 platform: "android\u{200F}".into(),
             },
             files: vec![file("../../a\u{202E}gpj.exe"), file("..")],
+            link: None,
+            message: None,
         };
         let body = offer_body(&EN, &offer, "10.0.0.9:1".parse().unwrap());
         assert_eq!(
@@ -3613,6 +3616,8 @@ mod tests {
                 name: "a.jpg".into(),
                 size: 3,
             }],
+            link: None,
+            message: None,
         }
     }
 
@@ -3709,6 +3714,7 @@ mod tests {
             },
             addr: "10.0.0.2:47471".parse().unwrap(),
             crypto,
+            links: None,
         };
         let entry = |verified| TrustEntry {
             fingerprint: "F".into(),

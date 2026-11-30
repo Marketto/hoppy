@@ -1,12 +1,14 @@
 //! Hoppy core: discovery and file transfer, shared by every desktop client and (through
 //! `hoppy-ffi`) the iPhone/iPad app. Protocol v1 encrypts every session with Noise XX and
-//! tracks device keys (trust on first use + optional verification).
+//! tracks device keys (trust on first use + optional verification). Links and messages
+//! between two devices (spec §8): `links`, `transfer::open_link` and friends.
 //!
 //! Start here: `docs/architecture.md`. Wire format: `docs/protocol.md` (v1: §7).
 
 pub mod crypto;
 pub mod discovery;
 pub mod guard;
+pub mod links;
 pub mod protocol;
 pub mod sanitize;
 pub mod session;
@@ -14,11 +16,13 @@ pub mod transfer;
 pub mod trust;
 
 pub use crypto::{DeviceKey, SAS_EMOJI, Sas, SasEmoji};
-pub use discovery::{CallbackRequest, Discovery, DiscoveryConfig, Peer, Sweep};
-pub use protocol::{DeviceInfo, Offer};
+pub use discovery::{CallbackRequest, Discovery, DiscoveryConfig, Peer, PeerWatch, Sweep};
+pub use links::{Inbox, InboxEntry, Link, LinkEnd, LinkTable, Links};
+pub use protocol::{DeviceInfo, LinkAi, LinkDir, Message, Offer, TextKind};
 pub use transfer::{
-    ALLOW_PLAINTEXT_DEFAULT, CryptoPolicy, Local, Progress, ReceiveHandler, SendOutcome, Warning,
-    accept_callbacks, send_files, send_to_peer, send_via_callback,
+    ALLOW_PLAINTEXT_DEFAULT, CryptoPolicy, LinkOpenOutcome, LinkSendOutcome, Local, Progress,
+    ReceiveHandler, SendOutcome, Warning, accept_callbacks, close_link, open_link, send_files,
+    send_files_on_link, send_message, send_to_peer, send_via_callback,
 };
 pub use trust::{PeerKey, SessionInfo, Trust, TrustEntry, TrustState, TrustStore};
 

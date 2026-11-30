@@ -1,0 +1,569 @@
+//! Links and messages (spec §8, ADR 0012): the in-memory link table and message inbox.
+//!
+//! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*. Links
+//! are **never persisted**: a restart ends them. They end on `close`, on the peer's `bye`,
+//! after [`LINK_IDLE`] without a datagram from the peer, when the peer's key changes, and on
+//! `link_unknown`. [`LinkTable::watch`] connects a table to [`Discovery`] for the last two
+//! datagram rules; expiry is checked lazily on every lookup and by [`LinkTable::prune`].
+//!
+//! The [`Inbox`] keeps delivered messages (≤ [`INBOX_MAX_MESSAGES`], ≤ [`INBOX_MAX_BYTES`],
+//! oldest dropped first) for UIs, the CLI and the MCP server; it is never written to disk.
+//! Message text is untrusted data from another device: show it through
+//! [`crate::sanitize::display_text`], never execute it.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::crypto;
+use crate::discovery::{Discovery, PeerWatch};
+use crate::protocol::{self, LinkAi, LinkDir, TextKind};
+
+/// Links per node (spec §8.3).
+pub const MAX_LINKS: usize = 8;
+/// A link ends after this long without a discovery datagram from the peer (spec §8.4).
+pub const LINK_IDLE: Duration = Duration::from_secs(60);
+/// Inbox bounds (spec §8.3).
+pub const INBOX_MAX_MESSAGES: usize = 256;
+pub const INBOX_MAX_BYTES: usize = 4 << 20;
+
+/// One open link, as this device sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// 32 lowercase hex characters, chosen by the opener.
+    pub id: String,
+    pub peer_id: String,
+    /// Display only (from the handshake).
+    pub peer_name: String,
+    /// The peer's static public key from the session that opened the link: every `use`
+    /// and `close` must come from a session with this key.
+    pub peer_key: [u8; 32],
+    /// Directions seen from **this** device.
+    pub dir: LinkDir,
+    pub ai: LinkAi,
+    /// This device sent the `open`.
+    pub opened_by_me: bool,
+    pub created: Instant,
+    /// Wall-clock creation time, for UIs (seconds since the Unix epoch).
+    pub created_unix: u64,
+    /// Last sign of life of the peer (a datagram or a session on this link).
+    pub last_seen: Instant,
+}
+
+impl Link {
+    /// A link record for a session with `peer_key` (fresh `created`/`last_seen`).
+    pub fn new(
+        id: &str,
+        peer_id: &str,
+        peer_name: &str,
+        peer_key: [u8; 32],
+        dir: LinkDir,
+        ai: LinkAi,
+        opened_by_me: bool,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            id: id.to_string(),
+            peer_id: peer_id.to_string(),
+            peer_name: peer_name.to_string(),
+            peer_key,
+            dir,
+            ai,
+            opened_by_me,
+            created: now,
+            created_unix: crate::trust::unix_now(),
+            last_seen: now,
+        }
+    }
+
+    /// The peer's key fingerprint (spec §7.5), for UIs.
+    pub fn peer_fingerprint(&self) -> String {
+        crypto::fingerprint(&self.peer_key)
+    }
+}
+
+/// A fresh link id (128 bits from the OS CSPRNG, 32 lowercase hex characters).
+pub fn new_link_id() -> String {
+    protocol::new_token()
+}
+
+/// Why a link left the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEnd {
+    /// This device's user (or app) closed it.
+    Closed,
+    /// The peer sent `close`.
+    ClosedByPeer,
+    /// No datagram from the peer for [`LINK_IDLE`].
+    Idle,
+    /// The peer sent `bye` (switched off, stopped receiving).
+    Bye,
+    /// A session from the peer's id came with another key.
+    KeyChanged,
+    /// An accepted `open` with the same device replaced it.
+    Replaced,
+    /// The peer answered `link_unknown` (it restarted or dropped the link).
+    Unknown,
+}
+
+/// The table is full (spec §8.3: at most [`MAX_LINKS`]); the receiver answers `busy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableFull;
+
+/// Called after a link ended (outside the table lock).
+pub type LinkEndHook = Arc<dyn Fn(&Link, LinkEnd) + Send + Sync>;
+
+#[derive(Default)]
+struct TableState {
+    links: Vec<Link>,
+    watch: Option<PeerWatch>,
+    on_end: Option<LinkEndHook>,
+}
+
+/// Thread-safe, cheap to clone (shared state). At most [`MAX_LINKS`] links and one per peer
+/// device id.
+#[derive(Clone, Default)]
+pub struct LinkTable(Arc<Mutex<TableState>>);
+
+impl std::fmt::Debug for LinkTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkTable")
+            .field("links", &self.lock().links.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, TableState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Uses `discovery` for the 60 s idle rule (its last datagram per peer id) and ends a
+    /// peer's link at once when it sends `bye`. Replaces the discovery's peer-gone hook.
+    pub fn watch(&self, discovery: &Discovery) {
+        self.lock().watch = Some(discovery.watch());
+        let table = self.clone();
+        discovery.on_peer_gone(Arc::new(move |id: &str| {
+            table.end_peer(id, LinkEnd::Bye);
+        }));
+    }
+
+    /// Called with every link that ends (any [`LinkEnd`]), e.g. to notify the user.
+    pub fn on_end(&self, hook: LinkEndHook) {
+        self.lock().on_end = Some(hook);
+    }
+
+    fn notify(&self, ended: &[(Link, LinkEnd)]) {
+        if ended.is_empty() {
+            return;
+        }
+        let hook = self.lock().on_end.clone();
+        if let Some(hook) = hook {
+            for (link, why) in ended {
+                hook(link, *why);
+            }
+        }
+    }
+
+    /// Ends links whose peer was silent for [`LINK_IDLE`] (using the watched discovery, if
+    /// any). Returns the links that ended. Lookups call this too.
+    pub fn prune(&self, now: Instant) -> Vec<Link> {
+        let watch = self.lock().watch.clone();
+        match watch {
+            Some(w) => self.prune_with(now, |id| w.last_heard(id)),
+            None => self.prune_with(now, |_| None),
+        }
+    }
+
+    /// [`Self::prune`] with an explicit "last datagram from this peer id" source (tests,
+    /// other transports).
+    pub fn prune_with(
+        &self,
+        now: Instant,
+        last_heard: impl Fn(&str) -> Option<Instant>,
+    ) -> Vec<Link> {
+        let ended: Vec<(Link, LinkEnd)> = {
+            let mut st = self.lock();
+            let mut ended = Vec::new();
+            st.links.retain_mut(|l| {
+                if let Some(t) = last_heard(&l.peer_id)
+                    && t > l.last_seen
+                {
+                    l.last_seen = t;
+                }
+                let alive = now.saturating_duration_since(l.last_seen) < LINK_IDLE;
+                if !alive {
+                    ended.push((l.clone(), LinkEnd::Idle));
+                }
+                alive
+            });
+            ended
+        };
+        self.notify(&ended);
+        ended.into_iter().map(|(l, _)| l).collect()
+    }
+
+    /// Active links, oldest first.
+    pub fn list(&self) -> Vec<Link> {
+        self.prune(Instant::now());
+        self.lock().links.clone()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Link> {
+        self.prune(Instant::now());
+        self.lock().links.iter().find(|l| l.id == id).cloned()
+    }
+
+    /// The link with this peer device, if any (at most one).
+    pub fn for_peer(&self, peer_id: &str) -> Option<Link> {
+        self.prune(Instant::now());
+        self.lock()
+            .links
+            .iter()
+            .find(|l| l.peer_id == peer_id)
+            .cloned()
+    }
+
+    /// `false` if a new link with `peer_id` would exceed [`MAX_LINKS`].
+    pub fn has_room_for(&self, peer_id: &str) -> bool {
+        self.prune(Instant::now());
+        let st = self.lock();
+        st.links.len() < MAX_LINKS || st.links.iter().any(|l| l.peer_id == peer_id)
+    }
+
+    /// Records `link`, replacing any link with the same peer device or id.
+    pub fn insert(&self, link: Link) -> Result<(), TableFull> {
+        self.prune(Instant::now());
+        let ended: Vec<(Link, LinkEnd)> = {
+            let mut st = self.lock();
+            let mut ended = Vec::new();
+            st.links.retain(|l| {
+                let same = l.peer_id == link.peer_id || l.id == link.id;
+                if same {
+                    ended.push((l.clone(), LinkEnd::Replaced));
+                }
+                !same
+            });
+            if st.links.len() >= MAX_LINKS {
+                // Nothing was replaced (a replacement frees a slot): put back what we took.
+                st.links.extend(ended.into_iter().map(|(l, _)| l));
+                return Err(TableFull);
+            }
+            st.links.push(link);
+            ended
+        };
+        self.notify(&ended);
+        Ok(())
+    }
+
+    /// Removes the link with this id, for `why`.
+    pub fn remove(&self, id: &str, why: LinkEnd) -> Option<Link> {
+        let removed = {
+            let mut st = self.lock();
+            let pos = st.links.iter().position(|l| l.id == id)?;
+            st.links.remove(pos)
+        };
+        self.notify(&[(removed.clone(), why)]);
+        Some(removed)
+    }
+
+    /// Spec §8.3 `close` from a session with `peer_key`: removes the link only if the key
+    /// matches. Returns the removed link.
+    pub fn close_from(&self, id: &str, peer_key: &[u8; 32]) -> Option<Link> {
+        let matches = self
+            .lock()
+            .links
+            .iter()
+            .any(|l| l.id == id && &l.peer_key == peer_key);
+        if matches {
+            self.remove(id, LinkEnd::ClosedByPeer)
+        } else {
+            None
+        }
+    }
+
+    /// Ends every link with this peer device (bye, key change).
+    pub fn end_peer(&self, peer_id: &str, why: LinkEnd) -> Vec<Link> {
+        let ended: Vec<(Link, LinkEnd)> = {
+            let mut st = self.lock();
+            let mut ended = Vec::new();
+            st.links.retain(|l| {
+                let hit = l.peer_id == peer_id;
+                if hit {
+                    ended.push((l.clone(), why));
+                }
+                !hit
+            });
+            ended
+        };
+        self.notify(&ended);
+        ended.into_iter().map(|(l, _)| l).collect()
+    }
+
+    /// Records a sign of life of the link's peer (a session on the link).
+    pub fn touch(&self, id: &str, now: Instant) {
+        if let Some(l) = self.lock().links.iter_mut().find(|l| l.id == id)
+            && now > l.last_seen
+        {
+            l.last_seen = now;
+        }
+    }
+}
+
+/// One delivered message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxEntry {
+    /// Increases by one per message, from 1; never reused while the process runs.
+    pub seq: u64,
+    pub from_id: String,
+    /// Display only (from the handshake); pass through `display_text` before showing.
+    pub from_name: String,
+    /// The link it came on, if any.
+    pub link_id: Option<String>,
+    pub kind: TextKind,
+    /// Untrusted data from another device.
+    pub text: String,
+    pub received: SystemTime,
+}
+
+#[derive(Default)]
+struct InboxState {
+    entries: VecDeque<InboxEntry>,
+    bytes: usize,
+    last_seq: u64,
+}
+
+/// Bounded in-memory message inbox with a blocking wait. Cheap to clone (shared state).
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<(Mutex<InboxState>, Condvar)>);
+
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox")
+            .field("last_seq", &self.last_seq())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, InboxState> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds a message (dropping the oldest ones beyond the bounds), wakes the waiters and
+    /// returns the stored entry.
+    pub fn push(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        link_id: Option<&str>,
+        kind: TextKind,
+        text: &str,
+    ) -> InboxEntry {
+        let entry = {
+            let mut st = self.lock();
+            st.last_seq += 1;
+            let entry = InboxEntry {
+                seq: st.last_seq,
+                from_id: from_id.to_string(),
+                from_name: from_name.to_string(),
+                link_id: link_id.map(str::to_string),
+                kind,
+                text: text.to_string(),
+                received: SystemTime::now(),
+            };
+            st.bytes += entry.text.len();
+            st.entries.push_back(entry.clone());
+            while st.entries.len() > INBOX_MAX_MESSAGES
+                || (st.bytes > INBOX_MAX_BYTES && st.entries.len() > 1)
+            {
+                if let Some(old) = st.entries.pop_front() {
+                    st.bytes -= old.text.len();
+                }
+            }
+            entry
+        };
+        self.0.1.notify_all();
+        entry
+    }
+
+    /// Messages with `seq > after`, oldest first.
+    pub fn since(&self, after: u64) -> Vec<InboxEntry> {
+        Self::collect(&self.lock(), after)
+    }
+
+    fn collect(st: &InboxState, after: u64) -> Vec<InboxEntry> {
+        st.entries
+            .iter()
+            .filter(|e| e.seq > after)
+            .cloned()
+            .collect()
+    }
+
+    /// Like [`Self::since`], but waits up to `timeout` for at least one such message.
+    pub fn wait_since(&self, after: u64, timeout: Duration) -> Vec<InboxEntry> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.lock();
+        loop {
+            if st.last_seq > after {
+                let found = Self::collect(&st, after);
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Vec::new();
+            }
+            st = self
+                .0
+                .1
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Seq of the newest message ever stored (0 = none yet).
+    pub fn last_seq(&self) -> u64 {
+        self.lock().last_seq
+    }
+
+    /// Messages held now.
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Text bytes held now.
+    pub fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
+    /// Forgets every message (seq keeps increasing).
+    pub fn clear(&self) {
+        let mut st = self.lock();
+        st.entries.clear();
+        st.bytes = 0;
+    }
+}
+
+/// Link table + inbox of one device: give it to [`crate::Local::with_links`] to accept
+/// links and messages (spec §8.3) and to open links as a sender (spec §8.4).
+#[derive(Debug, Clone, Default)]
+pub struct Links {
+    pub table: LinkTable,
+    pub inbox: Inbox,
+}
+
+impl Links {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(id: &str, peer: &str) -> Link {
+        Link::new(id, peer, peer, [7u8; 32], LinkDir::Both, LinkAi::Ask, false)
+    }
+
+    #[test]
+    fn one_per_peer_and_eight_in_total() {
+        let t = LinkTable::new();
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let e2 = ended.clone();
+        t.on_end(Arc::new(move |l: &Link, why| {
+            e2.lock().unwrap().push((l.id.clone(), why))
+        }));
+        for i in 0..MAX_LINKS {
+            t.insert(link(&format!("id{i}"), &format!("p{i}"))).unwrap();
+        }
+        assert!(!t.has_room_for("new"));
+        assert_eq!(t.insert(link("idx", "new")), Err(TableFull));
+        assert_eq!(t.list().len(), MAX_LINKS);
+        // Same peer: replaces, even when full.
+        assert!(t.has_room_for("p3"));
+        t.insert(link("id3b", "p3")).unwrap();
+        assert_eq!(t.list().len(), MAX_LINKS);
+        assert!(t.get("id3").is_none());
+        assert_eq!(t.for_peer("p3").unwrap().id, "id3b");
+        assert_eq!(
+            ended.lock().unwrap().as_slice(),
+            &[("id3".to_string(), LinkEnd::Replaced)]
+        );
+        // close needs the pinned key.
+        assert!(t.close_from("id3b", &[8u8; 32]).is_none());
+        assert!(t.close_from("id3b", &[7u8; 32]).is_some());
+        assert!(t.close_from("id3b", &[7u8; 32]).is_none(), "idempotent");
+        assert_eq!(t.end_peer("p4", LinkEnd::Bye).len(), 1);
+        assert_eq!(t.list().len(), MAX_LINKS - 2);
+    }
+
+    #[test]
+    fn idle_links_end_after_60_s() {
+        let t = LinkTable::new();
+        t.insert(link("a", "pa")).unwrap();
+        t.insert(link("b", "pb")).unwrap();
+        let start = t.get("a").unwrap().created;
+        let heard_b = start + Duration::from_secs(50);
+        let heard = |id: &str| (id == "pb").then_some(heard_b);
+        assert!(
+            t.prune_with(start + Duration::from_secs(59), heard)
+                .is_empty()
+        );
+        let ended = t.prune_with(start + Duration::from_secs(61), heard);
+        assert_eq!(
+            ended.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert!(
+            t.prune_with(start + Duration::from_secs(109), heard)
+                .is_empty()
+        );
+        assert_eq!(
+            t.prune_with(start + Duration::from_secs(111), heard).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn inbox_bounds_and_wait() {
+        let inbox = Inbox::new();
+        assert!(inbox.wait_since(0, Duration::from_millis(20)).is_empty());
+        for i in 0..300 {
+            inbox.push("p", "P", None, TextKind::Text, &format!("m{i}"));
+        }
+        assert_eq!(inbox.len(), INBOX_MAX_MESSAGES);
+        assert_eq!(inbox.since(0)[0].seq, 300 - INBOX_MAX_MESSAGES as u64 + 1);
+        assert_eq!(inbox.last_seq(), 300);
+        let big = "x".repeat(protocol::MAX_MESSAGE_BYTES);
+        for _ in 0..70 {
+            inbox.push("p", "P", Some("l"), TextKind::Prompt, &big);
+        }
+        assert!(inbox.bytes() <= INBOX_MAX_BYTES);
+        assert_eq!(inbox.len(), INBOX_MAX_BYTES / protocol::MAX_MESSAGE_BYTES);
+        let waiter = {
+            let inbox = inbox.clone();
+            std::thread::spawn(move || inbox.wait_since(370, Duration::from_secs(5)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        inbox.push("q", "Q", None, TextKind::Text, "hello");
+        let got = waiter.join().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].seq, got[0].text.as_str()), (371, "hello"));
+    }
+}

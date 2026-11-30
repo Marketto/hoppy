@@ -25,9 +25,11 @@ use crate::discovery::{
     same_ip,
 };
 use crate::guard::{Guard, MAX_ABORTS_PER_IP};
+use crate::links::{InboxEntry, Link, LinkEnd, Links, new_link_id};
 use crate::protocol::{
-    self, CRYPTO_VERSION, CallbackHello, Decision, DeviceInfo, FileEntry, HASH_LEN, MAX_FILES,
-    Offer, TransferResult, VERSION_V1,
+    self, CRYPTO_VERSION, CallbackHello, Decision, DeviceInfo, FileEntry, HASH_LEN, LINKS_VERSION,
+    LinkAi, LinkDir, LinkField, LinkOp, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer,
+    TextKind, TransferResult, VERSION_V1,
 };
 use crate::sanitize::{sanitize_file_name, unique_path};
 use crate::session::{
@@ -83,6 +85,8 @@ pub struct Local {
     pub(crate) guard: Arc<Mutex<Guard>>,
     /// [`SESSION_DEADLINE`]; shorter only in tests.
     pub(crate) session_deadline: Duration,
+    /// Links and messages (spec §8), when this device takes part in them.
+    pub links: Option<Links>,
 }
 
 impl Local {
@@ -94,7 +98,21 @@ impl Local {
             policy: CryptoPolicy::default(),
             guard: Arc::new(Mutex::new(Guard::default())),
             session_deadline: SESSION_DEADLINE,
+            links: None,
         }
+    }
+
+    /// Takes part in links and messages (spec §8) with this table and inbox: incoming
+    /// `open`/`use`/messages are handled (asking through [`ReceiveHandler`]) and the
+    /// callback hello advertises `links`. Without it, such offers are declined.
+    pub fn with_links(mut self, links: Links) -> Self {
+        self.links = Some(links);
+        self
+    }
+
+    /// The link table + inbox, if enabled.
+    pub fn links(&self) -> Option<&Links> {
+        self.links.as_ref()
     }
 
     /// Tests only: a shorter sender deadline than [`SESSION_DEADLINE`].
@@ -178,7 +196,18 @@ pub fn send_files(
     let offer = build_offer(&local.device, paths)?;
     let peer = Peer::at(to);
     let stream = TcpStream::connect_timeout(&to, CONNECT_TIMEOUT)?;
-    send_session(stream, Route::Direct, &peer, local, &offer, paths, progress)
+    let plain = SessionRules::default();
+    send_session(
+        stream,
+        Route::Direct,
+        &peer,
+        local,
+        &offer,
+        paths,
+        plain,
+        progress,
+    )
+    .map(|(outcome, _)| outcome)
 }
 
 /// Sends to a discovered peer: direct TCP first (3 s timeout); if that cannot connect and
@@ -194,7 +223,9 @@ pub fn send_to_peer(
 ) -> Result<SendOutcome, Error> {
     let offer = build_offer(&local.device, paths)?;
     let (stream, route) = connect(peer, discovery, true, progress)?;
-    send_session(stream, route, peer, local, &offer, paths, progress)
+    let plain = SessionRules::default();
+    send_session(stream, route, peer, local, &offer, paths, plain, progress)
+        .map(|(outcome, _)| outcome)
 }
 
 /// Like [`send_to_peer`] but skips the direct attempt (tests, `--no-direct` debugging).
@@ -207,7 +238,226 @@ pub fn send_via_callback(
 ) -> Result<SendOutcome, Error> {
     let offer = build_offer(&local.device, paths)?;
     let (stream, route) = connect(peer, Some(discovery), false, progress)?;
-    send_session(stream, route, peer, local, &offer, paths, progress)
+    let plain = SessionRules::default();
+    send_session(stream, route, peer, local, &offer, paths, plain, progress)
+        .map(|(outcome, _)| outcome)
+}
+
+/// Answer to [`open_link`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkOpenOutcome {
+    /// The peer's user accepted: the link is in `local.links` now.
+    Opened(Link),
+    /// `declined`, `busy`, … (spec §8.3).
+    Declined(Option<String>),
+}
+
+/// Answer to a `close`, a `use` or a message (spec §8.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkSendOutcome {
+    Delivered,
+    /// `declined`, `link_direction`, … The reason comes from the peer.
+    Declined(Option<String>),
+    /// The peer does not know the link (it restarted, or ended it): it was removed from
+    /// `local.links` too.
+    LinkUnknown,
+}
+
+/// Opens a link with `peer` (spec §8.3–8.4): `dir` and `ai` as seen from this device
+/// (`SendOnly` = only this device sends). The peer's user is asked; on acceptance the link
+/// is recorded in `local.links` (replacing an older link with that device). Direct first,
+/// then the callback of spec §6 when `discovery` is given. Errors: [`Error::Input`] if
+/// `local` has no links or the peer does not advertise `links` and `crypto`, or this
+/// device already holds [`crate::links::MAX_LINKS`] links with others.
+pub fn open_link(
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    dir: LinkDir,
+    ai: LinkAi,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkOpenOutcome, Error> {
+    let links = link_capable(peer, local)?;
+    if !links.table.has_room_for(&peer.device.id) {
+        return Err(Error::Input(format!(
+            "already {} links open: close one first",
+            crate::links::MAX_LINKS
+        )));
+    }
+    let id = new_link_id();
+    let offer = control_offer(local, LinkField::open(&id, dir, ai), None);
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(None);
+    let (outcome, key) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
+    match (outcome, key) {
+        (SendOutcome::Delivered, Some((key, name))) => {
+            let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true);
+            links
+                .table
+                .insert(link.clone())
+                .map_err(|_| Error::Input("too many links open: close one first".into()))?;
+            Ok(LinkOpenOutcome::Opened(link))
+        }
+        (SendOutcome::Declined(reason), _) => Ok(LinkOpenOutcome::Declined(reason)),
+        (SendOutcome::Delivered, None) => Err(Error::Unencrypted("link without encryption".into())),
+    }
+}
+
+/// Closes link `link_id` (spec §8.4): forgets it at once, then tells `peer` (best effort:
+/// an error here leaves the peer to end it by its own rules).
+pub fn close_link(
+    link_id: &str,
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkSendOutcome, Error> {
+    let links = link_capable(peer, local)?;
+    let pinned = links.table.get(link_id).map(|l| l.peer_key);
+    links.table.remove(link_id, LinkEnd::Closed);
+    let offer = control_offer(local, LinkField::close(link_id), None);
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(pinned);
+    let (outcome, _) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
+    Ok(link_outcome(links, link_id, outcome))
+}
+
+/// Sends files on link `link_id` (spec §8.3 `use`): the peer accepts them without asking
+/// when the link allows this direction. Fails with [`Error::Input`] if the link is not in
+/// `local.links`, belongs to another device, or does not let this device send.
+pub fn send_files_on_link(
+    link_id: &str,
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkSendOutcome, Error> {
+    let links = link_capable(peer, local)?;
+    let link = sendable_link(links, link_id, peer)?;
+    let mut offer = build_offer(&local.device, paths)?;
+    offer.link = Some(LinkField::use_link(link_id));
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(Some(link.peer_key));
+    let (outcome, _) = send_session(stream, route, peer, local, &offer, paths, rules, progress)?;
+    Ok(link_outcome(links, link_id, outcome))
+}
+
+/// Sends a text message (spec §8.2): on link `link_id` (delivered per the link's `ai`), or
+/// without a link (the peer's user is asked). `text`: 1 – 65 536 UTF-8 bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn send_message(
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    link_id: Option<&str>,
+    kind: TextKind,
+    text: &str,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkSendOutcome, Error> {
+    if !(MIN_MESSAGE_BYTES..=MAX_MESSAGE_BYTES).contains(&text.len()) {
+        return Err(Error::Input(format!(
+            "a message is {MIN_MESSAGE_BYTES} to {MAX_MESSAGE_BYTES} bytes"
+        )));
+    }
+    let links = link_capable(peer, local)?;
+    let pinned = match link_id {
+        Some(id) => Some(sendable_link(links, id, peer)?.peer_key),
+        None => None,
+    };
+    let message = Message {
+        kind,
+        text: text.to_string(),
+    };
+    let field = link_id.map(LinkField::use_link);
+    let offer = Offer {
+        link: field,
+        message: Some(message),
+        ..Offer::files(local.device.clone(), Vec::new())
+    };
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(pinned);
+    let (outcome, _) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
+    Ok(match link_id {
+        Some(id) => link_outcome(links, id, outcome),
+        None => match outcome {
+            SendOutcome::Delivered => LinkSendOutcome::Delivered,
+            SendOutcome::Declined(r) => LinkSendOutcome::Declined(r),
+        },
+    })
+}
+
+/// Spec §8.1: links and messages only with `links` + encryption on both sides.
+fn link_capable<'a>(peer: &Peer, local: &'a Local) -> Result<&'a Links, Error> {
+    let links = local
+        .links
+        .as_ref()
+        .ok_or_else(|| Error::Input("links are not enabled on this device".into()))?;
+    if !peer.supports_links() || peer.device.id.is_empty() {
+        return Err(Error::Input(format!(
+            "{} does not support links and messages (older Hoppy?)",
+            peer.device.name
+        )));
+    }
+    Ok(links)
+}
+
+fn sendable_link(links: &Links, id: &str, peer: &Peer) -> Result<Link, Error> {
+    let link = links
+        .table
+        .get(id)
+        .ok_or_else(|| Error::Input(format!("no open link {id}")))?;
+    if link.peer_id != peer.device.id {
+        return Err(Error::Input(format!(
+            "link {id} is with {}, not {}",
+            link.peer_name, peer.device.name
+        )));
+    }
+    if !link.dir.can_send() {
+        return Err(Error::Input(format!(
+            "link {id} only lets {} send to this device",
+            link.peer_name
+        )));
+    }
+    Ok(link)
+}
+
+fn control_offer(local: &Local, link: LinkField, message: Option<Message>) -> Offer {
+    Offer {
+        link: Some(link),
+        message,
+        ..Offer::files(local.device.clone(), Vec::new())
+    }
+}
+
+/// `link_unknown` drops our copy of the link too (spec §8.4).
+fn link_outcome(links: &Links, id: &str, outcome: SendOutcome) -> LinkSendOutcome {
+    match outcome {
+        SendOutcome::Delivered => LinkSendOutcome::Delivered,
+        SendOutcome::Declined(Some(r)) if r == "link_unknown" => {
+            links.table.remove(id, LinkEnd::Unknown);
+            LinkSendOutcome::LinkUnknown
+        }
+        SendOutcome::Declined(r) => LinkSendOutcome::Declined(r),
+    }
+}
+
+/// Extra sender rules for one session.
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionRules {
+    /// Links/messages: encrypted or nothing (spec §8).
+    encrypted_only: bool,
+    /// The peer must present this static key (the one pinned by the link).
+    expected_key: Option<[u8; 32]>,
+}
+
+impl SessionRules {
+    fn link(expected_key: Option<[u8; 32]>) -> Self {
+        Self {
+            encrypted_only: true,
+            expected_key,
+        }
+    }
 }
 
 /// How the connection came about; a callback hello may say whether the peer encrypts.
@@ -400,10 +650,7 @@ fn build_offer(me: &DeviceInfo, paths: &[PathBuf]) -> Result<Offer, Error> {
             size: meta.len(),
         });
     }
-    Ok(Offer {
-        sender: me.clone(),
-        files,
-    })
+    Ok(Offer::files(me.clone(), files))
 }
 
 /// Which session version the sender uses (spec §7.1).
@@ -459,7 +706,7 @@ fn open_initiator(
     reader: &mut dyn Read,
     local: &Local,
     expected_id: Option<&str>,
-) -> Result<(Cipher, SessionInfo), Handshake> {
+) -> Result<(Cipher, SessionInfo, [u8; 32]), Handshake> {
     let io = |e: std::io::Error| Handshake::Failed(e.into());
     stream.set_nodelay(true).map_err(io)?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
@@ -511,10 +758,15 @@ fn open_initiator(
             sas: Some(remote.sas),
             name_matches_known,
         },
+        remote.public,
     ))
 }
 
+/// The peer's static key and handshake name, when the session was encrypted.
+type SessionPeer = Option<([u8; 32], String)>;
+
 /// Picks v1 or v0 for this connection (spec §7.1) and runs the sender side.
+#[allow(clippy::too_many_arguments)]
 fn send_session(
     stream: TcpStream,
     route: Route,
@@ -522,8 +774,9 @@ fn send_session(
     local: &Local,
     offer: &Offer,
     paths: &[PathBuf],
+    rules: SessionRules,
     progress: &mut dyn FnMut(Progress),
-) -> Result<SendOutcome, Error> {
+) -> Result<(SendOutcome, SessionPeer), Error> {
     // A known id, or an address where a remembered device completed an encrypted transfer:
     // that device speaks v1, plaintext would be a downgrade (spec §7.1).
     let pinned = (!peer.device.id.is_empty() && local.trust.get(&peer.device.id).is_some())
@@ -534,7 +787,11 @@ fn send_session(
     };
     let expected = Some(peer.device.id.as_str());
     let new_timing = || Timing::new(IO_TIMEOUT, Some(Instant::now() + local.session_deadline));
-    let plan = plan(advertised, pinned, local.policy);
+    let mut policy = local.policy;
+    if rules.encrypted_only {
+        policy.allow_plaintext = false;
+    }
+    let plan = plan(advertised, pinned, policy);
     let Plan::Encrypted { fallback } = plan else {
         progress(Progress::Session(SessionInfo::plaintext()));
         return send_over(
@@ -546,16 +803,35 @@ fn send_session(
             offer,
             paths,
             progress,
-        );
+        )
+        .map(|o| (o, None));
     };
     let timing = new_timing();
     let mut timed = TimedStream::new(&stream, &timing)?;
     match open_initiator(&stream, &mut timed, local, expected) {
-        Ok((cipher, info)) => {
+        Ok((cipher, info, public)) => {
             let peer_key = info.peer.clone();
+            let name = peer_key
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            // Spec §8.4: a link ends when the peer's key changes; nothing goes to a link
+            // peer with another key.
+            if let (Some(links), Some(p)) = (&local.links, &peer_key)
+                && links
+                    .table
+                    .for_peer(&p.id)
+                    .is_some_and(|l| l.peer_key != public)
+            {
+                links.table.end_peer(&p.id, LinkEnd::KeyChanged);
+            }
+            if rules.expected_key.is_some_and(|k| k != public) {
+                return Err(Error::KeyChanged(name));
+            }
             progress(Progress::Session(info));
             let secure = Some((cipher, peer_key));
             send_over(stream, timing, secure, peer, local, offer, paths, progress)
+                .map(|o| (o, Some((public, name))))
         }
         Err(Handshake::PeerClosed) if fallback && matches!(route, Route::Direct) => {
             drop(stream);
@@ -571,6 +847,7 @@ fn send_session(
                 paths,
                 progress,
             )
+            .map(|o| (o, None))
         }
         Err(Handshake::PeerClosed) if advertised.unwrap_or(0) >= CRYPTO_VERSION => Err(
             Error::Protocol("connection closed during the encrypted handshake".into()),
@@ -584,7 +861,13 @@ fn send_session(
                 " (old Hoppy version?)"
             }
         ))),
-        Err(Handshake::Failed(e)) => Err(e),
+        Err(Handshake::Failed(e)) => {
+            // Spec §8.4: a remembered key that changed ends the link with that device.
+            if let (Error::KeyChanged(_), Some(links)) = (&e, &local.links) {
+                links.table.end_peer(&peer.device.id, LinkEnd::KeyChanged);
+            }
+            Err(e)
+        }
     }
 }
 
@@ -700,6 +983,36 @@ pub trait ReceiveHandler: Send + Sync {
     fn auto_accepts(&self) -> bool {
         false
     }
+    /// Spec §8.3 `open`: may `offer.sender` open a link with this device? Blocking; ask the
+    /// user, showing the device, `session` (trust state, SAS) and the directions **from this
+    /// device's view** (`RecvOnly` = "only receive from it"). Default: decline.
+    fn link_request(
+        &self,
+        _from: SocketAddr,
+        _offer: &Offer,
+        _session: &SessionInfo,
+        _dir: LinkDir,
+        _ai: LinkAi,
+    ) -> bool {
+        false
+    }
+    /// Spec §8.3: a message without a link, or on a link with `ai: ask`. Blocking; ask the
+    /// user, showing the text (through `display_text`). `link`: the link it came on.
+    /// Default: decline.
+    fn message_request(
+        &self,
+        _from: SocketAddr,
+        _offer: &Offer,
+        _session: &SessionInfo,
+        _link: Option<&Link>,
+        _message: &Message,
+    ) -> bool {
+        false
+    }
+    /// A message was delivered to the inbox (notify the user, wake an AI client).
+    fn message_received(&self, _from: SocketAddr, _entry: &InboxEntry) {}
+    /// A link was opened by the peer and recorded (after `link_request` said yes).
+    fn link_opened(&self, _from: SocketAddr, _link: &Link) {}
 }
 
 /// Accepts connections forever, one thread each.
@@ -755,6 +1068,7 @@ pub fn answer_callback(
         id: local.device.id.clone(),
         token: request.token.clone(),
         crypto: Some(CRYPTO_VERSION),
+        links: local.links.as_ref().map(|_| LINKS_VERSION),
     };
     protocol::write_callback_hello(&mut &stream, &hello).ok()?;
     request.mark_connected();
@@ -780,7 +1094,11 @@ pub fn receive_one(
     }
     let mut reader: Box<dyn Read> = Box::new(BufReader::with_capacity(CHUNK, reader));
     let mut writer: Box<dyn Write> = Box::new(stream);
-    let offer: Offer = protocol::read_json(&mut reader).ok()?;
+    let first: serde_json::Value = protocol::read_json(&mut reader).ok()?;
+    let Ok(offer) = serde_json::from_value::<Offer>(first) else {
+        reject(&mut writer, "invalid_offer");
+        return None;
+    };
     let session = SessionInfo::plaintext();
     // A device whose key we hold speaks v1: plaintext from its id is a downgrade (or an
     // impersonation). Without the transition allowance, every v0 sender is refused.
@@ -801,16 +1119,14 @@ pub fn receive_one(
         );
         return None;
     }
-    receive_offer(
-        &mut reader,
-        &mut writer,
-        offer,
-        session,
+    let ctx = Ctx {
         from,
         dir,
         local,
         handler,
-    )
+        remote_key: None,
+    };
+    receive_offer(&mut reader, &mut writer, offer, session, &ctx)
 }
 
 fn reject(writer: &mut dyn Write, reason: &str) {
@@ -914,62 +1230,98 @@ fn receive_v1(
         reject(&mut writer, "invalid_offer"); // the offer must come from the handshake's id
         return None;
     }
+    // Spec §8.4: a link ends when the peer's key changes.
+    if let Some(links) = &local.links
+        && links
+            .table
+            .for_peer(&peer.id)
+            .is_some_and(|l| l.peer_key != remote.public)
+    {
+        links.table.end_peer(&peer.id, LinkEnd::KeyChanged);
+    }
     if state == TrustState::KeyChanged {
         // The specific reason stays local: an impostor learns nothing (spec §7.4).
         reject(&mut writer, "declined");
         report_blocked(local, handler, from, &offer, &session, "key_changed");
         return None;
     }
-    receive_offer(
-        &mut reader,
-        &mut writer,
-        offer,
-        session,
+    let ctx = Ctx {
         from,
         dir,
         local,
         handler,
-    )
+        remote_key: Some(remote.public),
+    };
+    receive_offer(&mut reader, &mut writer, offer, session, &ctx)
+}
+
+/// What a connection's offer is handled with.
+struct Ctx<'a> {
+    from: SocketAddr,
+    dir: &'a Path,
+    local: &'a Local,
+    handler: &'a dyn ReceiveHandler,
+    /// The sender's static key (v1 sessions).
+    remote_key: Option<[u8; 32]>,
 }
 
 /// Common to v0 and v1 once the offer is read: validate, ask, receive, answer.
-#[allow(clippy::too_many_arguments)]
 fn receive_offer(
     reader: &mut Box<dyn Read>,
     writer: &mut Box<dyn Write>,
     offer: Offer,
     session: SessionInfo,
-    from: SocketAddr,
-    dir: &Path,
-    local: &Local,
-    handler: &dyn ReceiveHandler,
+    ctx: &Ctx<'_>,
 ) -> Option<Result<Vec<PathBuf>, Error>> {
-    let names = match validate_offer(&offer) {
-        Ok(names) => names,
-        Err(reason) => {
-            reject(writer, reason);
-            return None;
-        }
+    if let Err(reason) = offer.validate(session.encrypted) {
+        reject(writer, reason);
+        return None;
+    }
+    if offer.link.is_some() || offer.message.is_some() {
+        return receive_link_offer(reader, writer, offer, session, ctx);
+    }
+    let Some(names) = sanitized_names(&offer) else {
+        reject(writer, "invalid_offer");
+        return None;
     };
+    let (from, handler) = (ctx.from, ctx.handler);
     if !handler.decide(&offer, from, &session) {
         reject(writer, "declined");
         return None;
     }
-    // TOFU: remembered once a person accepted (never on automatic accepts).
+    pin_on_yes(ctx, &session);
+    accept_and_receive(reader, writer, &offer, &names, ctx)
+}
+
+/// TOFU: remembered once a person accepted (never on automatic accepts).
+fn pin_on_yes(ctx: &Ctx<'_>, session: &SessionInfo) {
     if let Some(peer) = &session.peer
-        && !handler.auto_accepts()
-        && let Err(e) = local.trust.pin(peer)
+        && !ctx.handler.auto_accepts()
+        && let Err(e) = ctx.local.trust.pin(peer)
     {
-        handler.warning(from, &Warning::TrustNotSaved(e.to_string()));
+        ctx.handler
+            .warning(ctx.from, &Warning::TrustNotSaved(e.to_string()));
     }
-    if let Err(e) = protocol::write_json(writer, &Decision::accept()).and_then(|()| {
-        writer.flush()?;
-        Ok(())
-    }) {
+}
+
+fn accept(writer: &mut Box<dyn Write>) -> Result<(), Error> {
+    protocol::write_json(writer, &Decision::accept())?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Decision accept, the files, then the Result.
+fn accept_and_receive(
+    reader: &mut Box<dyn Read>,
+    writer: &mut Box<dyn Write>,
+    offer: &Offer,
+    names: &[String],
+    ctx: &Ctx<'_>,
+) -> Option<Result<Vec<PathBuf>, Error>> {
+    if let Err(e) = accept(writer) {
         return Some(Err(e));
     }
-
-    let result = receive_files(reader, &offer, &names, dir, from, handler);
+    let result = receive_files(reader, offer, names, ctx.dir, ctx.from, ctx.handler);
     let reply = match &result {
         Ok(_) => TransferResult {
             ok: true,
@@ -985,17 +1337,144 @@ fn receive_offer(
     Some(result)
 }
 
-fn validate_offer(offer: &Offer) -> Result<Vec<String>, &'static str> {
-    if offer.files.is_empty() {
-        return Err("invalid_offer");
+/// Decision accept + Result ok, no file loop (spec §8.3 open/close/message).
+fn accept_without_files(writer: &mut Box<dyn Write>) {
+    if accept(writer).is_ok() {
+        let ok = TransferResult {
+            ok: true,
+            error: None,
+        };
+        let _ = protocol::write_json(writer, &ok);
+        let _ = writer.flush();
     }
-    if offer.files.len() > MAX_FILES {
-        return Err("too_many_files");
+}
+
+/// Spec §8.3 (the offer passed [`Offer::validate`], so it came in a v1 session). Returns
+/// `Some` only for files sent on a link; open/close/messages end here.
+fn receive_link_offer(
+    reader: &mut Box<dyn Read>,
+    writer: &mut Box<dyn Write>,
+    offer: Offer,
+    session: SessionInfo,
+    ctx: &Ctx<'_>,
+) -> Option<Result<Vec<PathBuf>, Error>> {
+    let (from, handler) = (ctx.from, ctx.handler);
+    let (Some(links), Some(key), Some(peer)) =
+        (&ctx.local.links, ctx.remote_key, session.peer.as_ref())
+    else {
+        reject(writer, "declined"); // this device does not take part in links
+        return None;
+    };
+    let Some(field) = &offer.link else {
+        // A message without a link: always asks.
+        let message = offer.message.as_ref()?;
+        if !handler.message_request(from, &offer, &session, None, message) {
+            reject(writer, "declined");
+            return None;
+        }
+        pin_on_yes(ctx, &session);
+        deliver_message(writer, links, peer, None, message, ctx);
+        return None;
+    };
+    match field.op {
+        LinkOp::Open => {
+            let (Some(wire_dir), Some(ai)) = (field.dir, field.ai) else {
+                reject(writer, "invalid_offer");
+                return None;
+            };
+            let dir = wire_dir.flipped();
+            if !links.table.has_room_for(&peer.id) {
+                reject(writer, "busy");
+                return None;
+            }
+            if !handler.link_request(from, &offer, &session, dir, ai) {
+                reject(writer, "declined");
+                return None;
+            }
+            let link = Link::new(&field.id, &peer.id, &peer.name, key, dir, ai, false);
+            if links.table.insert(link.clone()).is_err() {
+                reject(writer, "busy");
+                return None;
+            }
+            pin_on_yes(ctx, &session);
+            accept_without_files(writer);
+            handler.link_opened(from, &link);
+            None
+        }
+        LinkOp::Close => {
+            links.table.close_from(&field.id, &key);
+            accept_without_files(writer);
+            None
+        }
+        LinkOp::Use => {
+            let link = links
+                .table
+                .get(&field.id)
+                .filter(|l| l.peer_id == peer.id && l.peer_key == key);
+            let Some(link) = link else {
+                reject(writer, "link_unknown");
+                return None;
+            };
+            if !link.dir.can_receive() {
+                reject(writer, "link_direction");
+                return None;
+            }
+            links.table.touch(&link.id, Instant::now());
+            if let Some(message) = &offer.message {
+                let ok = match link.ai {
+                    LinkAi::Off => false,
+                    LinkAi::Auto => true,
+                    LinkAi::Ask => {
+                        handler.message_request(from, &offer, &session, Some(&link), message)
+                    }
+                };
+                if !ok {
+                    reject(writer, "declined");
+                    return None;
+                }
+                deliver_message(writer, links, peer, Some(&link.id), message, ctx);
+                return None;
+            }
+            // Files on the link: accepted without asking (the user opted in at `open`).
+            let Some(names) = sanitized_names(&offer) else {
+                reject(writer, "invalid_offer");
+                return None;
+            };
+            accept_and_receive(reader, writer, &offer, &names, ctx)
+        }
     }
+}
+
+/// Decision accept, inbox, notification, Result ok.
+fn deliver_message(
+    writer: &mut Box<dyn Write>,
+    links: &Links,
+    peer: &PeerKey,
+    link_id: Option<&str>,
+    message: &Message,
+    ctx: &Ctx<'_>,
+) {
+    if accept(writer).is_err() {
+        return;
+    }
+    let entry = links
+        .inbox
+        .push(&peer.id, &peer.name, link_id, message.kind, &message.text);
+    let ok = TransferResult {
+        ok: true,
+        error: None,
+    };
+    let _ = protocol::write_json(writer, &ok);
+    let _ = writer.flush();
+    ctx.handler.message_received(ctx.from, &entry);
+}
+
+/// Spec §4 names of every file, or `None` if one cannot be made safe.
+fn sanitized_names(offer: &Offer) -> Option<Vec<String>> {
     offer
         .files
         .iter()
-        .map(|f| sanitize_file_name(&f.name).ok_or("invalid_offer"))
+        .map(|f| sanitize_file_name(&f.name))
         .collect()
 }
 

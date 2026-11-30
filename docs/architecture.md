@@ -47,6 +47,18 @@ on that socket (spec §6, ADR 0006). While that request is pending, a desktop se
 node also listens to the multicast group on 47470 (reuse-bound, listen-only) so it can
 answer the receiver's announces inside the firewall's response window.
 
+## Links and messages (spec §8, ADR 0012)
+
+A link is an opt-in, in-memory agreement between two devices (id, peer device id, peer
+static key, directions, `ai`) carried as extra Offer members inside encrypted sessions: no
+new frame. Files on a link skip the question; text messages land in a bounded inbox.
+Rust: `hoppy_core::links` (`LinkTable`, `Inbox`, `Links` in `Local::with_links`),
+`transfer::{open_link, close_link, send_files_on_link, send_message}` and the
+`ReceiveHandler::{link_request, message_request, message_received, link_opened}` hooks;
+`LinkTable::watch(&Discovery)` applies the 60 s idle rule (`Discovery::last_heard`) and ends
+links on `bye`. Nothing about links is ever written to disk. The desktop control channel
+and MCP server (ADR 0012 §4–5) sit on top of this API in the running receiver.
+
 ## Transport selection (target design, v1+)
 
 A peer carries ranked endpoints; the engine tries them in order and may upgrade mid-session:

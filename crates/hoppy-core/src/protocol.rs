@@ -1,5 +1,5 @@
-//! Wire format: v0 framing (spec §1–6) and the v1 additions (hello version 1, `crypto`
-//! fields, spec §7). Spec: `docs/protocol.md`. Keep in lockstep with
+//! Wire format: v0 framing (spec §1–6), the v1 additions (hello version 1, `crypto`
+//! fields, spec §7) and links/messages (`links` fields, Offer `link`/`message`, spec §8). Spec: `docs/protocol.md`. Keep in lockstep with
 //! `apps/android/.../net/Protocol.kt` and `tools/hoppy_ref.py`.
 
 use std::io::{Read, Write};
@@ -30,6 +30,13 @@ pub const MAX_FILES: usize = 10_000;
 pub const HASH_LEN: usize = 32;
 /// Callback token: 128 random bits as 32 lowercase hex characters (spec §6).
 pub const TOKEN_HEX_LEN: usize = 32;
+/// Value of the `links` field of nodes that implement spec §8.
+pub const LINKS_VERSION: u8 = 1;
+/// Link id: 128 random bits as 32 lowercase hex characters (spec §8.2), like a token.
+pub const LINK_ID_HEX_LEN: usize = 32;
+/// Bounds of `message.text` in UTF-8 bytes (spec §8.2).
+pub const MIN_MESSAGE_BYTES: usize = 1;
+pub const MAX_MESSAGE_BYTES: usize = 65_536;
 
 /// Identity of a device as shown to other devices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,12 +73,247 @@ pub struct FileEntry {
 pub struct Offer {
     pub sender: DeviceInfo,
     pub files: Vec<FileEntry>,
+    /// Spec §8.2: open, close or use a link. v1 sessions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkField>,
+    /// Spec §8.2: a text message instead of files. v1 sessions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
 }
 
 impl Offer {
+    /// A plain file offer (no link, no message).
+    pub fn files(sender: DeviceInfo, files: Vec<FileEntry>) -> Self {
+        Self {
+            sender,
+            files,
+            link: None,
+            message: None,
+        }
+    }
+
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+
+    /// Shape rules of spec §3 and §8.2, before any file name is looked at. `encrypted`:
+    /// the offer arrived in a v1 session (a v0 session never carries `link`/`message`).
+    /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`).
+    pub fn validate(&self, encrypted: bool) -> Result<(), &'static str> {
+        const INVALID: &str = "invalid_offer";
+        if !encrypted && (self.link.is_some() || self.message.is_some()) {
+            return Err(INVALID);
+        }
+        if let Some(link) = &self.link {
+            if !is_valid_token(&link.id) {
+                return Err(INVALID);
+            }
+            let has_options = link.dir.is_some() || link.ai.is_some();
+            match link.op {
+                LinkOp::Open | LinkOp::Close => {
+                    let options_ok = if link.op == LinkOp::Open {
+                        link.dir.is_some() && link.ai.is_some()
+                    } else {
+                        !has_options
+                    };
+                    if !options_ok || !self.files.is_empty() || self.message.is_some() {
+                        return Err(INVALID);
+                    }
+                    return Ok(());
+                }
+                LinkOp::Use if has_options => return Err(INVALID),
+                LinkOp::Use => {}
+            }
+        }
+        if let Some(message) = &self.message {
+            let len = message.text.len();
+            if !self.files.is_empty() || !(MIN_MESSAGE_BYTES..=MAX_MESSAGE_BYTES).contains(&len) {
+                return Err(INVALID);
+            }
+            return Ok(());
+        }
+        if self.files.is_empty() {
+            return Err(INVALID);
+        }
+        if self.files.len() > MAX_FILES {
+            return Err("too_many_files");
+        }
+        Ok(())
+    }
+}
+
+/// `link.op` (spec §8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkOp {
+    Open,
+    Close,
+    Use,
+}
+
+/// Directions of a link. On the wire (`link.dir` of an `open`) it is seen **from the
+/// opener**: `send` = opener → peer only, `recv` = peer → opener only. In a
+/// [`crate::links::Link`] it is seen from this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LinkDir {
+    /// This side only sends (wire `send`).
+    #[serde(rename = "send")]
+    SendOnly,
+    /// This side only receives (wire `recv`).
+    #[serde(rename = "recv")]
+    RecvOnly,
+    #[serde(rename = "both")]
+    Both,
+}
+
+impl LinkDir {
+    /// The same link seen from the other device (spec §8.3).
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::SendOnly => Self::RecvOnly,
+            Self::RecvOnly => Self::SendOnly,
+            Self::Both => Self::Both,
+        }
+    }
+
+    /// May this side send on the link?
+    pub fn can_send(self) -> bool {
+        self != Self::RecvOnly
+    }
+
+    /// May this side receive on the link?
+    pub fn can_receive(self) -> bool {
+        self != Self::SendOnly
+    }
+
+    /// Wire string (`send`, `recv`, `both`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SendOnly => "send",
+            Self::RecvOnly => "recv",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "send" => Some(Self::SendOnly),
+            "recv" => Some(Self::RecvOnly),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// `link.ai` (spec §8.2): what happens to messages on the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkAi {
+    /// Messages refused (`declined` without asking).
+    Off,
+    /// Each message confirmed by the receiving user.
+    Ask,
+    /// Delivered without asking.
+    Auto,
+}
+
+impl LinkAi {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// The `link` member of an Offer. Field order is part of the vectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkField {
+    pub op: LinkOp,
+    pub id: String,
+    /// `open` only, seen from the opener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<LinkDir>,
+    /// `open` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<LinkAi>,
+}
+
+impl LinkField {
+    pub fn open(id: &str, dir: LinkDir, ai: LinkAi) -> Self {
+        Self {
+            op: LinkOp::Open,
+            id: id.to_string(),
+            dir: Some(dir),
+            ai: Some(ai),
+        }
+    }
+
+    pub fn close(id: &str) -> Self {
+        Self {
+            op: LinkOp::Close,
+            id: id.to_string(),
+            dir: None,
+            ai: None,
+        }
+    }
+
+    pub fn use_link(id: &str) -> Self {
+        Self {
+            op: LinkOp::Use,
+            id: id.to_string(),
+            dir: None,
+            ai: None,
+        }
+    }
+}
+
+/// `message.kind` (spec §8.2). Any value other than `prompt` reads as `text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextKind {
+    #[default]
+    Text,
+    /// Meant for an AI session on the other device; still only data (ADR 0012).
+    Prompt,
+}
+
+impl TextKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Prompt => "prompt",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TextKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(if v.as_str() == Some("prompt") {
+            Self::Prompt
+        } else {
+            Self::Text
+        })
+    }
+}
+
+/// The `message` member of an Offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub kind: TextKind,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +380,13 @@ pub struct DiscoveryMessage {
         deserialize_with = "lenient_crypto"
     )]
     pub crypto: Option<u8>,
+    /// Nodes that implement spec §8: `1`. Absent otherwise. Parsed leniently like `crypto`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_crypto"
+    )]
+    pub links: Option<u8>,
 }
 
 impl DiscoveryMessage {
@@ -152,7 +401,14 @@ impl DiscoveryMessage {
             token: None,
             to: None,
             crypto: Some(CRYPTO_VERSION),
+            links: None,
         }
+    }
+
+    /// Sets the `links` capability (spec §8.1): `Some(LINKS_VERSION)` on nodes with links.
+    pub fn with_links(mut self, links: Option<u8>) -> Self {
+        self.links = links;
+        self
     }
 
     /// A `callback` datagram asking peer `to` to connect to our `port` (spec §6).
@@ -193,8 +449,9 @@ impl DiscoveryMessage {
     }
 }
 
-/// `crypto` (spec §7.1): a non-negative integer (capped at 255); anything else counts as
-/// absent instead of rejecting the whole message (a future version may send more).
+/// `crypto` (spec §7.1) and `links` (spec §8.1): a non-negative integer (capped at 255);
+/// anything else counts as absent instead of rejecting the whole message (a future version
+/// may send more).
 fn lenient_crypto<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64().map(|n| n.min(255) as u8))
@@ -237,6 +494,13 @@ pub struct CallbackHello {
         deserialize_with = "lenient_crypto"
     )]
     pub crypto: Option<u8>,
+    /// Receivers that implement spec §8: `1`. Parsed leniently.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_crypto"
+    )]
+    pub links: Option<u8>,
 }
 
 /// Written by the receiver right after it connects back to a callback listener.
@@ -333,13 +597,13 @@ mod tests {
 
     #[test]
     fn json_frame_roundtrip() {
-        let offer = Offer {
-            sender: me(),
-            files: vec![FileEntry {
+        let offer = Offer::files(
+            me(),
+            vec![FileEntry {
                 name: "a.txt".into(),
                 size: 5,
             }],
-        };
+        );
         let mut buf = Vec::new();
         write_json(&mut buf, &offer).unwrap();
         assert_eq!(
@@ -509,6 +773,87 @@ mod tests {
             frame.extend_from_slice(body);
             assert!(read_callback_hello(&mut frame.as_slice()).is_err());
         }
+    }
+
+    /// Spec §8 vectors (`links` block): capability fields and the offer rules.
+    #[test]
+    fn links_vectors() {
+        let v = &vectors()["links"];
+        let raw = v["announce_json"].as_str().unwrap();
+        let msg = DiscoveryMessage::decode(raw.as_bytes()).expect("announce with links");
+        assert_eq!((msg.crypto, msg.links), (Some(1), Some(LINKS_VERSION)));
+        let ours = DiscoveryMessage::new(MessageKind::Announce, &msg.device(), msg.port)
+            .with_links(Some(LINKS_VERSION));
+        assert_eq!(String::from_utf8(ours.encode()).unwrap(), raw);
+        let raw = v["callback_hello_json"].as_str().unwrap();
+        let hello: CallbackHello = serde_json::from_str(raw).unwrap();
+        assert_eq!(hello.links, Some(LINKS_VERSION));
+        assert_eq!(serde_json::to_string(&hello).unwrap(), raw);
+
+        let parse = |raw: &str, encrypted: bool| -> Result<Offer, &'static str> {
+            let offer: Offer = serde_json::from_str(raw).map_err(|_| "invalid_offer")?;
+            offer.validate(encrypted).map(|()| offer)
+        };
+        for raw in v["valid_offers"].as_array().unwrap() {
+            let raw = raw.as_str().unwrap();
+            let offer = parse(raw, true).unwrap_or_else(|e| panic!("{e}: {raw:.120}"));
+            assert_eq!(serde_json::to_string(&offer).unwrap(), raw, "field order");
+        }
+        for case in v["lenient_offers"].as_array().unwrap() {
+            let raw = case["json"].as_str().unwrap();
+            let offer = parse(raw, true).unwrap_or_else(|e| panic!("{e}: {raw}"));
+            let kind = offer.message.map(|m| m.kind.as_str().to_string());
+            assert_eq!(kind.as_deref(), case["message_kind"].as_str(), "{raw}");
+        }
+        let invalid = v["invalid_offers"].as_array().unwrap();
+        assert!(invalid.len() >= 20);
+        for case in invalid {
+            let raw = case["json"].as_str().unwrap();
+            assert_eq!(
+                parse(raw, true).err(),
+                case["reason"].as_str(),
+                "{raw:.120}"
+            );
+        }
+        for raw in v["invalid_in_v0"].as_array().unwrap() {
+            let raw = raw.as_str().unwrap();
+            assert!(parse(raw, true).is_ok());
+            assert_eq!(parse(raw, false).err(), Some("invalid_offer"), "{raw}");
+        }
+        for case in v["lenient_links"].as_array().unwrap() {
+            let text = format!(
+                r#"{{"hoppy":0,"type":"announce","id":"x","name":"n","platform":"linux","port":1,"links":{}}}"#,
+                case["value"]
+            );
+            let msg = DiscoveryMessage::decode(text.as_bytes()).expect("still a valid datagram");
+            let want = case["links"].as_u64().map(|v| v as u8);
+            assert_eq!(msg.links, want, "{text}");
+            let hello = format!(r#"{{"id":"r","token":"t","links":{}}}"#, case["value"]);
+            let h: CallbackHello = serde_json::from_str(&hello).unwrap();
+            assert_eq!(h.links, want, "{hello}");
+        }
+        let views = v["dir_views"].as_object().unwrap();
+        assert_eq!(views.len(), 3);
+        for (opener, receiver) in views {
+            let dir = LinkDir::parse(opener).unwrap();
+            assert_eq!(dir.flipped().as_str(), receiver.as_str().unwrap());
+            let wire: LinkDir = serde_json::from_value(serde_json::json!(opener)).unwrap();
+            assert_eq!(wire, dir);
+        }
+        // Plain offers are unchanged on the wire (no `link`/`message` members).
+        let plain = Offer::files(
+            DeviceInfo {
+                id: "i".into(),
+                name: "n".into(),
+                platform: "p".into(),
+            },
+            Vec::new(),
+        );
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"sender":{"id":"i","name":"n","platform":"p"},"files":[]}"#
+        );
+        assert_eq!(plain.validate(true), Err("invalid_offer"));
     }
 
     #[test]

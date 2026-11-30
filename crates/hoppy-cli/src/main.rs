@@ -17,12 +17,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hoppy::{
     DialogGuard, bind_receiver, config, default_receive_dir, diag, display_file_name, display_name,
     display_platform, firewall, human, parse_direct, parse_seeds, platform, receive_forever,
-    start_discovery, start_discovery_on,
+    start_discovery, start_discovery_links,
 };
 use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
+use hoppy_core::sanitize::display_text;
 use hoppy_core::{
-    Discovery, Error, Local, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
-    SessionInfo, TrustState, Warning, send_to_peer, send_via_callback,
+    Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, Links, Local, Message, Offer, Peer,
+    PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo, TrustState, Warning, send_to_peer,
+    send_via_callback,
 };
 
 /// `--help` epilogue: the terms the desktop app asks to accept (docs/legal/README.md).
@@ -106,6 +108,12 @@ enum Command {
         /// Discovery UDP port (tests only; other devices look on 47470).
         #[arg(long, default_value_t = DISCOVERY_PORT, hide = true)]
         udp_port: u16,
+        /// Tests only: accept every link opening (spec §8) without asking.
+        #[arg(long, hide = true)]
+        accept_links: bool,
+        /// Tests only: accept every message that would ask (spec §8) without asking.
+        #[arg(long, hide = true)]
+        accept_messages: bool,
     },
     /// Devices this one remembers (encryption keys): list, forget, verify.
     Trust {
@@ -269,7 +277,16 @@ fn run(cli: Cli) -> Result<()> {
             yes,
             port,
             udp_port,
-        } => cmd_receive(&loaded_local(&identity)?, &seeds, dir, yes, port, udp_port),
+            accept_links,
+            accept_messages,
+        } => {
+            let auto = AutoAnswers {
+                yes,
+                links: accept_links,
+                messages: accept_messages,
+            };
+            cmd_receive(&loaded_local(&identity)?, &seeds, dir, auto, port, udp_port)
+        }
         Command::Trust { action } => cmd_trust(&loaded_local(&identity)?, action),
         Command::Peers { wait } => {
             let discovery = start_discovery(&me, 0, &seeds)?;
@@ -640,21 +657,44 @@ fn pick_peer(discovery: &Discovery, wanted: Option<&str>, wait: Duration) -> Res
     }
 }
 
+/// `hoppy receive` answers given on the command line instead of asking.
+#[derive(Debug, Clone, Copy)]
+struct AutoAnswers {
+    /// `--yes`: every file offer.
+    yes: bool,
+    /// `--accept-links` (tests): every link opening.
+    links: bool,
+    /// `--accept-messages` (tests): every message that would ask.
+    messages: bool,
+}
+
 fn cmd_receive(
     local: &Local,
     seeds: &[SocketAddr],
     dir: Option<PathBuf>,
-    yes: bool,
+    auto: AutoAnswers,
     port: u16,
     udp_port: u16,
 ) -> Result<()> {
+    let yes = auto.yes;
+    // Links and messages (spec §8) live in this process only: they end when it exits.
+    let local = &local.clone().with_links(Links::new());
     let dir = match dir {
         Some(d) => d,
         None => default_receive_dir()?,
     };
     let listener = bind_receiver(port)?;
     let port = listener.local_addr()?.port();
-    let discovery = start_discovery_on(&local.device, port, seeds, udp_port)?;
+    let discovery = start_discovery_links(&local.device, port, seeds, udp_port, true)?;
+    if let Some(links) = local.links() {
+        links.table.watch(&discovery);
+        links.table.on_end(Arc::new(|link: &Link, why| {
+            println!(
+                "🔗 Link with {} ended ({why:?})",
+                display_name(&link.peer_name)
+            );
+        }));
+    }
     println!(
         "🐰 Hoppy is receiving as \"{}\" on port {port}",
         local.device.name
@@ -666,6 +706,7 @@ fn cmd_receive(
     }
     let handler = CliReceiver {
         auto_accept: yes,
+        auto,
         asking: AtomicBool::new(false),
     };
     receive_forever(listener, &discovery, dir, local.clone(), Arc::new(handler))
@@ -761,6 +802,7 @@ fn cmd_trust(local: &Local, action: Option<TrustAction>) -> Result<()> {
 
 struct CliReceiver {
     auto_accept: bool,
+    auto: AutoAnswers,
     /// One prompt at a time; offers arriving meanwhile are declined.
     asking: AtomicBool,
 }
@@ -822,6 +864,88 @@ impl ReceiveHandler for CliReceiver {
 
     fn auto_accepts(&self) -> bool {
         self.auto_accept // `--yes`: accepted without a person, so keys are not remembered
+    }
+
+    fn link_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        dir: LinkDir,
+        ai: LinkAi,
+    ) -> bool {
+        let directions = match dir {
+            LinkDir::RecvOnly => "only receive from it",
+            LinkDir::SendOnly => "only send to it",
+            LinkDir::Both => "send and receive",
+        };
+        let messages = match ai {
+            LinkAi::Off => "no messages",
+            LinkAi::Ask => "messages asked one by one",
+            LinkAi::Auto => "messages delivered without asking",
+        };
+        let body = format!(
+            "{} ({}, {}) wants to open a link: {directions}, files without asking, {messages}.\n{}",
+            display_name(&offer.sender.name),
+            display_platform(&offer.sender.platform),
+            from.ip(),
+            security_line(session)
+        );
+        if self.auto.links {
+            println!("\n{body}\n→ accepted automatically (--accept-links)");
+            return true;
+        }
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            println!("\n{body}\n→ declined: another question is waiting for an answer");
+            return false;
+        };
+        platform::ask_accept("Hoppy — link request", &body)
+    }
+
+    fn link_opened(&self, _from: SocketAddr, link: &Link) {
+        println!(
+            "🔗 Link {} opened with {} ({})",
+            link.id,
+            display_name(&link.peer_name),
+            link.dir.as_str()
+        );
+    }
+
+    fn message_request(
+        &self,
+        from: SocketAddr,
+        offer: &Offer,
+        session: &SessionInfo,
+        _link: Option<&Link>,
+        message: &Message,
+    ) -> bool {
+        let body = format!(
+            "{} ({}) sends a {}:\n{}\n{}",
+            display_name(&offer.sender.name),
+            from.ip(),
+            message.kind.as_str(),
+            display_text(&message.text, 2000),
+            security_line(session)
+        );
+        if self.auto.messages {
+            println!("\n{body}\n→ accepted automatically (--accept-messages)");
+            return true;
+        }
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            println!("\n{body}\n→ declined: another question is waiting for an answer");
+            return false;
+        };
+        platform::ask_accept("Hoppy — message", &body)
+    }
+
+    fn message_received(&self, _from: SocketAddr, entry: &InboxEntry) {
+        println!(
+            "✉ {} #{} from {}: {}",
+            entry.kind.as_str(),
+            entry.seq,
+            display_name(&entry.from_name),
+            display_text(&entry.text, 2000)
+        );
     }
 
     fn finished(&self, from: SocketAddr, result: &Result<Vec<PathBuf>, Error>) {

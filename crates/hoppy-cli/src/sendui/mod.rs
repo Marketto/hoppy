@@ -1448,6 +1448,7 @@ mod tests {
             },
             addr: "192.0.2.1:47471".parse().unwrap(),
             crypto,
+            links: None,
         };
         let c = device_card(&IT, &peer("pixel\u{202E}8", "android", Some(1)), None);
         assert_eq!(c.name, "pixel8", "bidi controls removed");

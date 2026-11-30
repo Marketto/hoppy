@@ -86,7 +86,20 @@ pub fn start_discovery_on(
     seeds: &[SocketAddr],
     udp_port: u16,
 ) -> Result<Discovery> {
+    start_discovery_links(me, transfer_port, seeds, udp_port, false)
+}
+
+/// Like [`start_discovery_on`]; `links` announces `"links":1` (spec §8.1): only for a
+/// receiver whose `Local` has links and whose handler answers link/message questions.
+pub fn start_discovery_links(
+    me: &DeviceInfo,
+    transfer_port: u16,
+    seeds: &[SocketAddr],
+    udp_port: u16,
+    links: bool,
+) -> Result<Discovery> {
     let mut cfg = DiscoveryConfig::new(me.clone(), transfer_port);
+    cfg.links = links && transfer_port != 0;
     cfg.seeds = seeds.to_vec();
     cfg.bind_port = if transfer_port == 0 { 0 } else { udp_port };
     cfg.sweep = sweep_for(transfer_port, seeds);
