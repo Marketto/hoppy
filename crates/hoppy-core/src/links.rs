@@ -110,6 +110,9 @@ pub enum LinkEnd {
     Idle,
     /// The peer sent `bye` (switched off, stopped receiving).
     Bye,
+    /// Not produced any more: a session with another key is refused and the link stays
+    /// (spec §8.4). Kept so UIs that name every reason keep compiling.
+    KeyChanged,
     /// An accepted `open` with the same device replaced it.
     Replaced,
     /// The peer answered `link_unknown` (it restarted or dropped the link).
