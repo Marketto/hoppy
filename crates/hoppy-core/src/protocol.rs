@@ -30,8 +30,13 @@ pub const MAX_FILES: usize = 10_000;
 pub const HASH_LEN: usize = 32;
 /// Callback token: 128 random bits as 32 lowercase hex characters (spec §6).
 pub const TOKEN_HEX_LEN: usize = 32;
-/// Value of the `links` field of nodes that implement spec §8.
-pub const LINKS_VERSION: u8 = 1;
+/// Value of the `links` field of nodes that implement spec §8: 2 = with channels (§8.5).
+/// Links and messages need only `links ≥ 1` ([`MIN_LINKS_VERSION`]).
+pub const LINKS_VERSION: u8 = 2;
+/// Lowest `links` value that accepts links and messages (spec §8.1).
+pub const MIN_LINKS_VERSION: u8 = 1;
+/// Longest `channel` label (spec §8.5).
+pub const MAX_CHANNEL_LEN: usize = 64;
 /// Link id: 128 random bits as 32 lowercase hex characters (spec §8.2), like a token.
 pub const LINK_ID_HEX_LEN: usize = 32;
 /// Bounds of `message.text` in UTF-8 bytes (spec §8.2).
@@ -76,6 +81,11 @@ pub struct Offer {
     /// Spec §8.2: open, close or use a link. v1 sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkField>,
+    /// Spec §8.5: routing label of a message or a files offer ([`is_valid_channel`]); `None`
+    /// = the default channel. v1 sessions only. Field order on the wire: sender, files, link,
+    /// channel, message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     /// Spec §8.2: a text message instead of files. v1 sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
@@ -88,6 +98,7 @@ impl Offer {
             sender,
             files,
             link: None,
+            channel: None,
             message: None,
         }
     }
@@ -101,7 +112,14 @@ impl Offer {
     /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`).
     pub fn validate(&self, encrypted: bool) -> Result<(), &'static str> {
         const INVALID: &str = "invalid_offer";
-        if !encrypted && (self.link.is_some() || self.message.is_some()) {
+        if !encrypted && (self.link.is_some() || self.message.is_some() || self.channel.is_some()) {
+            return Err(INVALID);
+        }
+        if self
+            .channel
+            .as_deref()
+            .is_some_and(|c| !is_valid_channel(c))
+        {
             return Err(INVALID);
         }
         if let Some(link) = &self.link {
@@ -116,7 +134,11 @@ impl Offer {
                     } else {
                         !has_options
                     };
-                    if !options_ok || !self.files.is_empty() || self.message.is_some() {
+                    if !options_ok
+                        || !self.files.is_empty()
+                        || self.message.is_some()
+                        || self.channel.is_some()
+                    {
                         return Err(INVALID);
                     }
                     return Ok(());
@@ -140,6 +162,13 @@ impl Offer {
         }
         Ok(())
     }
+}
+
+/// Spec §8.5: 1–[`MAX_CHANNEL_LEN`] ASCII characters from `A–Z a–z 0–9 . _ -`.
+pub fn is_valid_channel(c: &str) -> bool {
+    (1..=MAX_CHANNEL_LEN).contains(&c.len())
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// `link.op` (spec §8.2).
@@ -826,7 +855,21 @@ mod tests {
                 "{raw:.120}"
             );
         }
-        for raw in v["invalid_in_v0"].as_array().unwrap() {
+        // Spec §8.5 channels.
+        for raw in v["channel_valid_offers"].as_array().unwrap() {
+            let raw = raw.as_str().unwrap();
+            let offer = parse(raw, true).unwrap_or_else(|e| panic!("{e}: {raw:.120}"));
+            assert!(offer.channel.is_some(), "{raw}");
+            assert_eq!(serde_json::to_string(&offer).unwrap(), raw, "field order");
+        }
+        let invalid = v["channel_invalid_offers"].as_array().unwrap();
+        assert!(invalid.len() >= 10);
+        for case in invalid {
+            let raw = case["json"].as_str().unwrap();
+            assert_eq!(parse(raw, true).err(), case["reason"].as_str(), "{raw}");
+        }
+        let in_v0 = v["invalid_in_v0"].as_array().unwrap().iter();
+        for raw in in_v0.chain(v["channel_invalid_in_v0"].as_array().unwrap()) {
             let raw = raw.as_str().unwrap();
             assert!(parse(raw, true).is_ok());
             assert_eq!(parse(raw, false).err(), Some("invalid_offer"), "{raw}");

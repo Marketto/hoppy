@@ -24,8 +24,9 @@ Usage:
   hoppy_ref.py link-open HOST[:PORT] [--dir both] [--ai ask]
                                            open a link (spec §8); prints its id as JSON
   hoppy_ref.py link-close HOST[:PORT] ID   close a link
-  hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt]
-                                           send a text message (spec §8)
+  hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt] [--channel NAME]
+                                           send a text message (spec §8; channel §8.5)
+  hoppy_ref.py send ... --channel NAME     files on a channel (spec §8.5; encrypted only)
   hoppy_ref.py send ... --link ID          send files on a link (no question on the peer); this
                                            one-shot tool keeps no link table, so it does not
                                            check that the peer still has the link's pinned key
@@ -61,7 +62,9 @@ CALLBACK_MAGIC = b"HOPC"
 VERSION = 0
 VERSION_V1 = 1  # hello byte of an encrypted session (spec §7.2)
 CRYPTO_VERSION = 1  # `crypto` field of v1 datagrams / callback hellos
-LINKS_VERSION = 1  # `links` field of nodes with links and messages (spec §8.1)
+LINKS_VERSION = 2  # `links` field of nodes with links, messages and channels (spec §8.1, §8.5)
+MIN_LINKS_VERSION = 1  # `links` value from which a peer takes links and messages (spec §8.1)
+MAX_CHANNEL_LEN = 64  # spec §8.5
 MAX_LINKS = 8  # per node; one per peer device (spec §8.3)
 LINK_IDLE = 60.0  # a link ends after this long without a datagram from the peer (§8.4)
 MIN_MESSAGE_BYTES, MAX_MESSAGE_BYTES = 1, 65_536
@@ -738,6 +741,12 @@ def _is_u64(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1 << 64
 
 
+def valid_channel(c) -> bool:
+    """Spec §8.5: 1–64 ASCII characters from A–Z a–z 0–9 . _ -"""
+    return isinstance(c, str) and 1 <= len(c) <= MAX_CHANNEL_LEN and all(
+        ch.isascii() and (ch.isalnum() or ch in "._-") for ch in c)
+
+
 def offer_shape(offer, encrypted: bool) -> str | None:
     """Spec §3 + §8.2 rules that do not look at file names: None if valid, else the
     Decision reason. Same results as Rust (`serde` parsing + `Offer::validate`)."""
@@ -755,7 +764,10 @@ def offer_shape(offer, encrypted: bool) -> str | None:
         return bad
     if message is not None and (not isinstance(message, dict) or not isinstance(message.get("text"), str)):
         return bad
-    if not encrypted and (link is not None or message is not None):
+    channel = offer.get("channel")  # spec §8.5: null = absent (default channel)
+    if channel is not None and not valid_channel(channel):
+        return bad
+    if not encrypted and (link is not None or message is not None or channel is not None):
         return bad
     if link is not None:
         op, dr, ai = link.get("op"), link.get("dir"), link.get("ai")
@@ -765,7 +777,7 @@ def offer_shape(offer, encrypted: bool) -> str | None:
             return bad
         if op in ("open", "close"):
             options_ok = (dr is not None and ai is not None) if op == "open" else (dr is None and ai is None)
-            return None if options_ok and not files and message is None else bad
+            return None if options_ok and not files and message is None and channel is None else bad
         if dr is not None or ai is not None:
             return bad
     if message is not None:
@@ -918,22 +930,35 @@ def verdict_summary(verdict: tuple[str, object]) -> str:
 
 
 class Inbox:
-    """Spec §8.3: ≤ 256 messages, ≤ 4 MiB of text, oldest dropped first; memory only."""
+    """Spec §8.3: ≤ 256 messages, ≤ 4 MiB of text, oldest dropped first; memory only. Each
+    entry carries its channel (§8.5, "" = default); `take` gives a channel's entries to one
+    reader. Kind "files" = a delivered files offer that carried a channel (names, no text)."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.entries: list[dict] = []
+        self.taken: set[int] = set()
         self.seq = 0
 
-    def push(self, from_id: str, from_name: str, link_id: str | None, kind: str, text: str) -> dict:
+    def push(self, from_id: str, from_name: str, link_id: str | None, kind: str, text: str,
+             channel: str = "", names: list | None = None) -> dict:
         with self.lock:
             self.seq += 1
-            e = {"seq": self.seq, "from_id": from_id, "from": from_name, "link": link_id, "kind": kind, "text": text}
+            e = {"seq": self.seq, "from_id": from_id, "from": from_name, "link": link_id, "channel": channel,
+                 "kind": kind, "text": text, **({"names": names} if names is not None else {})}
             self.entries.append(e)
+            weight = lambda x: len(x["text"].encode()) + sum(len(n.encode()) for n in x.get("names", ()))  # noqa: E731
             while len(self.entries) > INBOX_MAX_MESSAGES or (
-                    len(self.entries) > 1 and sum(len(x["text"].encode()) for x in self.entries) > INBOX_MAX_BYTES):
-                self.entries.pop(0)
+                    len(self.entries) > 1 and sum(weight(x) for x in self.entries) > INBOX_MAX_BYTES):
+                self.taken.discard(self.entries.pop(0)["seq"])
             return e
+
+    def take(self, channel: str) -> list[dict]:
+        """The entries of `channel` no reader has taken yet (they stay listed in `entries`)."""
+        with self.lock:
+            found = [e for e in self.entries if e["channel"] == channel and e["seq"] not in self.taken]
+            self.taken.update(e["seq"] for e in found)
+            return found
 
 
 def describe(info: dict) -> str:
@@ -1280,13 +1305,27 @@ def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
         # This tool accepts automatically, so it never remembers keys on accept (TOFU needs a
         # person's yes, spec §7.5); keys are remembered when it sends or verifies.
         write_json(stream, {"accept": True})
-        receive_files(stream, files, names, out, sender.get("name"), log)
+        saved = receive_files(stream, files, names, out, sender.get("name"), log)
+        if info["encrypted"]:
+            note_channel_files(offer, saved, None, ident, log)
 
 
-def receive_files(stream, files: list, names: list, out: Path, sender_name, log, note: str = "") -> None:
-    """The file loop of spec §3 after an accepting Decision, then the Result."""
+def note_channel_files(offer: dict, saved: list, link_id: str | None, ident: Identity, log) -> None:
+    """Spec §8.5: a delivered files offer with a `channel` becomes a "files" inbox entry of
+    that channel (published names, no contents) on nodes with links."""
+    channel = offer.get("channel")
+    if channel is None or not LINKS_MODE or not saved:
+        return
+    sender = offer["sender"]
+    e = ident.inbox.push(sender["id"], sender["name"], link_id, "files", "", channel=channel, names=saved)
+    event(log, event="files", **e)
+
+
+def receive_files(stream, files: list, names: list, out: Path, sender_name, log, note: str = "") -> list:
+    """The file loop of spec §3 after an accepting Decision, then the Result. Returns the
+    published names when every file arrived (else [])."""
     out.mkdir(parents=True, exist_ok=True)
-    failed = []
+    failed, saved = [], []
     for f, name in zip(files, names):
         part = unique_path(out, name + ".hoppy-part")
         h = hashlib.sha256()
@@ -1301,7 +1340,9 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
                     w.write(chunk)
                     remaining -= len(chunk)
             if read_exact(stream, 32) == h.digest():
-                part.rename(unique_path(out, name))
+                final = unique_path(out, name)
+                part.rename(final)
+                saved.append(final.name)
             else:
                 failed.append(name)
                 part.unlink()
@@ -1311,6 +1352,7 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
     result = {"ok": True} if not failed else {"ok": False, "error": "hash mismatch: " + ", ".join(failed)}
     write_json(stream, result)
     log(f"received {len(files) - len(failed)}/{len(files)} file(s) from {sender_name}{note}")
+    return [] if failed else saved
 
 
 def event(log, **fields) -> None:
@@ -1330,7 +1372,8 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
         if link_id:
             ident.links.touch(link_id)  # an accepted session keeps the link alive (§8.4)
         write_json(stream, {"accept": True})
-        e = ident.inbox.push(peer["id"], peer["name"], link_id, message_kind(message), message["text"])
+        e = ident.inbox.push(peer["id"], peer["name"], link_id, message_kind(message), message["text"],
+                             channel=offer.get("channel") or "")
         write_json(stream, {"ok": True})
         event(log, event="message", **e)
 
@@ -1360,7 +1403,8 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
     found, names = data  # "link_files": no question (spec §8.3)
     ident.links.touch(lid)
     write_json(stream, {"accept": True})
-    receive_files(stream, offer["files"], names, out, peer["name"], log, note=f" on link {lid}")
+    saved = receive_files(stream, offer["files"], names, out, peer["name"], log, note=f" on link {lid}")
+    note_channel_files(offer, saved, lid, ident, log)
 
 
 def _handle_logged(conn: socket.socket, out: Path, ident: Identity) -> None:
@@ -1911,6 +1955,33 @@ def links_vectors() -> dict:
         {"json": offer(message={"text": "hi"}), "message_kind": "text"},
         {"json": offer(message={"kind": 7, "text": "hi"}), "message_kind": "text"},
         {"json": offer(link={**op("close"), "future": 1}), "message_kind": None},
+        {"json": offer(channel=None, message=text("hi")), "message_kind": "text"},  # null = default channel
+    ]
+    # Spec §8.5 channels. Field order: sender, files, link, channel, message.
+    channel_valid = [
+        offer(link=op("use"), channel="hoppy-website", message=text("ciao", "prompt")),
+        offer(channel="A.b_c-9", message=text("hi")),
+        offer(a_txt, channel="docs"),
+        offer(a_txt, link=op("use"), channel="x" * MAX_CHANNEL_LEN),
+        offer(channel=".", message=text("hi")),
+    ]
+    channel_bad = [
+        offer(channel="", message=text("hi")),
+        offer(channel="x" * (MAX_CHANNEL_LEN + 1), message=text("hi")),
+        offer(channel="a b", message=text("hi")),
+        offer(channel="a/b", message=text("hi")),
+        offer(channel="caffè", message=text("hi")),
+        offer(channel="ｈｏｐｐｙ", message=text("hi")),
+        offer(channel="a\nb", message=text("hi")),
+        offer(channel=5, message=text("hi")),
+        offer(channel=True, message=text("hi")),
+        offer(channel=["a"], message=text("hi")),
+        offer(channel={"name": "a"}, message=text("hi")),
+        offer(a_txt, channel="a b"),
+        offer(link=op("open", dir="both", ai="ask"), channel="a"),
+        offer(link=op("close"), channel="a"),
+        offer(channel="a"),
+        offer(a_txt, channel="a", message=text("hi")),
     ]
     bad = [
         offer(a_txt, link=op("open", dir="both", ai="ask")),
@@ -1952,11 +2023,16 @@ def links_vectors() -> dict:
                     "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` to the "
                     "receiver's view; callback_json is a §6 callback datagram from a node with links; "
                     "receiver_cases is the §8.3 decision table (link table, v1 session, offer -> accept / ask / "
-                    "reason), run by every implementation.",
-        "announce_json": j({"hoppy": 0, "type": "announce", **dev_r, "port": 47471, "crypto": 1, "links": 1}),
-        "callback_hello_json": j({"id": dev_r["id"], "token": code, "crypto": 1, "links": 1}),
+                    "reason), run by every implementation. Channels (spec §8.5, field order sender, files, "
+                    "link, channel, message): channel_valid_offers pass in a v1 session and re-serialize to the "
+                    "same bytes; channel_invalid_offers are answered with their reason; channel_invalid_in_v0 "
+                    "are valid in v1 but invalid_offer in a v0 session; channel_receiver_cases has the format of "
+                    "receiver_cases.",
+        "announce_json": j({"hoppy": 0, "type": "announce", **dev_r, "port": 47471, "crypto": 1,
+                            "links": LINKS_VERSION}),
+        "callback_hello_json": j({"id": dev_r["id"], "token": code, "crypto": 1, "links": LINKS_VERSION}),
         "callback_json": j({"hoppy": 0, "type": "callback", **dev_i, "port": 50123, "token": code,
-                            "to": dev_r["id"], "crypto": 1, "links": 1}),
+                            "to": dev_r["id"], "crypto": 1, "links": LINKS_VERSION}),
         "valid_offers": valid,
         "lenient_offers": lenient,
         "invalid_offers": [{"json": b, "reason": "invalid_offer"} for b in bad],
@@ -1965,7 +2041,39 @@ def links_vectors() -> dict:
                           for v in (True, False, -1, 1.5, "1", None, {"v": 2}, 300, 2, 0)],
         "dir_views": dict(DIR_VIEW),
         "receiver_cases": receiver_cases(dev_i, lid, offer, op, text, a_txt),
+        "channel_valid_offers": channel_valid,
+        "channel_invalid_offers": [{"json": b, "reason": "invalid_offer"} for b in channel_bad],
+        "channel_invalid_in_v0": [channel_valid[1], channel_valid[2]],
+        "channel_receiver_cases": channel_receiver_cases(dev_i, lid, offer, op, text, a_txt),
     }
+
+
+def channel_receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
+    """Spec §8.5: a channel changes no §8.3 decision (same format as receiver_cases)."""
+    k_tx = "11" * 32
+
+    def lk(d="both", ai="ask") -> dict:
+        return {"id": lid, "peer_id": dev_i["id"], "peer_key": k_tx, "dir": d, "ai": ai}
+
+    cases = [
+        ("plain files on a channel ask", [], offer(a_txt, channel="c"), "ask"),
+        ("no link table: plain files on a channel still ask", None, offer(a_txt, channel="c"), "ask"),
+        ("no link table: message on a channel", None, offer(channel="c", message=text("hi")), "declined"),
+        ("message on a channel without a link asks", [], offer(channel="c", message=text("hi")), "ask"),
+        ("files on a link and a channel", [lk()], offer(a_txt, link=op("use"), channel="c"), "accept"),
+        ("message on a link and a channel, ai auto", [lk(ai="auto")],
+         offer(link=op("use"), channel="c", message=text("hi")), "accept"),
+        ("message on a link and a channel, ai off", [lk(ai="off")],
+         offer(link=op("use"), channel="c", message=text("hi")), "declined"),
+        ("a channel does not bypass link_unknown", [], offer(a_txt, link=op("use"), channel="c"), "link_unknown"),
+        ("a channel does not bypass the direction", [lk(d="send")],
+         offer(link=op("use"), channel="c", message=text("hi")), "link_direction"),
+        ("an invalid channel is a shape error first", [lk(ai="auto")],
+         offer(link=op("use"), channel="", message=text("hi")), "invalid_offer"),
+        ("open with a channel", [], offer(link=op("open", dir="both", ai="ask"), channel="c"), "invalid_offer"),
+    ]
+    return [{"name": name, "link_table": table, "session_id": dev_i["id"], "session_key": k_tx,
+             "session_trust": "known", "offer_json": raw, "expect": want} for name, table, raw, want in cases]
 
 
 def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
@@ -2069,9 +2177,20 @@ def links_checks(want: dict) -> int:
     for c in want["invalid_offers"]:
         if offer_shape(json.loads(c["json"]), True) != c["reason"]:
             fail(f"accepted invalid offer {c['json'][:120]}")
-    for raw in want["invalid_in_v0"]:
+    for raw in want["invalid_in_v0"] + want["channel_invalid_in_v0"]:
         if offer_shape(json.loads(raw), False) != "invalid_offer":
             fail(f"v0 session accepted {raw}")
+    for raw in want["channel_valid_offers"]:
+        if offer_shape(json.loads(raw), True) is not None:
+            fail(f"rejected valid channel offer {raw[:120]}")
+        if json.dumps(json.loads(raw), separators=(",", ":"), ensure_ascii=False) != raw:
+            fail(f"channel offer does not round-trip {raw[:120]}")
+    for c in want["channel_invalid_offers"]:
+        if offer_shape(json.loads(c["json"]), True) != c["reason"]:
+            fail(f"accepted invalid channel offer {c['json'][:120]}")
+    for c in want["channel_receiver_cases"]:
+        if (got_case := run_receiver_case(c)) != c["expect"]:
+            fail(f"channel receiver case {c['name']!r}: {got_case}, expected {c['expect']}")
     for c in want["lenient_links"]:
         if lenient_links(c["value"]) != c["links"]:
             fail(f"lenient links {c['value']!r}")
@@ -2116,6 +2235,15 @@ def links_checks(want: dict) -> int:
     for i in range(300):
         inbox.push("p", "P", None, "text", f"m{i}")
     checks += [len(inbox.entries) == INBOX_MAX_MESSAGES, inbox.entries[0]["seq"] == 300 - INBOX_MAX_MESSAGES + 1]
+    # Channels (spec §8.5): a reader takes only its channel, and each entry only once.
+    inbox = Inbox()
+    inbox.push("p", "P", None, "text", "a1", channel="a")
+    inbox.push("p", "P", None, "prompt", "b1", channel="b")
+    inbox.push("p", "P", None, "files", "", channel="a", names=["x.txt"])
+    inbox.push("p", "P", None, "text", "d1")
+    took_a = inbox.take("a")
+    checks += [[e["seq"] for e in took_a] == [1, 3], inbox.take("a") == [], [e["text"] for e in inbox.take("b")] == ["b1"],
+               [e["text"] for e in inbox.take("")] == ["d1"], len(inbox.entries) == 4, took_a[1]["names"] == ["x.txt"]]
     if not all(checks):
         fail(f"table/inbox {checks}")
     return bad
@@ -2174,6 +2302,7 @@ def main() -> int:
     s.add_argument("files", nargs="+", type=Path)
     s.add_argument("--link", help="send on this link (spec §8: the receiver does not ask; "
                                   "the peer's pinned key is not checked here, the receiver checks it)")
+    s.add_argument("--channel", help="channel label (spec §8.5; encrypted sessions only)")
     lo = sub.add_parser("link-open", parents=[common, target], help="open a link (spec §8)")
     lo.add_argument("--dir", choices=("send", "recv", "both"), default="both", help="seen from this side")
     lo.add_argument("--ai", choices=("off", "ask", "auto"), default="ask")
@@ -2183,6 +2312,7 @@ def main() -> int:
     ms.add_argument("text")
     ms.add_argument("--link", help="send on this link")
     ms.add_argument("--kind", choices=("text", "prompt"), default="text")
+    ms.add_argument("--channel", help="channel label (spec §8.5)")
     ab = sub.add_parser("abort-handshakes", help="play a code-guessing attacker (spec §7.3)")
     ab.add_argument("target")
     ab.add_argument("count", type=int)
@@ -2199,7 +2329,7 @@ def main() -> int:
     if a.cmd == "peers":
         for m in peers(a.wait, a.seed).values():
             crypto = "v1" if (lenient_crypto(m.get("crypto")) or 0) >= 1 else "v0"
-            links = " links" if (lenient_links(m.get("links")) or 0) >= LINKS_VERSION else ""
+            links = " links" if (lenient_links(m.get("links")) or 0) >= MIN_LINKS_VERSION else ""
             print(f"{m['name']:<24} {m['platform']:<8} {crypto} {m['ip']}:{m['port']}  {m['id']}{links}")
         return 0
     if a.cmd == "abort-handshakes":
@@ -2220,13 +2350,16 @@ def main() -> int:
         paths = a.files
         if a.link:
             extra = {"link": {"op": "use", "id": a.link}}
+        if a.channel is not None:
+            extra["channel"] = a.channel
     elif a.cmd == "link-open":
         extra = {"link": {"op": "open", "id": os.urandom(16).hex(), "dir": a.dir, "ai": a.ai}}
     elif a.cmd == "link-close":
         extra = {"link": {"op": "close", "id": a.link_id}}
     elif a.cmd == "msg":
         extra = {**({"link": {"op": "use", "id": a.link}} if a.link else {}),
-                 "message": {"kind": a.kind, "text": a.text}}
+                 **({"channel": a.channel} if a.channel is not None else {}),
+                 "message": {"kind": a.kind, "text": a.text}}  # field order of spec §8.5
     host, _, port = a.target.rpartition(":") if a.target.count(":") == 1 else (a.target, "", "")
     host = host or a.target
     uhost, _, uport = (a.peer_udp or host).rpartition(":") if a.peer_udp else (host, "", "")

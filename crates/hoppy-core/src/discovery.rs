@@ -67,7 +67,7 @@ pub struct DiscoveryConfig {
     pub use_multicast: bool,
     /// Unicast sweep (spec §2.1). Off by default.
     pub sweep: Sweep,
-    /// Advertise `"links":1` (spec §8.1). Off by default: turn it on only where the
+    /// Advertise `"links":2` (spec §8.1, §8.5). Off by default: turn it on only where the
     /// receiver handles links (a [`crate::Local`] with links and a handler that asks).
     pub links: bool,
 }
@@ -108,7 +108,8 @@ pub struct Peer {
     /// `crypto` of its last datagram: `Some(1)` = v1 (encrypted sessions), `Some(0)` = a v0
     /// node (old app), `None` = not discovered (an address typed by the user).
     pub crypto: Option<u8>,
-    /// `links` of its last datagram (spec §8.1): `Some(1)` = accepts links and messages.
+    /// `links` of its last datagram (spec §8.1): `Some(1)` = accepts links and messages,
+    /// `Some(2)` = also files them by channel (§8.5).
     /// `None` = not advertised (or not discovered).
     pub links: Option<u8>,
 }
@@ -130,7 +131,7 @@ impl Peer {
 
     /// Advertised links (spec §8.1) **and** encryption: links and messages may go to it.
     pub fn supports_links(&self) -> bool {
-        self.links.unwrap_or(0) >= crate::protocol::LINKS_VERSION
+        self.links.unwrap_or(0) >= crate::protocol::MIN_LINKS_VERSION
             && self.crypto.unwrap_or(0) >= crate::protocol::CRYPTO_VERSION
     }
 }

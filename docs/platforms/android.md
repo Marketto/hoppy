@@ -135,17 +135,25 @@
   `LinkAi`, the Offer's `link`/`message` (`LinkRules.check` = spec §8.2 validity, same order
   as the Rust core), `Links` (≤ 8 links, one per peer device id, each pinned to the peer's
   key fingerprint, direction stored **from this device's view**, 60 s idle end, listeners)
-  and `Inbox` (≤ 256 messages, ≤ 4 MiB). `Local.links` enables §8 (null: nothing advertised,
-  link/message offers are `invalid_offer`); `DiscoveryNode.links` adds `"links":1` to every
+  and `Inbox` (≤ 256 messages, ≤ 4 MiB; entries filed per channel, spec §8.5:
+  `Inbox.take(channel)` consumes one channel's entries, `""` = default; a files offer with a
+  `channel` that arrived completely adds a `files` entry with the published names, after the
+  Result). `LinkRules.isValidChannel` / the Offer's `channel` (field order sender, files,
+  link, channel, message; invalid on open/close, in v0, or malformed). `Local.links` enables §8
+  (null: nothing advertised, link/message offers are `invalid_offer`); `DiscoveryNode.links`
+  adds `"links":2` (`LinkRules.LINKS_VERSION`; peers count from `links ≥ 1`) to every
   datagram, keeps links alive on announce/query/callback (and accepted sessions on the link),
   ends them on `bye` and after 60 s;
-  `CallbackReceiver` adds `"links":1` to the callback hello. Sender:
+  `CallbackReceiver` adds `"links":2` to the callback hello. Sender:
   `TransferClient.openLink` / `closeLink` / `sendMessage` / `sendToPeer(…, link)` (only to
   peers with `links ≥ 1` and `crypto ≥ 1`, else `LinksUnsupportedException`; `link_unknown`
   forgets the link). Receiver rules in `TransferServer` via `ReceiveHandler.decideLink` /
   `decideMessage` / `onLinkFiles` / `onMessage`. Tests: `LinksTest` (the `links` vectors,
-  table, inbox, sessions over TCP). Interop: `InteropMain link …` / `msg …`; its `receive`
-  accepts links and messages like `hoppy receive --yes`.
+  table, inbox, sessions over TCP; channel vectors `channel_valid_offers` /
+  `channel_invalid_offers`). Interop: `InteropMain link UDP DIR AI [--channel C] [FILE…]` /
+  `msg UDP TEXT [--channel C]`; its `receive` accepts links and messages like
+  `hoppy receive --yes` and prints `{"event":"inbox","channel":…}` lines (legs KC1–KC3 of
+  `tools/interop.sh` check that two channels never mix).
 - App: one `Links` per process in `Security.links` (memory only, never persisted: links end
   when the process dies, like a restart). A session from a linked device's id with another
   key is refused (sender: `KeyChangedException`; receiver: declined, `onBlocked`

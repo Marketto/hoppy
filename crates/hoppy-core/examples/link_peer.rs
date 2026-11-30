@@ -1,9 +1,11 @@
 //! Interop driver for spec §8 (links and messages) from the Rust side, used by
 //! `tools/interop.sh`. Finds the receiver by discovery (it must advertise `links`), then in
 //! one process: opens a link, sends a file on it, sends a prompt on it, closes it, and
-//! uses the closed link once more (expects `link_unknown`). One JSON line per step.
+//! uses the closed link once more (expects `link_unknown`). One JSON line per step. With
+//! `--channels` it also sends, on the link, `to chan-a` on channel `chan-a`, `to chan-b` on
+//! `chan-b` and FILE again on `chan-a` (spec §8.5).
 //!
-//! cargo run -p hoppy-core --example link_peer -- SEED_HOST:UDP_PORT RECEIVER_NAME FILE
+//! cargo run -p hoppy-core --example link_peer -- SEED_HOST:UDP_PORT RECEIVER_NAME FILE [--channels]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,12 +20,16 @@ use hoppy_core::{
 };
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let channels = args.last().is_some_and(|a| a == "--channels");
+    if channels {
+        args.pop();
+    }
     let [seed, name, file] = args.as_slice() else {
-        eprintln!("usage: link_peer SEED_HOST:UDP_PORT RECEIVER_NAME FILE");
+        eprintln!("usage: link_peer SEED_HOST:UDP_PORT RECEIVER_NAME FILE [--channels]");
         return ExitCode::from(2);
     };
-    match run(seed, name, PathBuf::from(file)) {
+    match run(seed, name, PathBuf::from(file), channels) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             println!("{}", serde_json::json!({"step": "error", "error": e}));
@@ -39,7 +45,7 @@ fn line(step: &str, outcome: impl std::fmt::Debug) {
     );
 }
 
-fn run(seed: &str, name: &str, file: PathBuf) -> Result<(), String> {
+fn run(seed: &str, name: &str, file: PathBuf, channels: bool) -> Result<(), String> {
     let seed: SocketAddr = seed.parse().map_err(|e| format!("{seed}: {e}"))?;
     let me = DeviceInfo {
         id: format!("interop-rust-{}", std::process::id()),
@@ -70,13 +76,40 @@ fn run(seed: &str, name: &str, file: PathBuf) -> Result<(), String> {
         "{}",
         serde_json::json!({"step": "open", "outcome": "Opened", "id": link.id})
     );
-    let r = send_files_on_link(&link.id, &peer, &local, d, &[file], quiet);
+    let r = send_files_on_link(
+        &link.id,
+        &peer,
+        &local,
+        d,
+        None,
+        std::slice::from_ref(&file),
+        quiet,
+    );
     line("files", r.map_err(|e| e.to_string())?);
+    if channels {
+        for channel in ["chan-a", "chan-b"] {
+            let text = format!("to {channel}");
+            let r = send_message(
+                &peer,
+                &local,
+                d,
+                Some(&link.id),
+                Some(channel),
+                TextKind::Prompt,
+                &text,
+                quiet,
+            );
+            line(channel, r.map_err(|e| e.to_string())?);
+        }
+        let r = send_files_on_link(&link.id, &peer, &local, d, Some("chan-a"), &[file], quiet);
+        line("files chan-a", r.map_err(|e| e.to_string())?);
+    }
     let r = send_message(
         &peer,
         &local,
         d,
         Some(&link.id),
+        None,
         TextKind::Prompt,
         "hello from rust",
         quiet,
@@ -92,6 +125,7 @@ fn run(seed: &str, name: &str, file: PathBuf) -> Result<(), String> {
         &local,
         d,
         Some(&link.id),
+        None,
         TextKind::Text,
         "after close",
         quiet,

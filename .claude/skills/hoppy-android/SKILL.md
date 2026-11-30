@@ -10,8 +10,10 @@ Two modules in `apps/android/`:
 - `:core` (`core/src/main/kotlin/app/hoppy/core/`) — **pure JVM** protocol, discovery and
   transfer, plus protocol v1 (`Crypto.kt`, `Noise.kt`, `Trust.kt`; BouncyCastle lightweight
   API for X25519/ChaCha20-Poly1305). No `android.*` imports. Unit tests in
-  `core/src/test/...` (`CoreTest`, `V1Test` = every `v1` vector); interop with Rust and
-  Python via `InteropMain.kt` + `tools/interop.sh` (legs K1–K10).
+  `core/src/test/...` (`CoreTest`, `V1Test` = every `v1` vector, `LinksTest` = the `links`
+  vectors incl. channels); interop with Rust and Python via `InteropMain.kt` +
+  `tools/interop.sh` (legs K1–K9, KL1–KL4, channels KC1–KC3). Links/messages are spec §8 in
+  `Links.kt`: `links:2` = channels (§8.5), Offer `channel`, `Inbox.take(channel)` per channel.
 - `:app` (`app/src/main/java/app/hoppy/`) — thin Android shell:
   - `HoppyApp.kt` — `Prefs` (identity, theme, auto-accept) and `Node` (process-wide
     `DiscoveryNode`, ref-counted, owns the Wi-Fi `MulticastLock`; screens subscribe to `Node`).

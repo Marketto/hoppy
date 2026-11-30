@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Cross-implementation test: Rust CLI <-> Python reference, both directions, plus discovery,
 # the callback fallback (spec §6), protocol v1 (spec §7: encryption, same SAS on both
-# ends, fallback to/from v0 nodes) and links/messages (spec §8, legs L1–L5 and, with Kotlin,
-# KL1–KL4; the Rust sender side runs as the hoppy-core example `link_peer`). Run from the repo
+# ends, fallback to/from v0 nodes), links/messages (spec §8, legs L1–L5 and, with Kotlin,
+# KL1–KL4; the Rust sender side runs as the hoppy-core example `link_peer`) and channels
+# (spec §8.5, legs C1–C2 and, with Kotlin, KC1–KC3: two channels never mix). Run from the repo
 # root: tools/interop.sh
 #
 # The Python reference encrypts in pure Python (~1 MB/s): its encrypted legs use a 256 KB
@@ -180,12 +181,52 @@ echo "L5/5 links: the Rust core opens a link with the Python receiver (files, pr
 $REF receive "$WORK/py-link" --port 47682 --udp-port 47691 --name InteropPyLinkRx --accept-links --accept-messages \
   >"$WORK/py-link.log" 2>&1 &
 PIDS+=($!); sleep 0.7
-"$LINK_PEER" 127.0.0.1:47691 InteropPyLinkRx "$WORK/small.bin" >"$WORK/rs-link-peer.log" \
+"$LINK_PEER" 127.0.0.1:47691 InteropPyLinkRx "$WORK/small.bin" --channels >"$WORK/rs-link-peer.log" \
   || fail "link_peer: $(cat "$WORK/rs-link-peer.log")"
 cmp "$WORK/small.bin" "$WORK/py-link/small.bin"
 for want in '"event": "link_opened"' '"text": "hello from rust"' '"event": "link_closed"' '"event": "link_unknown"'; do
   wait_for "$WORK/py-link.log" "$want"
 done
+
+# Channels (spec §8.5): each AI session reads only its channel; a message is taken once.
+echo "C1/2 channels: Rust → Python, messages and files filed under their channel"
+wait_for "$WORK/py-link.log" '"channel": "chan-a", "kind": "prompt", "text": "to chan-a"'
+wait_for "$WORK/py-link.log" '"channel": "chan-b", "kind": "prompt", "text": "to chan-b"'
+wait_for "$WORK/py-link.log" '"event": "files", .*"channel": "chan-a", "kind": "files", .*"names": \["small (1).bin"\]'
+grep -q '"channel": "", "kind": "prompt", "text": "hello from rust"' "$WORK/py-link.log" \
+  || fail "a message without a channel must land in the default channel"
+
+echo "C2/2 channels: Python → Rust, \`hoppy msg recv --channel\` takes only its channel, once"
+$REF link-open 127.0.0.1:47681 --dir both --ai auto "${PYK[@]}" >"$WORK/py-chan-open.json" 2>/dev/null \
+  || fail "link-open: $(cat "$WORK/py-chan-open.json")"
+CLINK="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["link"]["id"])' "$WORK/py-chan-open.json")"
+for c in chan-a chan-b; do
+  $REF msg 127.0.0.1:47681 "py to $c" --link "$CLINK" --kind prompt --channel "$c" "${PYK[@]}" \
+    >"$WORK/py-chan-msg.json" 2>/dev/null || fail "msg --channel $c: $(cat "$WORK/py-chan-msg.json")"
+done
+$REF send 127.0.0.1:47681 "$WORK/nota 🐰.txt" --link "$CLINK" --channel chan-a "${PYK[@]}" \
+  >"$WORK/py-chan-send.json" 2>/dev/null || fail "send --channel: $(cat "$WORK/py-chan-send.json")"
+wait_for "$WORK/rs-link.log" "prompt #[0-9]* from InteropPyLink (channel chan-b): py to chan-b"
+chan_recv() {  # CHANNEL OUT: the channel's unread entries as JSON (taken by this call)
+  "$BIN" msg recv --channel "$1" --wait 5 --json >"$2" || fail "msg recv --channel $1: $(cat "$2")"
+}
+chan_check() {  # FILE PYTHON-ASSERTION over m = the list of messages
+  python3 -c 'import json, sys; m = json.load(open(sys.argv[1]))["messages"]; assert eval(sys.argv[2]), m' "$1" "$2" \
+    || fail "$1: $2: $(cat "$1")"
+}
+chan_recv chan-a "$WORK/rs-chan-a.json"
+if ! grep -q '"kind":"files"\|"kind": "files"' "$WORK/rs-chan-a.json"; then  # the files note comes after the Result
+  chan_recv chan-a "$WORK/rs-chan-a2.json"
+  python3 -c 'import json, sys; a, b = (json.load(open(f)) for f in sys.argv[1:3]); a["messages"] += b["messages"]; json.dump(a, open(sys.argv[1], "w"))' \
+    "$WORK/rs-chan-a.json" "$WORK/rs-chan-a2.json"
+fi
+chan_check "$WORK/rs-chan-a.json" '[x["text"] for x in m if x["kind"] == "prompt"] == ["py to chan-a"]'
+chan_check "$WORK/rs-chan-a.json" '[x["names"] for x in m if x["kind"] == "files"] == [["nota 🐰 (1).txt"]]'
+chan_check "$WORK/rs-chan-a.json" 'all(x["channel"] == "chan-a" for x in m)'
+chan_recv chan-b "$WORK/rs-chan-b.json"
+chan_check "$WORK/rs-chan-b.json" '[(x["channel"], x["text"]) for x in m] == [("chan-b", "py to chan-b")]'
+"$BIN" msg recv --channel chan-a --json >"$WORK/rs-chan-a3.json" || fail "msg recv again"
+chan_check "$WORK/rs-chan-a3.json" 'm == []'
 
 if [[ -n "${HOPPY_KT_CP:-}" ]]; then
   # Classpath of the compiled Android :core module + its tests (CI sets this, see tools/dev.py).
@@ -331,5 +372,38 @@ if [[ -n "${HOPPY_KT_CP:-}" ]]; then
   done
   wait_more "$WORK/py-link.log" '"event": "link_unknown"' "$N"
   grep -q 'stale Declined(reason=link_unknown) dropped=true' "$WORK/kt-link-py.log" || fail "no link_unknown: $(cat "$WORK/kt-link-py.log")"
+
+  # Channels (spec §8.5) with the Kotlin core: two channels never mix.
+  echo "KC1/3 channels: Rust and Python → Kotlin"
+  "$LINK_PEER" 127.0.0.1:47692 InteropKotlin "$WORK/small.bin" --channels >"$WORK/rs-chan-kt.log" \
+    || fail "link_peer --channels → Kotlin: $(cat "$WORK/rs-chan-kt.log")"
+  wait_for "$WORK/kt-link.log" '"event":"inbox","channel":"chan-a","kind":"prompt",.*"text":"to chan-a"'
+  wait_for "$WORK/kt-link.log" '"event":"inbox","channel":"chan-b","kind":"prompt",.*"text":"to chan-b"'
+  wait_for "$WORK/kt-link.log" "finished 1 error=null channel=chan-a"
+  grep '"text":"to chan-a"' "$WORK/kt-link.log" | grep -q '"channel":"chan-b"' && fail "chan-a message filed under chan-b"
+  $REF link-open 127.0.0.1:47683 --dir both --ai auto "${PYK[@]}" >"$WORK/py-chan-kt.json" 2>/dev/null \
+    || fail "link-open → Kotlin: $(cat "$WORK/py-chan-kt.json")"
+  KCLINK="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["link"]["id"])' "$WORK/py-chan-kt.json")"
+  $REF msg 127.0.0.1:47683 "py chan-b" --link "$KCLINK" --channel chan-b "${PYK[@]}" >"$WORK/py-chan-kt-msg.json" 2>/dev/null \
+    || fail "msg --channel → Kotlin: $(cat "$WORK/py-chan-kt-msg.json")"
+  wait_for "$WORK/kt-link.log" '"event":"inbox","channel":"chan-b","kind":"text",.*"text":"py chan-b"'
+
+  echo "KC2/3 channels: Kotlin → Rust, \`hoppy msg recv --channel\` keeps them apart"
+  for c in chan-a chan-b; do
+    $KT msg 47690 "kt to $c" --channel "$c" >"$WORK/kt-chan-msg.log" 2>&1 || fail "$(cat "$WORK/kt-chan-msg.log")"
+  done
+  wait_for "$WORK/rs-link.log" "from InteropKotlin (channel chan-b): kt to chan-b"
+  chan_recv chan-a "$WORK/rs-kt-chan-a.json"
+  chan_check "$WORK/rs-kt-chan-a.json" '[x["text"] for x in m] == ["kt to chan-a"]'
+  chan_recv chan-b "$WORK/rs-kt-chan-b.json"
+  chan_check "$WORK/rs-kt-chan-b.json" '[x["text"] for x in m] == ["kt to chan-b"]'
+
+  echo "KC3/3 channels: Kotlin → Python (message and files on a link)"
+  $KT msg 47691 "kt to py" --channel chan-a >"$WORK/kt-chan-py.log" 2>&1 || fail "$(cat "$WORK/kt-chan-py.log")"
+  wait_for "$WORK/py-link.log" '"channel": "chan-a", "kind": "text", "text": "kt to py"'
+  N="$(grep -c '"event": "files"' "$WORK/py-link.log" || true)"
+  $KT link 47691 both auto --channel chan-b "$WORK/nota 🐰.txt" >"$WORK/kt-chan-link-py.log" 2>&1 \
+    || fail "$(cat "$WORK/kt-chan-link-py.log")"
+  wait_more "$WORK/py-link.log" '"event": "files", .*"channel": "chan-b"' 0
 fi
 echo "interop OK"

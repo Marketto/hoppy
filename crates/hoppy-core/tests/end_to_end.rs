@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use hoppy_core::links::{InboxEntry, Link, LinkEnd, Links};
+use hoppy_core::links::{InboxEntry, InboxKind, Link, LinkEnd, Links};
 use hoppy_core::protocol::{
     self, CallbackHello, Decision, DiscoveryMessage, FileEntry, LinkAi, LinkDir, LinkField,
     Message, MessageKind, TextKind,
@@ -22,7 +22,7 @@ use hoppy_core::{
     DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, LinkOpenOutcome, LinkSendOutcome,
     Local, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo,
     Sweep, TrustState, Warning, accept_callbacks, close_link, open_link, send_files,
-    send_files_on_link, send_message, send_to_peer,
+    send_files_on_channel, send_files_on_link, send_message, send_to_peer,
 };
 
 fn device(id: &str, name: &str) -> DeviceInfo {
@@ -248,6 +248,7 @@ fn receiver_sanitizes_names_and_drops_corrupt_files() {
             },
         ],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -294,6 +295,7 @@ fn invalid_names_reject_the_offer() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -741,6 +743,7 @@ fn callback_receiver_filters_and_dedupes() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -1083,6 +1086,7 @@ fn plaintext_from_a_known_device_is_refused() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -1499,6 +1503,7 @@ fn link_open_use_message_close() {
         &peer,
         &me,
         None,
+        None,
         std::slice::from_ref(&file),
         &mut |_| {},
     );
@@ -1532,6 +1537,7 @@ fn link_open_use_message_close() {
         &peer,
         &me,
         None,
+        None,
         std::slice::from_ref(&file),
         &mut |_| {},
     );
@@ -1557,6 +1563,7 @@ fn link_open_use_message_close() {
         &me,
         None,
         Some(&link.id),
+        None,
         TextKind::Prompt,
         "run the tests",
         &mut |_| {},
@@ -1569,14 +1576,14 @@ fn link_open_use_message_close() {
             got[0].seq,
             got[0].from_id.as_str(),
             got[0].link_id.as_deref(),
-            got[0].kind,
+            got[0].kind.clone(),
             got[0].text.as_str()
         ),
         (
             1,
             "tx",
             Some(link.id.as_str()),
-            TextKind::Prompt,
+            InboxKind::Message(TextKind::Prompt),
             "run the tests"
         )
     );
@@ -1590,6 +1597,7 @@ fn link_open_use_message_close() {
         &r_local,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "x",
         &mut |_| {},
@@ -1606,10 +1614,125 @@ fn link_open_use_message_close() {
 
     // A stale copy (e.g. the receiver restarted): link_unknown, and our copy goes too.
     links_of(&me).table.insert(link.clone()).unwrap();
-    let outcome = send_files_on_link(&link.id, &peer, &me, None, &[file], &mut |_| {});
+    let outcome = send_files_on_link(&link.id, &peer, &me, None, None, &[file], &mut |_| {});
     assert_eq!(outcome.unwrap(), LinkSendOutcome::LinkUnknown);
     assert!(links_of(&me).table.get(&link.id).is_none());
     assert_eq!(*rx.decide_calls.lock().unwrap(), 0, "never asked");
+}
+
+/// Spec §8.5: messages and files on two channels land in their own channel of the
+/// receiver's inbox; each reader takes only its channel, once; invalid labels never leave.
+#[test]
+fn channels_keep_sessions_apart() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Auto);
+    let send = |channel: Option<&str>, text: &str| {
+        send_message(
+            &peer,
+            &me,
+            None,
+            Some(&link.id),
+            channel,
+            TextKind::Prompt,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
+    };
+    assert_eq!(send(Some("site"), "for site"), LinkSendOutcome::Delivered);
+    assert_eq!(send(Some("app"), "for app"), LinkSendOutcome::Delivered);
+    assert_eq!(send(None, "default"), LinkSendOutcome::Delivered);
+    assert_eq!(send(Some(""), "default too"), LinkSendOutcome::Delivered);
+    // Without a link (the receiver's user is asked; this one accepts).
+    let out_msg = send_message(
+        &peer,
+        &me,
+        None,
+        None,
+        Some("app"),
+        TextKind::Text,
+        "app, no link",
+        &mut |_| {},
+    );
+    assert_eq!(out_msg.unwrap(), LinkSendOutcome::Delivered);
+
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.txt");
+    fs::write(&file, b"data").unwrap();
+    let r = send_files_on_link(
+        &link.id,
+        &peer,
+        &me,
+        None,
+        Some("site"),
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert_eq!(r.unwrap(), LinkSendOutcome::Delivered);
+    // Files without a channel leave no inbox entry.
+    let r = send_files_on_link(
+        &link.id,
+        &peer,
+        &me,
+        None,
+        None,
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert_eq!(r.unwrap(), LinkSendOutcome::Delivered);
+    // Invalid labels are refused before anything is sent.
+    for bad in ["a b", "é", &"x".repeat(65)] {
+        let err = send_message(
+            &peer,
+            &me,
+            None,
+            None,
+            Some(bad),
+            TextKind::Text,
+            "x",
+            &mut |_| {},
+        );
+        assert!(matches!(err, Err(Error::Input(_))), "{bad:?}");
+    }
+    let err = send_files_on_channel("a/b", &peer, &me, None, &[file], &mut |_| {});
+    assert!(matches!(err, Err(Error::Input(_))));
+
+    let inbox = &links_of(&r_local).inbox;
+    // The files note is written after the Result: wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while inbox.len() < 6 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let site = inbox.take("site", Duration::ZERO);
+    assert_eq!(site.len(), 2, "{site:?}");
+    assert_eq!(site[0].text, "for site");
+    assert_eq!(
+        site[1].kind,
+        InboxKind::Files {
+            names: vec!["report.txt".into()],
+            dir: out.path().to_path_buf()
+        }
+    );
+    assert_eq!(site[1].link_id.as_deref(), Some(link.id.as_str()));
+    assert!(inbox.take("site", Duration::ZERO).is_empty(), "taken once");
+    let app: Vec<String> = inbox
+        .take("app", Duration::ZERO)
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(app, ["for app", "app, no link"]);
+    let default: Vec<String> = inbox
+        .take("", Duration::ZERO)
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(default, ["default", "default too"]);
+    // The UI still sees everything; message_received is called for messages only.
+    assert_eq!(inbox.since(0).len(), 6);
+    assert_eq!(rx.received.lock().unwrap().len(), 5);
+    assert!(out.path().join("report (1).txt").exists());
 }
 
 fn closed_addr() -> SocketAddr {
@@ -1624,7 +1747,17 @@ fn link_rules_on_the_receiver() {
     let me = local("tx", "Sender").with_links(Links::new());
     let peer = link_peer(&r_local, addr);
     let send_msg = |link: Option<&str>, text: &str| {
-        send_message(&peer, &me, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+        send_message(
+            &peer,
+            &me,
+            None,
+            link,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
     };
 
     // Opened as "only the peer sends to me": we lie about it locally, the receiver refuses.
@@ -1634,6 +1767,7 @@ fn link_rules_on_the_receiver() {
         &me,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "x",
         &mut |_| {},
@@ -1681,7 +1815,16 @@ fn link_rules_on_the_receiver() {
     // Text bounds are checked before connecting.
     let long = "é".repeat(32_769);
     for text in ["", long.as_str()] {
-        let err = send_message(&peer, &me, None, None, TextKind::Text, text, &mut |_| {});
+        let err = send_message(
+            &peer,
+            &me,
+            None,
+            None,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        );
         assert!(matches!(err, Err(Error::Input(_))));
     }
 
@@ -1816,7 +1959,17 @@ fn stop_asking_for_messages_until_exit() {
     let me = local("tx", "Sender").with_links(Links::new());
     let peer = link_peer(&r_local, addr);
     let send_msg = |from: &Local, link: Option<&str>, text: &str| {
-        send_message(&peer, from, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+        send_message(
+            &peer,
+            from,
+            None,
+            link,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
     };
     let asked = || rx.message_requests.lock().unwrap().len();
 
@@ -1880,7 +2033,16 @@ fn stop_asking_for_messages_until_exit() {
         local("rx-again", "R2").with_links(Links::new()),
     );
     let peer2 = link_peer(&r2, addr2);
-    let out = send_message(&peer2, &me, None, None, TextKind::Text, "x", &mut |_| {});
+    let out = send_message(
+        &peer2,
+        &me,
+        None,
+        None,
+        None,
+        TextKind::Text,
+        "x",
+        &mut |_| {},
+    );
     assert_eq!(out.unwrap(), LinkSendOutcome::Delivered);
     assert_eq!(rx2.message_requests.lock().unwrap().len(), 1);
 }
@@ -1903,6 +2065,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &impostor,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -1949,6 +2112,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &me2,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -1970,6 +2134,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &me,
         None,
         Some(&link3.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -2003,7 +2168,10 @@ fn links_follow_discovery_and_callbacks() {
     };
     links_of(&me).table.watch(&s_disc);
     let mut peer = s_disc.wait_for_peers(1, Duration::from_secs(3)).remove(0);
-    assert_eq!((peer.links, peer.crypto), (Some(1), Some(1)));
+    assert_eq!(
+        (peer.links, peer.crypto),
+        (Some(protocol::LINKS_VERSION), Some(1))
+    );
     assert!(peer.supports_links());
     peer.addr.set_port(closed_port()); // direct fails: the receiver connects back
 
@@ -2025,6 +2193,7 @@ fn links_follow_discovery_and_callbacks() {
         &me,
         Some(&s_disc),
         Some(&link.id),
+        None,
         TextKind::Text,
         "via callback",
         &mut |_| {},

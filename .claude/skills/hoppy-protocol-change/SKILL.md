@@ -48,3 +48,10 @@ The protocol has **three implementations** that must agree byte for byte:
   the `v1` block of `docs/test-vectors.json` byte for byte.
 - Security checklist: keep the SAS commit/reveal, never fall back to plaintext for a peer that advertised
   `crypto` or whose key is remembered, KeyChanged always blocks, the emoji table is fixed (64 entries).
+
+## Links, messages, channels (§8, ADR 0012)
+
+- Offer member order is `sender, files, link, channel, message`; every implementation
+  re-serializes `valid_offers` / `channel_valid_offers` byte for byte.
+- `python3 tools/hoppy_ref.py vectors --links` regenerates the `links` block; replace only
+  that block in `docs/test-vectors.json` (do not re-dump the whole file).

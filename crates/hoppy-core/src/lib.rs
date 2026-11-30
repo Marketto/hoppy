@@ -17,12 +17,13 @@ pub mod trust;
 
 pub use crypto::{DeviceKey, SAS_EMOJI, Sas, SasEmoji};
 pub use discovery::{CallbackRequest, Discovery, DiscoveryConfig, Peer, PeerWatch, Sweep};
-pub use links::{Inbox, InboxEntry, Link, LinkEnd, LinkTable, Links, MessageTrust};
+pub use links::{Inbox, InboxEntry, InboxKind, Link, LinkEnd, LinkTable, Links, MessageTrust};
 pub use protocol::{DeviceInfo, LinkAi, LinkDir, Message, Offer, TextKind};
 pub use transfer::{
     ALLOW_PLAINTEXT_DEFAULT, CryptoPolicy, LinkOpenOutcome, LinkSendOutcome, Local, MessageAnswer,
     Progress, ReceiveHandler, SendOutcome, Warning, accept_callbacks, close_link, open_link,
-    send_files, send_files_on_link, send_message, send_to_peer, send_via_callback,
+    send_files, send_files_on_channel, send_files_on_link, send_message, send_to_peer,
+    send_via_callback,
 };
 pub use trust::{PeerKey, SessionInfo, Trust, TrustEntry, TrustState, TrustStore};
 

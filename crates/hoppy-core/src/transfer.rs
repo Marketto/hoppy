@@ -25,7 +25,9 @@ use crate::discovery::{
     same_ip,
 };
 use crate::guard::{Guard, MAX_ABORTS_PER_IP};
-use crate::links::{InboxEntry, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id};
+use crate::links::{
+    InboxEntry, InboxKind, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id,
+};
 use crate::protocol::{
     self, CRYPTO_VERSION, CallbackHello, Decision, DeviceInfo, FileEntry, HASH_LEN, LINKS_VERSION,
     LinkAi, LinkDir, LinkField, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer, TextKind,
@@ -331,34 +333,63 @@ pub fn close_link(
 }
 
 /// Sends files on link `link_id` (spec §8.3 `use`): the peer accepts them without asking
-/// when the link allows this direction. Fails with [`Error::Input`] if the link is not in
-/// `local.links`, belongs to another device, or does not let this device send.
+/// when the link allows this direction. `channel` (spec §8.5; `None` or `""` = default): the
+/// receiver notes the delivery in that channel of its inbox. Fails with [`Error::Input`] if
+/// the link is not in `local.links`, belongs to another device, or does not let this device
+/// send, or if `channel` is not a valid label.
+#[allow(clippy::too_many_arguments)]
 pub fn send_files_on_link(
     link_id: &str,
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
+    channel: Option<&str>,
     paths: &[PathBuf],
     progress: &mut dyn FnMut(Progress),
 ) -> Result<LinkSendOutcome, Error> {
+    let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
     let link = sendable_link(links, link_id, peer)?;
     let mut offer = build_offer(&local.device, paths)?;
     offer.link = Some(LinkField::use_link(link_id));
+    offer.channel = channel;
     let (stream, route) = connect(peer, discovery, true, progress)?;
     let rules = SessionRules::link(Some(link.peer_key));
     let (outcome, _) = send_session(stream, route, peer, local, &offer, paths, rules, progress)?;
     Ok(link_outcome(links, link_id, outcome))
 }
 
+/// Sends files without a link but on `channel` (spec §8.5): a plain files offer (the peer's
+/// user is asked as usual) that also carries the channel, so the receiver notes the delivery
+/// in that channel of its inbox. Encrypted only, to a peer that advertises `links` (§8.1).
+pub fn send_files_on_channel(
+    channel: &str,
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(Progress),
+) -> Result<SendOutcome, Error> {
+    let channel = channel_field(Some(channel))?;
+    link_capable(peer, local)?;
+    let mut offer = build_offer(&local.device, paths)?;
+    offer.channel = channel;
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(None);
+    send_session(stream, route, peer, local, &offer, paths, rules, progress)
+        .map(|(outcome, _)| outcome)
+}
+
 /// Sends a text message (spec §8.2): on link `link_id` (delivered per the link's `ai`), or
-/// without a link (the peer's user is asked). `text`: 1 – 65 536 UTF-8 bytes.
+/// without a link (the peer's user is asked). `channel` (spec §8.5; `None` or `""` =
+/// default): the receiver files it under that channel. `text`: 1 – 65 536 UTF-8 bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn send_message(
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
     link_id: Option<&str>,
+    channel: Option<&str>,
     kind: TextKind,
     text: &str,
     progress: &mut dyn FnMut(Progress),
@@ -368,6 +399,7 @@ pub fn send_message(
             "a message is {MIN_MESSAGE_BYTES} to {MAX_MESSAGE_BYTES} bytes"
         )));
     }
+    let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
     let pinned = match link_id {
         Some(id) => Some(sendable_link(links, id, peer)?.peer_key),
@@ -380,6 +412,7 @@ pub fn send_message(
     let field = link_id.map(LinkField::use_link);
     let offer = Offer {
         link: field,
+        channel,
         message: Some(message),
         ..Offer::files(local.device.clone(), Vec::new())
     };
@@ -393,6 +426,19 @@ pub fn send_message(
             SendOutcome::Declined(r) => LinkSendOutcome::Declined(r),
         },
     })
+}
+
+/// The Offer's `channel` (spec §8.5): `None`/`""` = default (absent on the wire).
+fn channel_field(channel: Option<&str>) -> Result<Option<String>, Error> {
+    match channel {
+        None | Some("") => Ok(None),
+        Some(c) if protocol::is_valid_channel(c) => Ok(Some(c.to_string())),
+        Some(c) => Err(Error::Input(format!(
+            "invalid channel {:?}: 1 to {} characters among A-Z a-z 0-9 . _ -",
+            crate::sanitize::display_text(c, 80),
+            protocol::MAX_CHANNEL_LEN
+        ))),
+    }
 }
 
 /// Spec §8.1: links and messages only with `links` + encryption on both sides.
@@ -1380,7 +1426,40 @@ fn accept_and_receive(
     };
     let _ = protocol::write_json(writer, &reply);
     let _ = writer.flush();
+    if let Ok(saved) = &result {
+        note_channel_files(offer, saved, ctx); // after the Result, like Kotlin and Python
+    }
     Some(result)
+}
+
+/// Spec §8.5: a delivered files offer that carried a `channel` becomes a files note in that
+/// channel of the inbox (published names, no contents), so the reader of the channel learns
+/// the files arrived. Only v1 sessions carry a channel (`validate`), only nodes with links
+/// keep an inbox.
+fn note_channel_files(offer: &Offer, saved: &[PathBuf], ctx: &Ctx<'_>) {
+    let (Some(channel), Some(links)) = (offer.channel.as_deref(), ctx.local.links.as_ref()) else {
+        return;
+    };
+    if ctx.remote_key.is_none() || saved.is_empty() {
+        return;
+    }
+    let names = saved
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    let link_id = offer.link.as_ref().map(|l| l.id.as_str());
+    links.inbox.push_entry(
+        &offer.sender.id,
+        &offer.sender.name,
+        link_id,
+        channel,
+        InboxKind::Files {
+            names,
+            dir: ctx.dir.to_path_buf(),
+        },
+        "",
+    );
 }
 
 /// Decision accept + Result ok, no file loop (spec §8.3 open/close/message).
@@ -1466,6 +1545,7 @@ fn receive_link_offer(
                 links,
                 peer,
                 link.as_ref().map(|l| l.id.as_str()),
+                offer.channel.as_deref(),
                 message,
                 ctx,
             );
@@ -1474,7 +1554,8 @@ fn receive_link_offer(
         Verdict::DeliverMessage(link) => {
             let message = offer.message.as_ref()?;
             links.table.touch(&link.id, Instant::now());
-            deliver_message(writer, links, peer, Some(&link.id), message, ctx);
+            let channel = offer.channel.as_deref();
+            deliver_message(writer, links, peer, Some(&link.id), channel, message, ctx);
             None
         }
         Verdict::LinkFiles(link, names) => {
@@ -1495,15 +1576,21 @@ fn deliver_message(
     links: &Links,
     peer: &PeerKey,
     link_id: Option<&str>,
+    channel: Option<&str>,
     message: &Message,
     ctx: &Ctx<'_>,
 ) {
     if accept(writer).is_err() {
         return;
     }
-    let entry = links
-        .inbox
-        .push(&peer.id, &peer.name, link_id, message.kind, &message.text);
+    let entry = links.inbox.push_entry(
+        &peer.id,
+        &peer.name,
+        link_id,
+        channel.unwrap_or(""),
+        InboxKind::Message(message.kind),
+        &message.text,
+    );
     let ok = TransferResult {
         ok: true,
         error: None,
