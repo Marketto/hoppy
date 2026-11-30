@@ -21,7 +21,7 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 | Verification dialog model (shared) | `crates/hoppy-cli/src/verify.rs` |
 | Self-update (.deb via pkexec, Mac app swap, relaunch helper) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui/update_ui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
-| Links, messages, control channel, *Connect to Claude Code…* in the tray (shared, all desktops; ADR 0012) | `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`), `gui/receiver.rs` (`GuiReceiver` link hooks), `control.rs`, `claude_setup.rs`; how-to `docs/platforms/windows.md` "Links and messages" |
+| Links, messages, control channel, MCP, *Connect to Claude Code…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
 | Per-user right-click entries, launcher, autostart | `crates/hoppy-cli/src/linux/integration.rs` |
 | Jingle players / curl+wget | `crates/hoppy-cli/src/linux/sound.rs`, `crates/hoppy-cli/src/unix/http.rs` (shared with macOS) |
 | Package launcher (kept equal to `integration::launcher_entry` by a test) | `apps/linux/hoppy.desktop` |
@@ -75,4 +75,5 @@ runs need a private session bus (`dbus-run-session`) and a notification server/t
 (a fake one is fine; GNOME-specific behaviour still needs a real desktop: see the test
 plan in `docs/platforms/linux.md`). Real zenity renders under `Xvfb` (with
 `LANG=C.UTF-8`, else zenity rejects non-ASCII arguments, and `GSK_RENDERER=cairo` for
-zenity 4); `import -window root` captures the dialog to check the emoji render. Keep Windows compiling: the `windows-latest` CI job.
+zenity 4); `import -window root` captures the dialog to check the emoji render. Keep Windows and macOS compiling: type-check with `--target` (see the Verify section of
+`.claude/skills/hoppy-windows/SKILL.md`), then the `windows-latest` / `macos` CI jobs.
