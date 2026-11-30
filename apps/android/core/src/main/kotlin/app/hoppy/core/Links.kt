@@ -371,7 +371,8 @@ class MessageAllowlist {
 
     /** True only for the same device id **and** key that were allowed. */
     @Synchronized
-    fun allows(peerId: String, fingerprint: String): Boolean = byPeer[peerId]?.peerFingerprint == fingerprint
+    fun allows(peerId: String, fingerprint: String): Boolean =
+        peerId.isNotEmpty() && fingerprint.isNotEmpty() && byPeer[peerId]?.peerFingerprint == fingerprint
 
     /** Asks again for [peerId]'s messages. */
     fun revoke(peerId: String): Boolean {

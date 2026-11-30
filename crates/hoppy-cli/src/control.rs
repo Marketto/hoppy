@@ -1102,7 +1102,11 @@ impl ControlState {
             && l.ai != LinkAi::Auto
         {
             let fp = l.peer_fingerprint();
-            if !self.allowed.allows(&Allow::Files, &l.peer_id, &fp) {
+            // A device forgotten since then (no longer in the trust store with this key)
+            // is asked again.
+            let remembered = self.trust_of(&l.peer_id).1 == fp
+                && self.allowed.allows(&Allow::Files, &l.peer_id, &fp);
+            if !remembered {
                 match self.ui.confirm_ai_files(&target.peer, l.ai, &paths) {
                     Consent::No => {
                         bail!("not sent: the user of this computer said no (or did not answer)")
@@ -1763,6 +1767,14 @@ mod tests {
             true,
         );
         st.links().table.insert(link.clone()).unwrap();
+        // Remembered only while the device stays in the trust store with that key.
+        st.local
+            .trust
+            .pin(&hoppy_core::trust::PeerKey::new(
+                &device("peer-id", "Peer"),
+                link.peer_fingerprint(),
+            ))
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("a.txt");
         fs::write(&f, b"x").unwrap();

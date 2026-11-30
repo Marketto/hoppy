@@ -51,7 +51,8 @@ a command asks for are themed questions with the safe answer first. Details:
   into `auto` here, or, for a message without a link, lets that device (id + key) send
   messages without asking (its `ask` link too); on this computer's AI confirmations it skips
   `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
-  with the same options (no box for a never-seen device). Memory only: a restart, forgetting
+  with the same options (no box for a never-seen device; it covers whoever asks on this
+  computer, AI or `hoppy link`). Memory only: a restart, forgetting
   the device, or *Ask again* in *Active links* asks again; a changed key never matches; link
   openings from other devices are always asked (spec §8.3). `hoppy link devices` / MCP
   `list_devices` / `status` show such devices (`messages_auto`).
