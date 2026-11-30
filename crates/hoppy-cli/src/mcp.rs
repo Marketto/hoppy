@@ -21,9 +21,16 @@
 //! `send_files` carry it; `read_messages` takes only the unread entries of that channel (so
 //! two Claude sessions on one PC never get each other's messages, and none is read twice);
 //! `get_channel` / `set_channel` show and change it.
+//!
+//! **Project folder** (ADR 0012, owner decision 2026-11-30): each server instance also has a
+//! project folder ([`project_root`]: `HOPPY_PROJECT_ROOT`, else the folder it was started in,
+//! canonical), sent with every `send_files` as `project_root`. The receiver sends an AI's
+//! files without a local question only when all of them are inside it (symlinks resolved);
+//! anything else is confirmed by the user of this computer
+//! ([`crate::control::ControlUi::confirm_ai_files`]).
 
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -75,6 +82,36 @@ pub fn initial_channel(env: Option<&str>, cwd: Option<&Path>) -> String {
         .unwrap_or_else(|| DEFAULT_CHANNEL.to_owned())
 }
 
+/// The project folder of a new server: `env` (`HOPPY_PROJECT_ROOT`) when set and not empty,
+/// else `cwd`; canonical (symlinks resolved). `None` if it does not exist: every file then
+/// counts as outside the project. The receiver applies its own checks too
+/// ([`control::project_root_arg`]: never `/` or the home folder).
+pub fn project_root(env: Option<&str>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let dir = match env.filter(|e| !e.trim().is_empty()) {
+        Some(e) => PathBuf::from(e),
+        None => cwd?.to_path_buf(),
+    };
+    std::fs::canonicalize(dir).ok().filter(|d| d.is_dir())
+}
+
+/// One MCP server's state: its channel and its project folder.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// `""` = the default channel (no label on the wire).
+    pub channel: String,
+    /// Files inside it may go without a local question; `None` = every file is outside.
+    pub project_root: Option<PathBuf>,
+}
+
+impl Session {
+    pub fn new(channel: impl Into<String>, project_root: Option<PathBuf>) -> Self {
+        Self {
+            channel: channel.into(),
+            project_root,
+        }
+    }
+}
+
 /// What the MCP server needs from the running Hoppy (the control channel; fakes in tests).
 pub trait ControlApi {
     /// One control command (`{"cmd":..}`), its reply or its error.
@@ -105,6 +142,10 @@ closes' on the other device. Name a device that is new (trust 'new') by its exac
 by name. A link with ai_messages 'off' cannot be used by you; on 'ask' links the user of THIS \
 computer confirms each send_files and the other user each message; on 'auto' links both go \
 without questions.\n\
+FILES: send_files goes without a question on this computer only for files inside your project \
+folder (the folder this session started in, or HOPPY_PROJECT_ROOT; symlinks are resolved). Any \
+other file (home folder, keys, documents elsewhere) is always confirmed by the user of THIS \
+computer first, on any link: send such files only when your user asked for them.\n\
 CHANNELS: several AI sessions can use Hoppy on each computer; each talks only to the \
 session on the other computer that uses the SAME channel. Both sessions must use the same \
 channel; by default it is the project folder name (get_channel shows it, set_channel changes \
@@ -138,7 +179,7 @@ fn tools() -> Value {
                     "device": {"type": "string", "description": "Device id from list_devices (a name, case-insensitive, works only for devices already known to this computer)."},
                     "files": {"type": "string", "enum": ["both", "send", "receive", "none"], "default": "both", "description": "Files: both (default) = both ways; send = only this computer sends; receive = only the other device sends; none = no files on the link."},
                     "messages": {"type": "string", "enum": ["both", "send", "receive", "none"], "default": "both", "description": "Messages (prompts): both (default) = both ways; send = only this computer sends; receive = only the other device sends; none = no messages on the link."},
-                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "ask (default) = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = no confirmation: messages, prompts and files go without questions; off = no messages and no AI use of the link."}
+                    "ai_messages": {"type": "string", "enum": ["ask", "auto", "off"], "default": "ask", "description": "ask (default) = the receiving user confirms each message, and the user of this computer confirms each send_files you ask for; auto = no confirmation: messages, prompts and files from your project folder go without questions (files outside it are always confirmed on this computer); off = no messages and no AI use of the link."}
                 },
                 "required": ["device"],
                 "additionalProperties": false
@@ -158,12 +199,12 @@ fn tools() -> Value {
         },
         {
             "name": "send_files",
-            "description": "Sends files from this computer to a device. On an open link with ai_messages 'auto' that allows this direction they arrive without asking; on an 'ask' link the user of THIS computer confirms first; without a link the other device's user is asked, and only devices already known to this computer are allowed. Blocks until delivered or declined. Folders are not supported: send files.",
+            "description": "Sends files from this computer to a device. Only files inside your project folder (the folder this session started in, or HOPPY_PROJECT_ROOT; symlinks resolved) can go without a question on this computer: any file outside it is ALWAYS confirmed by the user of THIS computer first, so send such files only when your user asked for them. On an open link with ai_messages 'auto' that allows this direction, project files arrive without asking; on an 'ask' link the user of THIS computer confirms first; without a link the other device's user is asked, and only devices already known to this computer are allowed. Blocks until delivered or declined. Folders are not supported: send files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device_or_link": {"type": "string", "description": "A link id, or a device name/id."},
-                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "ABSOLUTE paths of regular files on this computer."}
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "ABSOLUTE paths of regular files on this computer (preferably inside your project folder)."}
                 },
                 "required": ["device_or_link", "paths"],
                 "additionalProperties": false
@@ -477,14 +518,19 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing argument '{key}'"))
 }
 
-/// Runs one tool: `(text, structured)` or an error text. `channel`: this session's channel
-/// (`""` = the default channel, no label on the wire).
+/// Runs one tool: `(text, structured)` or an error text. `session`: this server's channel
+/// (`""` = the default channel, no label on the wire) and project folder.
 fn call_tool(
     api: &dyn ControlApi,
-    channel: &mut String,
+    session: &mut Session,
     name: &str,
     args: &Value,
 ) -> Result<(String, Value), String> {
+    let project_root = session
+        .project_root
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let channel = &mut session.channel;
     let req = |mut cmd: Value| {
         cmd["requested_by"] = json!("ai");
         api.request(cmd).map_err(|e| safe_error(&format!("{e:#}")))
@@ -559,8 +605,8 @@ fn call_tool(
                 .as_array()
                 .filter(|a| !a.is_empty() && a.iter().all(Value::is_string))
                 .ok_or("missing argument 'paths' (absolute file paths)")?;
-            let r =
-                req(json!({"cmd": "send_files", "to": to, "paths": paths, "channel": channel}))?;
+            let r = req(json!({"cmd": "send_files", "to": to, "paths": paths,
+                               "channel": channel, "project_root": project_root}))?;
             Ok((
                 format!(
                     "Delivered {} file(s) to '{}'{}.",
@@ -700,9 +746,9 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// Answer to one JSON-RPC message (`None` for notifications). `channel`: this session's
-/// channel (changed by `set_channel`).
-pub fn handle(api: &dyn ControlApi, channel: &mut String, msg: &Value) -> Option<Value> {
+/// Answer to one JSON-RPC message (`None` for notifications). `session`: its channel is
+/// changed by `set_channel`.
+pub fn handle(api: &dyn ControlApi, session: &mut Session, msg: &Value) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(rpc_error(&Value::Null, -32600, "invalid request"));
     };
@@ -746,7 +792,7 @@ pub fn handle(api: &dyn ControlApi, channel: &mut String, msg: &Value) -> Option
                 Value::Null => json!({}),
                 a => a.clone(),
             };
-            match call_tool(api, channel, name, &args) {
+            match call_tool(api, session, name, &args) {
                 Ok((text, structured)) => rpc_result(
                     &id,
                     json!({
@@ -765,12 +811,12 @@ pub fn handle(api: &dyn ControlApi, channel: &mut String, msg: &Value) -> Option
     })
 }
 
-/// Serves until `input` ends, on `channel`. Only JSON-RPC lines are written to `output`.
+/// Serves until `input` ends, for `session`. Only JSON-RPC lines are written to `output`.
 pub fn run(
     input: impl BufRead,
     mut output: impl Write,
     api: &dyn ControlApi,
-    mut channel: String,
+    mut session: Session,
 ) -> io::Result<()> {
     for line in input.lines() {
         let line = line?;
@@ -778,7 +824,7 @@ pub fn run(
             continue;
         }
         let answer = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(api, &mut channel, &msg),
+            Ok(msg) => handle(api, &mut session, &msg),
             Err(_) => Some(rpc_error(&Value::Null, -32700, "parse error")),
         };
         if let Some(a) = answer {
@@ -794,12 +840,21 @@ pub fn serve_stdio() -> io::Result<()> {
     let env = std::env::var("HOPPY_CHANNEL").ok();
     let cwd = std::env::current_dir().ok();
     let channel = initial_channel(env.as_deref(), cwd.as_deref());
-    eprintln!("hoppy mcp: MCP server on stdio (talks to the running Hoppy), channel {channel}");
+    let root_env = std::env::var("HOPPY_PROJECT_ROOT").ok();
+    let root = project_root(root_env.as_deref(), cwd.as_deref());
+    eprintln!(
+        "hoppy mcp: MCP server on stdio (talks to the running Hoppy), channel {channel}, \
+         project folder {}",
+        root.as_deref()
+            .map_or("none (every file is confirmed)".into(), |r| r
+                .display()
+                .to_string())
+    );
     run(
         io::stdin().lock(),
         io::stdout().lock(),
         &LiveControl,
-        channel,
+        Session::new(channel, root),
     )
 }
 
@@ -844,7 +899,7 @@ mod tests {
             io::Cursor::new(input + "not json\n"),
             &mut out,
             fake,
-            "site".into(),
+            Session::new("site", Some(PathBuf::from("/work/site"))),
         )
         .unwrap();
         String::from_utf8(out)
@@ -910,10 +965,15 @@ mod tests {
                     "open_link",
                     json!({"device": "PC-B", "messages": "sideways"}),
                 ),
+                call(
+                    19,
+                    "send_files",
+                    json!({"device_or_link": "PC-B", "paths": ["/work/site/a.txt"]}),
+                ),
             ],
         );
-        // 20 requests - 1 notification + 1 parse error.
-        assert_eq!(out.len(), 20);
+        // 21 requests - 1 notification + 1 parse error.
+        assert_eq!(out.len(), 21);
         let init = &out[0]["result"];
         assert_eq!(init["protocolVersion"], "2025-03-26");
         assert_eq!(init["serverInfo"]["name"], "hoppy");
@@ -1016,7 +1076,7 @@ mod tests {
         assert_eq!(out[7]["result"]["isError"], true, "paths missing");
         assert_eq!(out[8]["error"]["code"], -32602);
         assert_eq!(out[9]["error"]["code"], -32601);
-        assert_eq!(out[19]["error"]["code"], -32700);
+        assert_eq!(out[20]["error"]["code"], -32700);
         assert_eq!(out[18]["result"]["isError"], true, "bad messages direction");
 
         let seen = fake.seen.lock().unwrap();
@@ -1049,6 +1109,11 @@ mod tests {
         );
         assert_eq!(opens[2]["files"], "recv", "direction = files");
         assert_eq!(opens.len(), 3, "a bad direction never reaches Hoppy");
+        // The project folder goes with every send_files (the receiver decides what to ask).
+        let files: Vec<&Value> = seen.iter().filter(|r| r["cmd"] == "send_files").collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["project_root"], "/work/site");
+        assert_eq!(files[0]["channel"], "", "set_channel \"\" before");
         let tools = out[1]["result"]["tools"].as_array().unwrap();
         let open_tool = tools.iter().find(|t| t["name"] == "open_link").unwrap();
         assert!(
@@ -1154,10 +1219,44 @@ mod tests {
     }
 
     #[test]
+    fn project_root_is_canonical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap();
+        let sub = real.join("proj");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(project_root(None, Some(&sub)), Some(sub.clone()));
+        let env = sub.to_string_lossy().into_owned();
+        assert_eq!(
+            project_root(Some(&env), Some(Path::new("/"))),
+            Some(sub.clone())
+        );
+        assert_eq!(
+            project_root(Some(""), Some(&sub)),
+            Some(sub.clone()),
+            "empty = unset"
+        );
+        let dotted = real.join("proj").join("..").join("proj");
+        assert_eq!(project_root(None, Some(&dotted)), Some(sub.clone()));
+        let missing = real.join("missing").to_string_lossy().into_owned();
+        assert_eq!(
+            project_root(Some(&missing), Some(&sub)),
+            None,
+            "no fallback"
+        );
+        assert_eq!(project_root(None, None), None);
+        #[cfg(unix)]
+        {
+            let alias = real.join("alias");
+            std::os::unix::fs::symlink(&sub, &alias).unwrap();
+            assert_eq!(project_root(None, Some(&alias)), Some(sub));
+        }
+    }
+
+    #[test]
     fn unknown_protocol_version_gets_the_newest() {
         let r = handle(
             &Fake::default(),
-            &mut String::new(),
+            &mut Session::default(),
             &json!({"jsonrpc": "2.0", "id": "x", "method": "initialize",
                     "params": {"protocolVersion": "1999-01-01"}}),
         )

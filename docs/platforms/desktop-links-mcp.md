@@ -57,12 +57,22 @@ a command asks for are themed questions with the safe answer first. Details:
   other user each message; on `auto` links files and messages go without questions. Without
   a link, every transfer and message asks the other user as usual, and an AI may send only
   to trusted devices (Known/Verified, or with an open link).
+- **AI files outside the project** (owner decision, ADR 0012): `hoppy mcp` sends its
+  project folder (`HOPPY_PROJECT_ROOT`, else the folder it was started in, canonical) as
+  `project_root` with each `send_files`. The receiver resolves every path (symlinks, `..`)
+  and sends those canonical paths; it skips the local question only when **every** file is
+  inside the project folder (and the link rules above allow it). Any file outside it, on
+  any link or none, is confirmed here first, listing the outside files (tray: "An AI wants
+  to send files from outside its project…"; `hoppy receive`: the console question). No
+  `project_root` (older client), or one that is `/` or the home folder or above it = every
+  file is outside.
 - **"Don't ask again until Hoppy closes"** (unticked by default; native dialogs: an extra
   last button such as *Ricevi e non chiedere più*; `hoppy receive` console: answer `a`, on
   Windows a second Yes/No box): on the receiver's message question it turns that `ask` link
   into `auto` here, or, for a message without a link, lets that device (id + key) send
   messages without asking (its `ask` link too); on this computer's AI confirmations it skips
-  `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
+  `confirm_ai_files` for that device's key (for files outside the project: only for files
+  directly in the same folders, not subfolders), and `confirm_ai_link` for that device's pinned key
   with the same options: files direction, messages direction and AI mode (no box for a never-seen device; it covers whoever asks on this
   computer, AI or `hoppy link`). Memory only: a restart, forgetting
   the device, or *Ask again* in *Active links* asks again; a changed key never matches; link
@@ -108,7 +118,8 @@ macOS `Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`. If `claude` is n
 Tools: `list_devices`, `list_links` (files and messages directions), `open_link {device,
 files, messages, ai_messages}` (defaults `both`, `both`, `ask`: a two-way link for files and
 messages; the user is asked on both computers; `direction` is an older name for `files`),
-`close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths),
+`close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths; silent on
+this computer only for files inside the session's project folder, see above),
 `send_message {device_or_link, text, kind}`, `read_messages {wait_seconds ≤ 300}`,
 `get_channel`, `set_channel {name}`.
 
@@ -153,13 +164,18 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
    *File* e *Messaggi IA* (Entrambe / Solo invio / Solo ricezione / Nessuno), ad esempio
    solo messaggi, oppure file solo verso l'altro PC e messaggi in entrambe le direzioni
    (`hoppy link open PC --files send --messages both`).
+8. Claude invia da solo solo i file della cartella del progetto (quella in cui è aperto, o
+   `HOPPY_PROJECT_ROOT`): per qualsiasi file fuori (chiavi, documenti, la cartella home)
+   Hoppy ti chiede sempre conferma sul tuo PC, anche con *Automatici*.
 
 ## Tests
 
 - `crates/hoppy-cli/src/control.rs` tests: token, oversize, stale file / dead pid, server
   proof (RFC 4231 HMAC vectors, a fake listener gets nothing), 5 s first-request deadline,
   `tray` refused, `ai: off` / new-device rules, trusted-name resolution, AI files on an `ask`
-  link, "until Hoppy closes" bound to the key and options, console answers.
+  link, "until Hoppy closes" bound to the key and options, console answers; AI files outside
+  the project folder (`..`, a symlink escaping it, no / `/` root, per-folder "don't ask
+  again").
 - `crates/hoppy-cli/tests/control_links.rs`: two receivers on loopback, driven through the
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides; spec §8.6: files one way + messages both, messages only).

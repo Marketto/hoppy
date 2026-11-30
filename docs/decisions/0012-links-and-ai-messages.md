@@ -154,3 +154,30 @@ Implementation notes:
 - Tray: the "open a link" page has *Files* and *AI messages* (Both ways / Send only / Receive
   only / None) and *AI mode* (Ask / Automatic); the request page and *Active links* show both
   directions. Python and Kotlin implement the same rules.
+
+## Amendment (2026-11-30): AI file sends outside the project need consent
+An AI could send any absolute path (e.g. `~/.ssh/id_ed25519`) with no local question on an
+`ai: auto` link, or to a trusted device without a link: a prompt injection in a received
+message could make it exfiltrate keys or documents. **Owner decision:** an AI sends files
+silently only from its own project.
+
+- `hoppy mcp` knows its project folder: `HOPPY_PROJECT_ROOT`, else the folder it was started
+  in (Claude Code starts MCP servers in the project), canonicalized; it sends it as
+  `project_root` with each `send_files` request.
+- The control channel canonicalizes every path an AI gives (symlinks and `..` resolved) and
+  sends the canonical paths. It sends without a local question (still subject to every rule
+  above: `ai: off`, `ask` links, trusted devices only) only when **every** file is inside the
+  project folder. Otherwise `ControlUi::confirm_ai_files` asks the local user, listing the
+  files outside the project (tray: a themed warning; `hoppy receive`: the console question),
+  on any link or none. No `project_root` (an older client), a missing folder, `/`, or the home
+  folder or above it count as no project: every file is outside.
+- The "don't ask again until Hoppy closes" box is offered only for a device whose key is known
+  and covers that device's key and the folders of the files listed (files directly in them,
+  not subfolders); never global, memory only.
+
+Consequences: a hijacked AI session can still send project files (the project's `.env`
+included) on an `auto` link, which the user chose; anything else needs a click on this
+computer. As before, `requested_by` and `project_root` are a courtesy of the MCP client, not a
+security boundary against software that runs as the user (an AI with a shell can run
+`hoppy send` itself). Paths are checked when the request arrives; a local program that swaps
+folders between the check and the read is outside this threat model.

@@ -237,20 +237,35 @@ fn control_channel_end_to_end() {
         (Some("link"), Some(link_id.as_str()))
     );
     let inbox = waiter.join().unwrap().unwrap();
-    // ai: auto: files asked by the AI go without a local question (LocalUser has none).
+    // ai: auto: files of the AI's project folder go without a local question (LocalUser has
+    // none: it answers no to `confirm_ai_files`).
     let auto_file = src.path().join("auto.txt");
     std::fs::write(&auto_file, b"auto").unwrap();
+    let project = src.path().to_str().unwrap();
     let sent = a
         .client
-        .request(ai(
-            json!({"cmd": "send_files", "to": "PC-B", "paths": [auto_file.to_str().unwrap()]}),
-        ))
+        .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                           "paths": [auto_file.to_str().unwrap()], "project_root": project})))
         .unwrap();
     assert_eq!(sent["via"], "link");
     assert_eq!(
         std::fs::read(b.files.path().join("auto.txt")).unwrap(),
         b"auto"
     );
+    // Outside the project folder (or without one), even an `auto` link asks the local user
+    // first; LocalUser says no, so nothing is sent.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret = elsewhere.path().join("secret.txt");
+    std::fs::write(&secret, b"secret").unwrap();
+    for project in [Some(project), None] {
+        let e = a
+            .client
+            .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                               "paths": [secret.to_str().unwrap()], "project_root": project})))
+            .unwrap_err();
+        assert!(e.to_string().contains("said no"), "{e}");
+    }
+    assert!(!b.files.path().join("secret.txt").exists());
     // Channels (spec §8.5): two AI sessions on each PC, each reading only its own channel.
     let site_reader = {
         let c = b.client.clone();
@@ -279,7 +294,8 @@ fn control_channel_end_to_end() {
     std::fs::write(&chan_file, b"chan").unwrap();
     a.client
         .request(ai(json!({"cmd": "send_files", "to": "PC-B",
-                           "paths": [chan_file.to_str().unwrap()], "channel": "app"})))
+                           "paths": [chan_file.to_str().unwrap()], "channel": "app",
+                           "project_root": project})))
         .unwrap();
     let take = |channel: &str| {
         b.client

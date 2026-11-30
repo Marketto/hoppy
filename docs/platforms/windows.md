@@ -294,9 +294,12 @@ then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
 - **Control channel**: the tray serves `hoppy link|msg` and `hoppy mcp` (`control.json` in
   `%LOCALAPPDATA%\Hoppy`). A link asked by an AI or a command is confirmed here first with a
   themed warning ("An AI wants to link with X…", *No* first and on timeout, not activated),
-  and so are files an AI sends on an *ask* link; both have the same "don't ask again until
-  Hoppy closes" checkbox (native: *Sì, e non chiedere più*), bound to the device's key (and,
-  for links, to the same options; no checkbox for a never-seen device).
+  and so are files an AI sends on an *ask* link, and files an AI sends from **outside its
+  project folder** on any link or none ("An AI wants to send files from outside its project
+  to X": only those files listed, with their folder); all have the same "don't ask again
+  until Hoppy closes" checkbox (native: *Sì, e non chiedere più*), bound to the device's key
+  (for links, also to the same options; for outside files, to those folders; no checkbox for
+  a device whose key is not known).
 - **Connect to Claude Code…**: runs `claude mcp add --scope user hoppy -- <hoppy.exe> mcp`
   (`claude_setup.rs`; a worker, no console window). Done → a notice; `claude` not found or
   failing → the command to paste, in a box with *Copy*.

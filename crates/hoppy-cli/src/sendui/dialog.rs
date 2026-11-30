@@ -1624,6 +1624,7 @@ pub struct Texts {
     pub remember_msg_device: &'static str,
     pub remember_msg_button: &'static str,
     pub remember_files: &'static str,
+    pub remember_folders: &'static str,
     pub remember_link: &'static str,
     pub remember_yes_button: &'static str,
     pub links_auto_until_exit: &'static str,
@@ -1721,6 +1722,7 @@ pub const IT: Texts = Texts {
     remember_msg_device: "Vale per i messaggi di {name} (solo con la sua chiave attuale). Alla chiusura di Hoppy torna a chiedere.",
     remember_msg_button: "Ricevi e non chiedere più",
     remember_files: "Vale per i file che l'IA invia a {name} sui collegamenti. Alla chiusura di Hoppy torna a chiedere.",
+    remember_folders: "Vale per i file che l'IA invia a {name} da queste stesse cartelle (non dalle sottocartelle). Alla chiusura di Hoppy torna a chiedere.",
     remember_link: "Vale per i collegamenti con {name} con queste stesse opzioni. Alla chiusura di Hoppy torna a chiedere.",
     remember_yes_button: "Sì, e non chiedere più",
     links_auto_until_exit: "automatici finché Hoppy resta aperto",
@@ -1818,6 +1820,7 @@ pub const EN: Texts = Texts {
     remember_msg_device: "For the messages from {name} (only with its current key). Hoppy asks again after it closes.",
     remember_msg_button: "Receive, don't ask again",
     remember_files: "For the files the AI sends to {name} on links. Hoppy asks again after it closes.",
+    remember_folders: "For the files the AI sends to {name} from these same folders (not their subfolders). Hoppy asks again after it closes.",
     remember_link: "For links with {name} with these same options. Hoppy asks again after it closes.",
     remember_yes_button: "Yes, don't ask again",
     links_auto_until_exit: "automatic until Hoppy closes",
@@ -1999,8 +2002,33 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 (&gui::ai_files_dialog(
                     s,
                     &sample_peer(),
-                    hoppy_core::LinkAi::Ask,
-                    &[std::path::PathBuf::from("/home/marco/Documenti/relazione.pdf")],
+                    &crate::control::AiFiles {
+                        paths: &[std::path::PathBuf::from("/home/marco/progetto/relazione.pdf")],
+                        outside: &[],
+                        project: Some(std::path::Path::new("/home/marco/progetto")),
+                        link_ai: Some(hoppy_core::LinkAi::Ask),
+                        can_remember: true,
+                    },
+                ))
+                    .into(),
+            ),
+        ),
+        (
+            "ai_files_outside",
+            Page::Dialog(
+                (&gui::ai_files_dialog(
+                    s,
+                    &sample_peer(),
+                    &crate::control::AiFiles {
+                        paths: &[
+                            std::path::PathBuf::from("/home/marco/progetto/relazione.pdf"),
+                            std::path::PathBuf::from("/home/marco/.ssh/id_ed25519"),
+                        ],
+                        outside: &[std::path::PathBuf::from("/home/marco/.ssh/id_ed25519")],
+                        project: Some(std::path::Path::new("/home/marco/progetto")),
+                        link_ai: None,
+                        can_remember: true,
+                    },
                 ))
                     .into(),
             ),

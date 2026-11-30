@@ -27,7 +27,8 @@
 //! `link_open {device, files: send|recv|both|none, messages: send|recv|both|none (this
 //! device's view; spec §8.6; `dir` = alias of `files`; defaults both/both), ai: off|ask|auto
 //! (default ask)}`,
-//! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute], channel?}`,
+//! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute], channel?,
+//! project_root?}`,
 //! `send_message {to | device | link, text, kind: text|prompt, channel?}`,
 //! `inbox {after, wait_ms ≤ 300000, channel?, consume?}`. A device is an id or a
 //! (case-insensitive) name; `to` is a link id or a device. `channel` (spec §8.5): a label of
@@ -45,7 +46,12 @@
 //! even if it is receive-only); on `ask` files need the local user
 //! ([`ControlUi::confirm_ai_files`]) and the peer's user confirms each message; `auto` →
 //! delivered; without a link only trusted devices (the peer's user is asked). For every
-//! requester a trusted device wins over an unknown namesake.
+//! requester a trusted device wins over an unknown namesake. AI file sends carry
+//! `project_root` (the `hoppy mcp` session's folder, [`project_root_arg`]): a file whose
+//! canonical path (symlinks resolved) is outside it always needs the local user
+//! ([`ControlUi::confirm_ai_files`] with [`AiFiles::outside`]), on any link or none, unless
+//! they said "don't ask again until Hoppy closes" for that device's key and that folder; no
+//! `project_root` = every file is outside.
 //!
 //! Clients: [`Client`] (the `hoppy link|msg` CLI and `hoppy mcp`).
 //!
@@ -150,10 +156,11 @@ pub trait ControlUi: Send + Sync {
         trust: Option<TrustState>,
         fingerprint: &str,
     ) -> Consent;
-    /// ADR 0012: an AI (`requested_by: "ai"`) asks to send `paths` to `device` on a link whose
-    /// AI mode `ai` is not `auto` (`ask`). Blocking; ask the local user (may offer "don't ask
-    /// again until Hoppy closes" for this device). Default: no.
-    fn confirm_ai_files(&self, _device: &Peer, _ai: LinkAi, _paths: &[PathBuf]) -> Consent {
+    /// ADR 0012: an AI (`requested_by: "ai"`) asks to send files to `device`, and either some
+    /// are outside its project folder ([`AiFiles::outside`]) or the link's AI mode is `ask`.
+    /// Blocking; ask the local user, listing the files outside the project first. Offer "don't
+    /// ask again until Hoppy closes" only when [`AiFiles::can_remember`]. Default: no.
+    fn confirm_ai_files(&self, _device: &Peer, _ask: &AiFiles) -> Consent {
         Consent::No
     }
     /// Something worth a notification (a link opened or closed through this channel).
@@ -175,6 +182,31 @@ pub trait ControlUi: Send + Sync {
             display_name(&link.peer_name)
         ));
     }
+}
+
+/// What [`ControlUi::confirm_ai_files`] asks about. Paths are canonical (symlinks resolved).
+#[derive(Debug, Clone, Copy)]
+pub struct AiFiles<'a> {
+    /// Every file of the request.
+    pub paths: &'a [PathBuf],
+    /// Those outside [`Self::project`] (all of them without a project): the reason to ask,
+    /// whatever the link says. Empty = asked only because the link's AI mode is `ask`.
+    pub outside: &'a [PathBuf],
+    /// The AI session's project folder (`None`: the client gave none, or an unusable one).
+    pub project: Option<&'a Path>,
+    /// The AI mode of the link the files go on; `None` = no link (the other user is asked
+    /// too).
+    pub link_ai: Option<LinkAi>,
+    /// The device's key is known: "don't ask again until Hoppy closes" may be offered (for
+    /// this device and the folders of [`Self::outside`]).
+    pub can_remember: bool,
+}
+
+/// `\\?\C:\x` (Windows canonical paths) shown as `C:\x`; other paths unchanged.
+pub fn shown_path(p: &Path) -> String {
+    crate::claude_setup::plain_path(p.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// "an AI assistant" / "a command" for consent questions.
@@ -365,31 +397,58 @@ impl ControlUi for PromptUi {
         self.ask("Hoppy — open a link?", &body, remember)
     }
 
-    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
+    fn confirm_ai_files(&self, device: &Peer, ask: &AiFiles) -> Consent {
+        let list = |body: &mut String, paths: &[PathBuf]| {
+            for p in paths.iter().take(20) {
+                body.push_str(&format!("\n  {}", crate::display_text(&shown_path(p), 200)));
+            }
+            if paths.len() > 20 {
+                body.push_str(&format!("\n  … and {} more", paths.len() - 20));
+            }
+        };
+        let via = match ask.link_ai {
+            Some(ai) => format!("on a link with AI messages '{}'", ai.as_str()),
+            None => "(its user will be asked too)".to_owned(),
+        };
         let mut body = format!(
-            "{} asks to send {} file(s) to {} on a link with AI messages '{}':",
+            "{} asks to send {} file(s) to {} {via}.",
             requester_label("ai"),
-            paths.len(),
+            ask.paths.len(),
             display_name(&device.device.name),
-            ai.as_str()
         );
-        for p in paths.iter().take(20) {
+        if !ask.outside.is_empty() {
+            let project = match ask.project {
+                Some(p) => format!(
+                    "its project folder {}",
+                    crate::display_text(&shown_path(p), 200)
+                ),
+                None => "a project folder (it gave none)".to_owned(),
+            };
             body.push_str(&format!(
-                "\n  {}",
-                crate::display_text(&p.to_string_lossy(), 200)
+                "\n⚠ {} of them are OUTSIDE {project}: check that you want to share them:",
+                ask.outside.len()
             ));
+            list(&mut body, ask.outside);
+            let inside = ask.paths.len() - ask.outside.len();
+            if inside > 0 {
+                body.push_str(&format!("\n  (+ {inside} from the project folder)"));
+            }
+        } else {
+            body.push_str("\nFiles:");
+            list(&mut body, ask.paths);
         }
-        if paths.len() > 20 {
-            body.push_str(&format!("\n  … and {} more", paths.len() - 20));
-        }
-        self.ask(
-            "Hoppy — send files for an AI?",
-            &body,
-            Some(
+        let remember = match (ask.can_remember, ask.outside.is_empty()) {
+            (false, _) => None,
+            (true, true) => Some(
                 "Don't ask again until Hoppy closes for files the AI sends to this device on \
                  links?",
             ),
-        )
+            (true, false) => Some(
+                "Don't ask again until Hoppy closes for files the AI sends to this device from \
+                 these same folders?",
+            ),
+        };
+        self.ask("Hoppy — send files for an AI?", &body, remember)
     }
 
     fn notify(&self, text: &str) {
@@ -412,8 +471,11 @@ pub struct ControlState {
 pub enum Allow {
     /// `link_open` with exactly these options (files, messages and AI mode).
     Link(LinkTerms),
-    /// AI `send_files` on an `ask` link.
+    /// AI `send_files` on an `ask` link (files inside the AI's project folder).
     Files,
+    /// AI `send_files` of files directly in this folder (canonical; not its subfolders)
+    /// outside the AI's project folder.
+    Folder(PathBuf),
 }
 
 /// `(what, device id, key fingerprint)` the local user allowed until this process exits.
@@ -829,6 +891,24 @@ pub fn channel_arg(req: &Value) -> Result<Option<String>> {
     }
 }
 
+/// The AI session's project folder from a request (`project_root`, sent by `hoppy mcp`),
+/// canonical. `None` when absent, not an existing folder, the root of a drive, or the user's
+/// home folder or one above it (such a "project" would cover keys and personal files), so
+/// every file then counts as outside the project.
+pub fn project_root_arg(req: &Value) -> Option<PathBuf> {
+    let raw = req["project_root"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    let root = fs::canonicalize(raw).ok().filter(|r| r.is_dir())?;
+    root.parent()?;
+    if let Some(home) = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok())
+        && home.starts_with(&root)
+    {
+        return None;
+    }
+    Some(root)
+}
+
 /// Where a send goes: a peer, and the link to use (if any).
 struct Target {
     peer: Peer,
@@ -1193,6 +1273,79 @@ impl ControlState {
         }
     }
 
+    /// ADR 0012 (owner decision 2026-11-30): files an AI asks to send. Every path is
+    /// canonicalized (symlinks and `..` resolved) and the canonical paths are what is sent, so
+    /// a link cannot point elsewhere after the check. The local user is asked when a file is
+    /// outside the AI's project folder ([`project_root_arg`]; none given = every file is
+    /// outside), unless they said "don't ask again until Hoppy closes" for this device's key
+    /// and that file's folder; and, as before, on a link whose AI mode is not `auto`, unless
+    /// they said it for this device's key. A device forgotten since then (no longer in the
+    /// trust store with that key) is asked again. Returns the paths to send.
+    fn confirm_ai_send(
+        &self,
+        req: &Value,
+        peer: &Peer,
+        link: Option<&Link>,
+        paths: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let project = project_root_arg(req);
+        let mut real = Vec::with_capacity(paths.len());
+        for p in paths {
+            let c =
+                fs::canonicalize(p).with_context(|| format!("{} cannot be read", p.display()))?;
+            if !c.is_file() {
+                bail!("{} is not a file", p.display());
+            }
+            real.push(c);
+        }
+        let outside: Vec<PathBuf> = real
+            .iter()
+            .filter(|p| !project.as_ref().is_some_and(|r| p.starts_with(r)))
+            .cloned()
+            .collect();
+        let mut folders: Vec<PathBuf> = outside
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        folders.sort();
+        folders.dedup();
+        let (id, fp) = match link {
+            Some(l) => (l.peer_id.clone(), l.peer_fingerprint()),
+            None => (peer.device.id.clone(), self.trust_of(&peer.device.id).1),
+        };
+        let known = !fp.is_empty() && self.trust_of(&id).1 == fp;
+        let allowed = |what: Allow| known && self.allowed.allows(&what, &id, &fp);
+        let ask_link = link.is_some_and(|l| l.ai != LinkAi::Auto);
+        let need = (ask_link && !allowed(Allow::Files))
+            || folders.iter().any(|f| !allowed(Allow::Folder(f.clone())));
+        if need {
+            let ask = AiFiles {
+                paths: &real,
+                outside: &outside,
+                project: project.as_deref(),
+                link_ai: link.map(|l| l.ai),
+                can_remember: known,
+            };
+            match self.ui.confirm_ai_files(peer, &ask) {
+                Consent::No => {
+                    bail!("not sent: the user of this computer said no (or did not answer)")
+                }
+                // Without a known key there is nothing to bind the answer to.
+                Consent::Yes | Consent::YesUntilExit if !known => {}
+                Consent::Yes => {}
+                Consent::YesUntilExit => {
+                    if ask_link {
+                        self.allowed.allow(Allow::Files, &id, &fp);
+                    }
+                    for f in folders {
+                        self.allowed.allow(Allow::Folder(f), &id, &fp);
+                    }
+                }
+            }
+        }
+        Ok(real)
+    }
+
     /// The link to send files (`message: false`) or a message on, if it lets this device
     /// send them (spec §8.6; else a normal offer is used).
     fn sending_link(target: &Target, message: bool) -> Option<&Link> {
@@ -1240,26 +1393,8 @@ impl ControlState {
         let link = Self::sending_link(&target, false);
         self.check_ai_allowed(req, &target.peer, link)?;
         let name = display_name(&target.peer.device.name);
-        // ADR 0012: files asked by an AI on a link that is not `ai: auto` → the local user
-        // (unless they ticked "don't ask again until Hoppy closes" for this device's key).
-        if requested_by(req) == "ai"
-            && let Some(l) = link
-            && l.ai != LinkAi::Auto
-        {
-            let fp = l.peer_fingerprint();
-            // A device forgotten since then (no longer in the trust store with this key)
-            // is asked again.
-            let remembered = self.trust_of(&l.peer_id).1 == fp
-                && self.allowed.allows(&Allow::Files, &l.peer_id, &fp);
-            if !remembered {
-                match self.ui.confirm_ai_files(&target.peer, l.ai, &paths) {
-                    Consent::No => {
-                        bail!("not sent: the user of this computer said no (or did not answer)")
-                    }
-                    Consent::Yes => {}
-                    Consent::YesUntilExit => self.allowed.allow(Allow::Files, &l.peer_id, &fp),
-                }
-            }
+        if requested_by(req) == "ai" {
+            paths = self.confirm_ai_send(req, &target.peer, link, &paths)?;
         }
         match link {
             Some(l) => {
@@ -1496,7 +1631,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeUi {
-        answer: Consent,
+        answer: Mutex<Consent>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -1513,17 +1648,25 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{}:{by}:{trust:?}:{fp}", d.device.id));
-            self.answer
+            *self.answer.lock().unwrap()
         }
 
-        fn confirm_ai_files(&self, d: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
+        /// `files:ID:AI|none:N:OUTSIDE NAMES:remember`.
+        fn confirm_ai_files(&self, d: &Peer, ask: &AiFiles) -> Consent {
+            let outside: Vec<String> = ask
+                .outside
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
             self.asked.lock().unwrap().push(format!(
-                "files:{}:{}:{}",
+                "files:{}:{}:{}:{}:{}",
                 d.device.id,
-                ai.as_str(),
-                paths.len()
+                ask.link_ai.map_or("none", LinkAi::as_str),
+                ask.paths.len(),
+                outside.join(","),
+                ask.can_remember
             ));
-            self.answer
+            *self.answer.lock().unwrap()
         }
     }
 
@@ -1927,10 +2070,119 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("a.txt");
         fs::write(&f, b"x").unwrap();
-        let req = json!({"cmd": "send_files", "to": "Peer", "paths": [f], "requested_by": "ai"});
+        // Inside the project folder: asked only because the link is `ask`.
+        let req = json!({"cmd": "send_files", "to": "Peer", "paths": [f], "requested_by": "ai",
+                         "project_root": dir.path()});
         let r = st.handle(&req);
         assert!(r["error"].as_str().unwrap().contains("said no"), "{r}");
-        assert_eq!(*ui.asked.lock().unwrap(), ["files:peer-id:ask:1"]);
+        assert_eq!(*ui.asked.lock().unwrap(), ["files:peer-id:ask:1::false"]);
+    }
+
+    /// ADR 0012 (owner decision 2026-11-30): an AI sends silently only files whose canonical
+    /// path is inside its project folder; symlinks and `..` cannot escape it; "don't ask
+    /// again" is per (device key, folder).
+    #[test]
+    fn ai_files_outside_the_project_need_the_local_user() {
+        let ui = Arc::new(FakeUi::default());
+        let st = state_with(ui.clone());
+        let fp = "ab".repeat(16);
+        pin(&st, "peer-id", "Peer", &fp);
+        pin(&st, "other-id", "Other", &"cd".repeat(16));
+        let peer = |id: &str| Peer {
+            device: device(id, "Peer"),
+            ..Peer::at("127.0.0.1:1".parse().unwrap())
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let (proj, out) = (base.join("proj"), base.join("secrets"));
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(out.join("deeper")).unwrap();
+        let inside = proj.join("src").join("a.txt");
+        let key = out.join("id_ed25519");
+        let key2 = out.join("token.txt");
+        let deeper = out.join("deeper").join("x.txt");
+        for f in [&inside, &key, &key2, &deeper] {
+            fs::write(f, b"x").unwrap();
+        }
+        let ask = |paths: &[&Path], root: Option<&Path>, who: &str, link: Option<&Link>| {
+            let mut req = json!({"requested_by": "ai"});
+            if let Some(r) = root {
+                req["project_root"] = json!(r);
+            }
+            let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+            st.confirm_ai_send(&req, &peer(who), link, &paths)
+        };
+        let asked = || ui.asked.lock().unwrap().drain(..).collect::<Vec<_>>();
+
+        // Inside the project, no link: no local question (the other user is asked).
+        let sent = ask(&[&inside], Some(&proj), "peer-id", None).unwrap();
+        assert_eq!(sent, std::slice::from_ref(&inside));
+        assert!(asked().is_empty());
+        // Outside: asked, the outside file listed; "no" stops it.
+        let e = ask(&[&inside, &key], Some(&proj), "peer-id", None).unwrap_err();
+        assert!(e.to_string().contains("said no"), "{e}");
+        assert_eq!(asked(), ["files:peer-id:none:2:id_ed25519:true"]);
+        // `..` and a symlink inside the project that points out of it do not escape.
+        let dotdot = proj
+            .join("src")
+            .join("..")
+            .join("..")
+            .join("secrets/id_ed25519");
+        assert!(ask(&[&dotdot], Some(&proj), "peer-id", None).is_err());
+        assert_eq!(asked(), ["files:peer-id:none:1:id_ed25519:true"]);
+        #[cfg(unix)]
+        {
+            let link = proj.join("innocent.txt");
+            std::os::unix::fs::symlink(&key, &link).unwrap();
+            assert!(ask(&[&link], Some(&proj), "peer-id", None).is_err());
+            assert_eq!(asked(), ["files:peer-id:none:1:id_ed25519:true"]);
+            // A project root that is itself a symlink is resolved too.
+            let alias = base.join("alias");
+            std::os::unix::fs::symlink(&proj, &alias).unwrap();
+            assert!(ask(&[&inside], Some(&alias), "peer-id", None).is_ok());
+            assert!(asked().is_empty());
+        }
+        // No project folder (an older client), or a useless one: everything is outside.
+        for root in [None, Some(Path::new("/")), Some(&base.join("missing"))] {
+            assert!(ask(&[&inside], root, "peer-id", None).is_err());
+            assert_eq!(asked(), ["files:peer-id:none:1:a.txt:true"], "{root:?}");
+        }
+        if let Some(home) = dirs::home_dir() {
+            assert!(project_root_arg(&json!({"project_root": home})).is_none());
+        }
+
+        // "Don't ask again" covers that folder for that device key only.
+        *ui.answer.lock().unwrap() = Consent::YesUntilExit;
+        assert!(ask(&[&key], Some(&proj), "peer-id", None).is_ok());
+        assert_eq!(asked().len(), 1);
+        *ui.answer.lock().unwrap() = Consent::No;
+        assert!(ask(&[&key2, &inside], Some(&proj), "peer-id", None).is_ok());
+        assert!(asked().is_empty(), "same folder, same device");
+        assert!(ask(&[&deeper], Some(&proj), "peer-id", None).is_err());
+        assert_eq!(asked().len(), 1, "a subfolder is another folder");
+        assert!(ask(&[&key], Some(&proj), "other-id", None).is_err());
+        assert_eq!(asked().len(), 1, "another device");
+        // A device that is not known: asked, without "don't ask again".
+        assert!(ask(&[&key], Some(&proj), "stranger", None).is_err());
+        assert_eq!(asked(), ["files:stranger:none:1:id_ed25519:false"]);
+
+        // Links: `auto` is silent only inside the project; `ask` always asks.
+        let mut l = Link::new(
+            "00112233445566778899aabbccddeeff",
+            "other-id",
+            "Other",
+            [7; 32],
+            LinkDir::Both,
+            LinkAi::Auto,
+            true,
+        );
+        assert!(ask(&[&inside], Some(&proj), "other-id", Some(&l)).is_ok());
+        assert!(asked().is_empty());
+        assert!(ask(&[&key], Some(&proj), "other-id", Some(&l)).is_err());
+        assert_eq!(asked(), ["files:other-id:auto:1:id_ed25519:false"]);
+        l.ai = LinkAi::Ask;
+        assert!(ask(&[&inside], Some(&proj), "other-id", Some(&l)).is_err());
+        assert_eq!(asked(), ["files:other-id:ask:1::false"]);
     }
 
     /// "Don't ask again until Hoppy closes": AI files on an `ask` link with that device's key
@@ -1938,7 +2190,7 @@ mod tests {
     #[test]
     fn until_exit_skips_the_question_for_the_same_key_only() {
         let ui = Arc::new(FakeUi {
-            answer: Consent::YesUntilExit,
+            answer: Mutex::new(Consent::YesUntilExit),
             ..FakeUi::default()
         });
         let st = state_with(ui.clone());

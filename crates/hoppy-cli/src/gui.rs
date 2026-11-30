@@ -82,7 +82,7 @@ use hoppy_core::{
 };
 
 use crate::claude_setup::{self, Setup};
-use crate::control::{self, Consent, ControlUi, LinkTerms};
+use crate::control::{self, AiFiles, Consent, ControlUi, LinkTerms, shown_path};
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
@@ -301,6 +301,12 @@ pub struct Strings {
     pub ai_files_text: &'static str,
     pub ai_files_note: &'static str,
     pub ai_files_yes: &'static str,
+    pub ai_files_out_title: &'static str,
+    pub ai_files_out_text: &'static str,
+    pub ai_files_no_project: &'static str,
+    pub ai_files_inside: &'static str,
+    pub ai_files_out_note: &'static str,
+    pub ai_files_no_link: &'static str,
 }
 
 pub const IT: Strings = Strings {
@@ -482,6 +488,12 @@ pub const IT: Strings = Strings {
     ai_files_text: "{who} vuole inviare questi file a {name} sul collegamento:",
     ai_files_note: "Il collegamento non ha i messaggi IA «Automatici»: ogni invio chiesto da un'IA va confermato qui.",
     ai_files_yes: "Sì, invia",
+    ai_files_out_title: "Un'IA vuole inviare file fuori dal suo progetto a {name}",
+    ai_files_out_text: "{who} vuole inviare {n} file a {name}. Questi sono FUORI dalla cartella del suo progetto ({project}):",
+    ai_files_no_project: "non indicata",
+    ai_files_inside: "+ {n} dalla cartella del progetto",
+    ai_files_out_note: "Da sola un'IA può inviare solo i file del suo progetto. Controlla che non ci siano chiavi, password o documenti personali.",
+    ai_files_no_link: "Senza collegamento: anche l'altro dispositivo chiederà.",
 };
 
 pub const EN: Strings = Strings {
@@ -663,6 +675,12 @@ pub const EN: Strings = Strings {
     ai_files_text: "{who} wants to send these files to {name} over the link:",
     ai_files_note: "The link does not have “Automatic” AI messages: every transfer an AI asks for is confirmed here.",
     ai_files_yes: "Yes, send",
+    ai_files_out_title: "An AI wants to send files from outside its project to {name}",
+    ai_files_out_text: "{who} wants to send {n} file(s) to {name}. These are OUTSIDE its project folder ({project}):",
+    ai_files_no_project: "none given",
+    ai_files_inside: "+ {n} from the project folder",
+    ai_files_out_note: "On its own an AI may send only the files of its project. Check that there are no keys, passwords or personal documents.",
+    ai_files_no_link: "No link: the other device will ask too.",
 };
 
 pub fn strings() -> &'static Strings {
@@ -1833,63 +1851,97 @@ fn fingerprint_short(fp: &str) -> String {
 /// Files listed in [`ai_files_dialog`], at most.
 pub const AI_FILES_SHOWN: usize = 8;
 
-/// The local confirmation of `ControlUi::confirm_ai_files`: an AI asks to send `paths` to
-/// `device` over a link whose AI mode is not `auto`. "No" first (and on close/timeout),
-/// not activated; the files are listed by name with their folder (local paths, cleaned).
-pub fn ai_files_dialog(
-    s: &Strings,
-    device: &Peer,
-    link_ai: LinkAi,
-    paths: &[PathBuf],
-) -> DialogView {
+/// The local confirmation of `ControlUi::confirm_ai_files`: an AI asks to send files to
+/// `device`, some of them outside its project folder (listed, with the folder) or over a link
+/// whose AI mode is `ask`. "No" first (and on close/timeout), not activated; files listed by
+/// name with their folder (local paths, cleaned). "Don't ask again" only when the device's
+/// key is known (`ask.can_remember`).
+pub fn ai_files_dialog(s: &Strings, device: &Peer, ask: &AiFiles) -> DialogView {
     let t = pages::texts(s.italian);
     let name = display_name(&device.device.name);
-    let n = paths.len().to_string();
-    let mut text = fill(
-        s.ai_files_text,
-        &[("who", s.ai_link_who_ai), ("name", &name)],
-    );
-    for path in paths.iter().take(AI_FILES_SHOWN) {
+    let outside = !ask.outside.is_empty();
+    let (title, mut text, listed) = if outside {
+        let project = match ask.project {
+            Some(p) => display_text(&shown_path(p), 80),
+            None => s.ai_files_no_project.to_owned(),
+        };
+        let text = fill(
+            s.ai_files_out_text,
+            &[
+                ("who", s.ai_link_who_ai),
+                ("n", &ask.paths.len().to_string()),
+                ("name", &name),
+                ("project", &project),
+            ],
+        );
+        (s.ai_files_out_title, text, ask.outside)
+    } else {
+        let text = fill(
+            s.ai_files_text,
+            &[("who", s.ai_link_who_ai), ("name", &name)],
+        );
+        (s.ai_files_title, text, ask.paths)
+    };
+    for path in listed.iter().take(AI_FILES_SHOWN) {
         let file = path
             .file_name()
             .map(|f| display_file_name(&f.to_string_lossy()))
             .unwrap_or_else(|| "?".to_owned());
         let folder = path
             .parent()
-            .map(|d| display_text(&d.to_string_lossy(), 80))
+            .map(|d| display_text(&shown_path(d), 80))
             .unwrap_or_default();
         text.push_str(&format!("\n• {file}"));
         if !folder.is_empty() {
             text.push_str(&format!(" ({folder})"));
         }
     }
-    let more = paths.len().saturating_sub(AI_FILES_SHOWN);
+    let more = listed.len().saturating_sub(AI_FILES_SHOWN);
     if more > 0 {
         text.push('\n');
         text.push_str(&fill(s.incoming_more, &[("n", &more.to_string())]));
     }
-    text.push_str(&format!(
-        "\n\n{}: {}",
-        t.ai_label,
-        pages::ai_text(t, mode_of(link_ai))
-    ));
+    let inside = ask.paths.len() - listed.len();
+    if inside > 0 {
+        text.push('\n');
+        text.push_str(&fill(s.ai_files_inside, &[("n", &inside.to_string())]));
+    }
+    match ask.link_ai {
+        Some(ai) => text.push_str(&format!(
+            "\n\n{}: {}",
+            t.ai_label,
+            pages::ai_text(t, mode_of(ai))
+        )),
+        None => text.push_str(&format!("\n\n{}", s.ai_files_no_link)),
+    }
+    let (note, hint) = if outside {
+        (s.ai_files_out_note, t.remember_folders)
+    } else {
+        (s.ai_files_note, t.remember_files)
+    };
+    let remember = ask.can_remember.then(|| {
+        pages::remember(
+            s,
+            fill(hint, &[("name", &name)]),
+            t.remember_yes_button,
+            BTN_ACCEPT,
+            BTN_ACCEPT_ALWAYS,
+        )
+    });
     DialogView {
-        title: fill(s.ai_files_title, &[("n", &n), ("name", &name)]),
+        title: fill(
+            title,
+            &[("n", &ask.paths.len().to_string()), ("name", &name)],
+        ),
         text,
-        note: s.ai_files_note.to_owned(),
+        note: note.to_owned(),
         buttons: vec![
             (BTN_DECLINE, s.ai_link_no.to_owned()),
             (BTN_ACCEPT, s.ai_files_yes.to_owned()),
         ],
         timeout: Some(ASK_TIMEOUT),
         kind: DialogKind::Warning,
-        remember: Some(pages::remember(
-            s,
-            fill(t.remember_files, &[("name", &name)]),
-            t.remember_yes_button,
-            BTN_ACCEPT,
-            BTN_ACCEPT_ALWAYS,
-        )),
+        remember,
         ..Default::default()
     }
 }
@@ -2227,17 +2279,18 @@ impl ControlUi for GuiControlUi {
         answer
     }
 
-    fn confirm_ai_files(&self, device: &Peer, ai: LinkAi, paths: &[PathBuf]) -> Consent {
+    fn confirm_ai_files(&self, device: &Peer, ask: &AiFiles) -> Consent {
         let Some(_asking) = DialogGuard::try_take(&self.asking) else {
             diag::log("control: AI file send refused (another question is open)");
             return Consent::No;
         };
-        let view = ai_files_dialog(self.s, device, ai, paths);
+        let view = ai_files_dialog(self.s, device, ask);
         let answer = consent_of(host::show_dialog(&view, &DialogLive::new()));
         diag::log(format!(
-            "control: ai asked to send {} file(s) on a link (ai {}): {answer:?}",
-            paths.len(),
-            ai.as_str()
+            "control: ai asked to send {} file(s), {} outside its project (link ai {}): {answer:?}",
+            ask.paths.len(),
+            ask.outside.len(),
+            ask.link_ai.map_or("none", LinkAi::as_str)
         ));
         answer
     }
@@ -4989,7 +5042,14 @@ mod tests {
         let paths: Vec<PathBuf> = (0..10)
             .map(|i| PathBuf::from(format!("/home/u/doc/file{i}.txt")))
             .collect();
-        let v = ai_files_dialog(&IT, &peer, LinkAi::Ask, &paths);
+        let ask = AiFiles {
+            paths: &paths,
+            outside: &[],
+            project: Some(std::path::Path::new("/home/u/doc")),
+            link_ai: Some(LinkAi::Ask),
+            can_remember: true,
+        };
+        let v = ai_files_dialog(&IT, &peer, &ask);
         assert_eq!(v.default_id(), BTN_DECLINE);
         assert_eq!(v.kind, DialogKind::Warning);
         assert_eq!(v.timeout, Some(ASK_TIMEOUT));
@@ -5006,6 +5066,45 @@ mod tests {
         let native = v.native();
         assert_eq!(native.default_id(), BTN_DECLINE);
         assert_eq!(native.buttons.last().unwrap().0, BTN_ACCEPT_ALWAYS);
+
+        // Files outside the project: only those are listed, with a warning; no link.
+        let outside = [PathBuf::from("/home/u/.ssh/id_ed25519")];
+        let mut all = paths[..2].to_vec();
+        all.extend_from_slice(&outside);
+        let ask = AiFiles {
+            paths: &all,
+            outside: &outside,
+            project: Some(std::path::Path::new("/home/u/doc")),
+            link_ai: None,
+            can_remember: false,
+        };
+        let v = ai_files_dialog(&EN, &peer, &ask);
+        assert_eq!(
+            v.title,
+            "An AI wants to send files from outside its project to PC"
+        );
+        assert!(
+            v.text.contains("OUTSIDE its project folder (/home/u/doc)"),
+            "{}",
+            v.text
+        );
+        assert!(v.text.contains("• id_ed25519 (/home/u/.ssh)"));
+        assert!(!v.text.contains("file0.txt"));
+        assert!(v.text.contains("+ 2 from the project folder"));
+        assert!(v.text.ends_with("No link: the other device will ask too."));
+        assert!(v.note.contains("only the files of its project"));
+        assert!(v.remember.is_none(), "unknown key: no checkbox");
+        let v = ai_files_dialog(
+            &IT,
+            &peer,
+            &AiFiles {
+                project: None,
+                can_remember: true,
+                ..ask
+            },
+        );
+        assert!(v.text.contains("progetto (non indicata)"), "{}", v.text);
+        assert!(v.remember.unwrap().hint.contains("stesse cartelle"));
     }
 
     #[test]
