@@ -130,6 +130,43 @@
   warnings* channel (`security`), rate-limited by the core; a changed-key notification opens
   `VerifyActivity` with *Forget device*.
 
+## Links and messages (protocol §8, ADR 0012)
+- `:core` `Links.kt`: `LinkDir` (`flipped()`: the opener's `send` is the receiver's `recv`),
+  `LinkAi`, the Offer's `link`/`message` (`LinkRules.check` = spec §8.2 validity, same order
+  as the Rust core), `Links` (≤ 8 links, one per peer device id, each pinned to the peer's
+  key fingerprint, direction stored **from this device's view**, 60 s idle end, listeners)
+  and `Inbox` (≤ 256 messages, ≤ 4 MiB). `Local.links` enables §8 (null: nothing advertised,
+  link/message offers are `invalid_offer`); `DiscoveryNode.links` adds `"links":1` to every
+  datagram, keeps links alive on announce/query, ends them on `bye` and after 60 s;
+  `CallbackReceiver` adds `"links":1` to the callback hello. Sender:
+  `TransferClient.openLink` / `closeLink` / `sendMessage` / `sendToPeer(…, link)` (only to
+  peers with `links ≥ 1` and `crypto ≥ 1`, else `LinksUnsupportedException`; `link_unknown`
+  forgets the link). Receiver rules in `TransferServer` via `ReceiveHandler.decideLink` /
+  `decideMessage` / `onLinkFiles` / `onMessage`. Tests: `LinksTest` (the `links` vectors,
+  table, inbox, sessions over TCP). Interop: `InteropMain link …` / `msg …`; its `receive`
+  accepts links and messages like `hoppy receive --yes`.
+- App: one `Links` per process in `Security.links` (memory only, never persisted: links end
+  when the process dies, like a restart). Every key change seen in a session ends that
+  device's links.
+- Receiving (`ReceiveService`, needs *Ready to receive*): a link request always asks (also
+  with *Accept automatically*) with the usual notification: device, session line (code,
+  *Verify*), direction from this phone's view, AI messages mode. Files on a link in our
+  direction arrive without a question but still get the *Received files* notification.
+  A message without a link, or on a link with AI *ask*, asks with the text; delivered
+  messages get a notification on the *Messages* channel (`messages`) with *Copy*
+  (`service/MessageReceiver.kt`, not exported: the intent carries only the inbox number;
+  the clip is marked sensitive on Android 13+); tap opens the list on home.
+- Home: a *Links* card (hidden when empty) lists active links with *Close* (removes it and
+  sends `close`, best effort) and an *N messages* button (newest first, tap copies, *Clear*);
+  linked devices show `· 🔗`. Long press on a device, or the menu *Link a device*, opens
+  `SendActivity.linkIntent` (link mode; the device is only preselected).
+- Sending screen: *🔗 Link a device instead* (or long press) → `LinkUi.askOptions` (files:
+  both / only I send / only I receive; AI messages: off / ask / deliver without asking; a hint
+  to compare the emoji when the device is not Verified). The open runs like a send, so the
+  4 emoji show while the other side decides. Files to a device linked in our direction use
+  the link (`Security.links.outgoing`). The phone does not send messages itself and runs no
+  MCP server (ADR 0012).
+
 ## Updates (in-app, from GitHub Releases)
 The APK is distributed from GitHub Releases, not the Play Store; every release is signed
 with the same key (docs/release.md), so a new APK installs over the old one in place.
