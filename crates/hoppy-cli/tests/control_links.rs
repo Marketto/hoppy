@@ -195,10 +195,11 @@ fn control_channel_end_to_end() {
     assert_eq!(b_links["links"][0]["id"], link_id.as_str());
     assert_eq!(b_links["links"][0]["opened_by_me"], false);
 
-    // Not `tempdir()`: its `.tmp…` name is hidden, which never counts as a project folder.
+    // Not `tempdir()`: its `.tmp…` name is hidden, which never counts as a project folder;
+    // nor the system temp on Windows, which is under `AppData` (never a project either).
     let src = tempfile::Builder::new()
         .prefix("hoppy-proj")
-        .tempdir()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let file = src.path().join("note.txt");
     std::fs::write(&file, b"over the link").unwrap();
