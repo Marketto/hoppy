@@ -265,12 +265,18 @@ mod tests {
     }
 
     /// A temporary folder that can be a project root (`tempfile`'s default `.tmp…` name is
-    /// hidden, so it never counts as a project).
+    /// hidden, so it never counts as a project). On Windows the system temp folder is under
+    /// `AppData`, which never counts as a project either, so it goes under `target/`.
     fn project_tmp() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("hoppy-proj")
-            .tempdir()
-            .unwrap()
+        let mut b = tempfile::Builder::new();
+        b.prefix("hoppy-proj");
+        if cfg!(windows) {
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-projects");
+            fs::create_dir_all(&base).unwrap();
+            b.tempdir_in(base).unwrap()
+        } else {
+            b.tempdir().unwrap()
+        }
     }
 
     /// A prompt-injected AI cannot declare a hidden or secrets folder its "project".
