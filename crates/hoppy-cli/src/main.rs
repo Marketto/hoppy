@@ -1129,6 +1129,8 @@ fn cmd_receive(
         udp_port,
         true,
     )?);
+    // Known devices stay listed through an id flood (spec §2 rule 7).
+    discovery.set_protected(local.known_peers());
     if let Some(links) = local.links() {
         links.table.watch(&discovery);
         links.table.on_end(Arc::new(|link: &Link, why| {

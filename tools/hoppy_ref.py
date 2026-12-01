@@ -75,7 +75,8 @@ TRANSFER_PORT = 47471
 MCAST = "239.255.72.80"
 MAX_FRAME = 1 << 20
 MAX_FILES = 10_000
-MAX_PEERS = 256  # spec §2 rule 7: peers listed at once, least recently heard dropped first
+MAX_PEERS = 256  # spec §2 rule 7: peers listed at once, least recently heard unprotected one dropped first
+MAX_PEERS_PER_IP = 4  # spec §2 rule 7: distinct ids listed per source IP (IPv4-mapped = IPv4)
 CHUNK = 256 * 1024
 # Callback (spec §6); same values as Rust/Kotlin.
 DIRECT_CONNECT_TIMEOUT = 3.0
@@ -1664,7 +1665,7 @@ def announcer(ident: Identity, port: int, out: Path | None = None, udp_port: int
                              args=(addr[0], m["port"], m["token"], ident, out, limiter)).start()
 
 
-def peers(wait: float, seeds: list[str]) -> dict:
+def peers(wait: float, seeds: list[str], protected: frozenset = frozenset()) -> dict:
     device = me()
     s = udp_socket(0)  # send-only node (spec §2 rule 6)
     s.settimeout(0.2)
@@ -1682,20 +1683,97 @@ def peers(wait: float, seeds: list[str]) -> dict:
             continue
         m = decode(data)
         if m and m["type"] in ("announce", "query") and m["port"]:
-            remember_peer(found, m["id"], {**m, "ip": addr[0]})
+            remember_peer(found, m["id"], {**m, "ip": addr[0]}, protected)
     return found
 
 
-def remember_peer(table: dict, peer_id: str, entry: dict) -> None:
-    """Spec §2 rule 7: at most MAX_PEERS; the dict order is the order heard, so a new id
-    evicts the peer heard least recently (this short-lived listing has no expiry)."""
+def ip_key(ip: str) -> str:
+    """Source IP for the per-IP cap: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is the IPv4 address."""
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return ip
+    mapped = getattr(a, "ipv4_mapped", None)
+    return str(mapped or a)
+
+
+def remember_peer(table: dict, peer_id: str, entry: dict, protected: frozenset = frozenset()) -> bool:
+    """Spec §2 rule 7 (this short-lived listing has no expiry); `entry["ip"]` is the source IP.
+    An unprotected id is ignored when MAX_PEERS_PER_IP other ids came from its IP (a listed id
+    heard again from the same IP is refreshed; loopback is exempt). At MAX_PEERS the dict order is the order heard:
+    a new id evicts the unprotected peer heard least recently; if only protected peers are
+    left, an unprotected id is ignored (a protected one replaces the oldest). True if recorded."""
+    ip = ip_key(entry["ip"])
+    old = table.get(peer_id)
+    loopback = ip.startswith("127.") or ip == "::1"  # this machine (tests, several nodes): exempt
+    if peer_id not in protected and not loopback and not (old and ip_key(old["ip"]) == ip):
+        if sum(1 for k, e in table.items() if k != peer_id and ip_key(e["ip"]) == ip) >= MAX_PEERS_PER_IP:
+            return False
+    if old is None:
+        while len(table) >= MAX_PEERS:
+            victim = next((k for k in table if k not in protected), None)
+            if victim is None:
+                if peer_id not in protected:
+                    return False
+                victim = next(iter(table))
+            del table[victim]
     table.pop(peer_id, None)
-    while len(table) >= MAX_PEERS:
-        del table[next(iter(table))]
     table[peer_id] = entry
+    return True
 
 
 # ---------------------------------------------------------------- selftest
+def selftest_peer_table() -> int:
+    """Spec §2 rule 7: total cap, per-IP cap (IPv4-mapped = IPv4), protected peers."""
+    bad = 0
+
+    def nth(i: int) -> dict:
+        return {"ip": f"10.0.{i // 250}.{1 + i % 250}"}
+
+    def fail(what: str) -> None:
+        nonlocal bad
+        bad += 1
+        print(f"FAIL peer table: {what}")
+
+    table: dict = {}
+    for i in range(MAX_PEERS + 3):  # 3 too many: p1, p2, p3 go
+        remember_peer(table, f"p{i}", nth(i))
+        if i == 5:
+            remember_peer(table, "p0", nth(0))  # heard again: now newer than p1…p5
+    if len(table) != MAX_PEERS or "p0" not in table or "p3" in table or "p4" not in table:
+        fail("cap")
+    table = {}
+    one = {"ip": "192.168.1.5"}
+    for i in range(MAX_PEERS_PER_IP):
+        remember_peer(table, f"a{i}", one)
+    if remember_peer(table, "extra", one) or remember_peer(table, "mapped", {"ip": "::ffff:192.168.1.5"}):
+        fail("per-IP cap")
+    if not remember_peer(table, "a0", {"ip": "::ffff:192.168.1.5"}) or list(table)[-1] != "a0":
+        fail("refresh of a listed id")
+    if not remember_peer(table, "known", one, frozenset({"known"})):
+        fail("protected id exempt from the per-IP cap")
+    lo = ["127.0.0.1"] * 8 + ["::1", "::ffff:127.0.0.1"]
+    if not all(remember_peer(table, f"lo{i}", {"ip": ip}) for i, ip in enumerate(lo)):
+        fail("loopback exempt from the per-IP cap")
+    table = {}
+    known = frozenset({"trusted"})
+    remember_peer(table, "trusted", {"ip": "192.168.1.2"}, known)
+    remember_peer(table, "stranger", {"ip": "192.168.1.3"}, known)
+    for i in range(300):
+        remember_peer(table, f"fake-{i}", nth(i), known)
+    if len(table) != MAX_PEERS or "trusted" not in table or "stranger" in table or "fake-299" not in table:
+        fail("protected peer through a flood")
+    everyone = frozenset(f"k{i}" for i in range(MAX_PEERS)) | {"k-new"}
+    table = {}
+    for i in range(MAX_PEERS):
+        remember_peer(table, f"k{i}", nth(i), everyone)
+    if remember_peer(table, "fake", {"ip": "10.9.9.9"}, everyone) or "fake" in table:
+        fail("all protected: unprotected newcomer ignored")
+    if not remember_peer(table, "k-new", {"ip": "10.9.9.9"}, everyone) or "k0" in table:
+        fail("all protected: protected newcomer replaces the oldest")
+    return bad
+
+
 def selftest() -> int:
     vectors = json.loads((ROOT / "docs" / "test-vectors.json").read_text())
     bad = 0
@@ -1717,14 +1795,7 @@ def selftest() -> int:
                     or len(worst.encode("utf-16-le")) // 2 > 255:
                 bad += 1
                 print(f"FAIL sanitize length for {unit!r}{ext!r}: {len(out.encode())} bytes")
-    table: dict = {}
-    for i in range(MAX_PEERS + 3):  # 3 too many: p1, p2, p3 go
-        remember_peer(table, f"p{i}", {})
-        if i == 5:
-            remember_peer(table, "p0", {})  # heard again: now newer than p1…p5
-    if len(table) != MAX_PEERS or "p0" not in table or "p3" in table or "p4" not in table:
-        bad += 1
-        print("FAIL peer table cap")
+    bad += selftest_peer_table()
     sizes = vectors["offer_sizes"]
     if sizes["max_bytes"] != MAX_OFFER_BYTES:
         bad += 1
@@ -2589,6 +2660,8 @@ def main() -> int:
     p = sub.add_parser("peers")
     p.add_argument("--wait", type=float, default=3)
     p.add_argument("--seed", action="append", default=[])
+    p.add_argument("--protect", action="append", default=[], metavar="ID",
+                   help="keep this device id listed through an id flood (spec §2 rule 7)")
     r = sub.add_parser("receive", parents=[common])
     r.add_argument("dir", type=Path)
     r.add_argument("--port", type=int, default=TRANSFER_PORT)
@@ -2630,7 +2703,7 @@ def main() -> int:
         vectors(a.v1)
         return 0
     if a.cmd == "peers":
-        for m in peers(a.wait, a.seed).values():
+        for m in peers(a.wait, a.seed, frozenset(a.protect)).values():
             crypto = "v1" if (lenient_crypto(m.get("crypto")) or 0) >= 1 else "v0"
             links = " links" if (lenient_links(m.get("links")) or 0) >= MIN_LINKS_VERSION else ""
             print(f"{m['name']:<24} {m['platform']:<8} {crypto} {m['ip']}:{m['port']}  {m['id']}{links}")

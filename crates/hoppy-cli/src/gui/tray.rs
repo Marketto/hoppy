@@ -720,6 +720,8 @@ pub(super) fn tray_mode(s: &'static Strings) -> Result<()> {
         DISCOVERY_PORT,
         true,
     )?);
+    // Known devices stay listed through an id flood (spec §2 rule 7).
+    discovery.set_protected(local.known_peers());
 
     let tray = Tray::new(TRAY_WINDOW, &fill(s.tip_ready, &[("name", &me.name)]))?;
     let notices = Arc::new(Mutex::new(VecDeque::new()));

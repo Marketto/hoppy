@@ -504,40 +504,125 @@ fn discovery_finds_peer_over_unicast_seed() {
     assert!(a.peers().is_empty());
 }
 
+fn announce(id: &str) -> Vec<u8> {
+    DiscoveryMessage::new(MessageKind::Announce, &device(id, "F"), 9).encode()
+}
+
+fn wait_listed(d: &Discovery, id: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if d.peers().iter().any(|p| p.device.id == id) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 /// Spec §2 rule 7: a flood of made-up ids lists at most `MAX_PEERS` devices, the most
-/// recently heard ones.
+/// recently heard ones. From loopback (exempt from the per-IP cap, which the unit tests of
+/// `discovery.rs` cover): several nodes on one machine all get listed.
 #[test]
 fn discovery_peer_flood_is_capped() {
+    use hoppy_core::discovery::{MAX_PEERS, MAX_PEERS_PER_IP};
     let a = loopback_discovery(device("node-a", "Alpha"), 1111, None);
     let flood = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let to = SocketAddr::from(([127, 0, 0, 1], a.local_port()));
-    let total = hoppy_core::discovery::MAX_PEERS + 44;
+    let total = MAX_PEERS + 44;
     for i in 0..total {
-        let m = DiscoveryMessage::new(MessageKind::Announce, &device(&format!("fake-{i}"), "F"), 9);
-        flood.send_to(&m.encode(), to).unwrap();
+        flood.send_to(&announce(&format!("fake-{i}")), to).unwrap();
         if i % 32 == 31 {
             thread::sleep(Duration::from_millis(5)); // stay under the socket buffer
         }
     }
-    let last = format!("fake-{}", total - 1);
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !a.peers().iter().any(|p| p.device.id == last) && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(
+        wait_listed(&a, &format!("fake-{}", total - 1)),
+        "newest listed"
+    );
     let peers = a.peers();
-    assert!(
-        peers.iter().any(|p| p.device.id == last),
-        "newest peer listed"
-    );
-    assert!(
-        peers.len() <= hoppy_core::discovery::MAX_PEERS,
-        "{}",
-        peers.len()
-    );
+    assert!(peers.len() <= MAX_PEERS, "{}", peers.len());
+    assert!(peers.len() > MAX_PEERS_PER_IP, "loopback is exempt");
     assert!(
         !peers.iter().any(|p| p.device.id == "fake-0"),
-        "oldest peer dropped"
+        "oldest dropped"
     );
+}
+
+/// Spec §2 rule 7: a 300-id flood from many IPs fills the table but never evicts a protected
+/// peer (`Discovery::set_protected`); an unprotected real peer is pushed out. Needs the
+/// whole 127/8 on loopback (Linux, Windows); skipped where 127.0.1.x cannot be bound (macOS).
+#[test]
+fn discovery_flood_from_many_ips_keeps_protected_peers() {
+    use hoppy_core::discovery::MAX_PEERS;
+    let Ok(probe) = std::net::UdpSocket::bind("127.0.1.1:0") else {
+        eprintln!("skipped: 127.0.1.1 is not a loopback address here");
+        return;
+    };
+    drop(probe);
+    let a = loopback_discovery(device("node-a", "Alpha"), 1111, None);
+    a.set_protected(Arc::new(|id: &str| id == "friend"));
+    let to = SocketAddr::from(([127, 0, 0, 1], a.local_port()));
+    let friend = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    friend.send_to(&announce("friend"), to).unwrap();
+    friend.send_to(&announce("stranger"), to).unwrap();
+    assert!(wait_listed(&a, "friend") && wait_listed(&a, "stranger"));
+    let sockets: Vec<std::net::UdpSocket> = (1..=75)
+        .map(|i| std::net::UdpSocket::bind(format!("127.0.1.{i}:0")).unwrap())
+        .collect();
+    let mut n = 0;
+    for round in 0..4 {
+        for s in &sockets {
+            s.send_to(&announce(&format!("fake-{round}-{n}")), to)
+                .unwrap();
+            n += 1;
+            if n % 32 == 0 {
+                thread::sleep(Duration::from_millis(5)); // stay under the socket buffer
+            }
+        }
+    }
+    assert_eq!(n, 300);
+    let last = format!("fake-3-{}", n - 1);
+    assert!(wait_listed(&a, &last), "newest listed");
+    let peers = a.peers();
+    assert_eq!(peers.len(), MAX_PEERS);
+    assert!(
+        peers.iter().any(|p| p.device.id == "friend"),
+        "protected peer kept"
+    );
+    assert!(
+        !peers.iter().any(|p| p.device.id == "stranger"),
+        "unprotected peer evicted"
+    );
+}
+
+/// The receivers' protection hook: ids in the trust store or with a link.
+#[test]
+fn known_peers_are_trusted_or_linked() {
+    let me = local("me", "Me").with_links(Links::new());
+    let known = me.known_peers();
+    assert!(!known("pinned") && !known("linked") && !known("other"));
+    me.trust
+        .pin(&PeerKey {
+            id: "pinned".into(),
+            name: "P".into(),
+            platform: "linux".into(),
+            fingerprint: "A".repeat(52),
+        })
+        .unwrap();
+    let link = Link::new(
+        "l1",
+        "linked",
+        "L",
+        [7; 32],
+        LinkDir::Both,
+        LinkAi::Ask,
+        true,
+    );
+    me.links().unwrap().table.insert(link).unwrap();
+    assert!(known("linked"), "links are checked every time");
+    // The trust ids are cached for KNOWN_IDS_REFRESH.
+    let fresh = me.known_peers();
+    assert!(fresh("pinned") && fresh("linked") && !fresh("other"));
 }
 
 /// Spec §2.1: a node that cannot use multicast (iOS without the entitlement) finds a

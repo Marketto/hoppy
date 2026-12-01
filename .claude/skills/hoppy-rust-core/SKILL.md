@@ -28,7 +28,9 @@ Design notes: `docs/architecture.md`. Wire rules: `docs/protocol.md`.
   `sweep: Sweep::{Off, LocalSubnets, Hosts}` = unicast sweep (spec §2.1; iOS, desktop
   send-only processes without seeds via `hoppy::sweep_for`); `set_transfer_port` switches
   receiving on/off at runtime (bye/announce). Nodes without multicast also unicast
-  query/announce/bye to known peers.
+  query/announce/bye to known peers. Peer table (spec §2 rule 7): `MAX_PEERS` total,
+  `MAX_PEERS_PER_IP` ids per source IP (loopback exempt); receivers call `set_protected(local.known_peers())`
+  (trust store + links) so known devices are never evicted by an id flood.
 - hoppy-cli `src/sendui/` (desktop send window, ADR 0011) and `src/theme.rs` are pure where
   possible (state machine, IPC parsing, theme rule) and tested on Linux; wry/tao only in
   `sendui/window.rs`.

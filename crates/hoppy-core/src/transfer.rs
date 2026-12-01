@@ -142,7 +142,34 @@ impl Local {
     pub fn fingerprint(&self) -> String {
         self.key.fingerprint()
     }
+
+    /// The [`Discovery::set_protected`] hook of a receiver: ids in the trust store or with a
+    /// link (spec §2 rule 7). The trust ids are re-read at most every [`KNOWN_IDS_REFRESH`].
+    pub fn known_peers(&self) -> crate::discovery::ProtectHook {
+        let (trust, links) = (self.trust.clone(), self.links.clone());
+        let cache: Mutex<Option<(Instant, std::collections::HashSet<String>)>> = Mutex::new(None);
+        Arc::new(move |id: &str| {
+            if links
+                .as_ref()
+                .is_some_and(|l| l.table.for_peer(id).is_some())
+            {
+                return true;
+            }
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= KNOWN_IDS_REFRESH);
+            if stale {
+                let ids = trust.snapshot().peers.into_keys().collect();
+                *cache = Some((Instant::now(), ids));
+            }
+            cache.as_ref().is_some_and(|(_, ids)| ids.contains(id))
+        })
+    }
 }
+
+/// How long [`Local::known_peers`] trusts its copy of the trust store's ids.
+pub const KNOWN_IDS_REFRESH: Duration = Duration::from_secs(5);
 
 /// Progress callbacks, shared by sender and receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]

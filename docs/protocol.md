@@ -34,7 +34,7 @@ encrypted, during the transition (§7.1).
 | Max sanitized file name (§4) | 200 UTF-8 bytes; extension kept when ≤ 20 bytes |
 | Announce interval | 5 s |
 | Peer expiry | 15 s without any message |
-| Max peers listed (§2 rule 7) | 256 (least recently heard dropped first) |
+| Max peers listed (§2 rule 7) | 256 (least recently heard unprotected peer dropped first); 4 distinct ids per source IP (loopback exempt) |
 | Direct connect timeout before callback (§6) | 3 s |
 | Callback window / re-send / connect timeout (§6) | 20 s / 2 s / 3 s |
 | Callback hello: whole-read deadline / max JSON frame (§6) | 3 s / 1 KiB (1 024 bytes) |
@@ -80,12 +80,25 @@ Rules:
    binds an ephemeral UDP port so unicast replies reach it, is never listed as a
    peer, and does not answer queries. It need not send `bye` (the Rust core does not:
    a desktop sender shares its `id` with the tray receiver, which a `bye` would remove).
-7. A node lists at most **256 peers**. When a datagram from an id that is not listed
-   arrives with the table full, expired peers are dropped first, then the peer heard least
-   recently, so a flood of made-up ids cannot grow memory. It **can** push out a real device:
-   more than 256 new ids within one 5 s announce interval evict it until its next datagram
-   (a LAN attacker sending that flood continuously hides every device; discovery is
-   unauthenticated, §7.7).
+7. A node lists at most **256 peers**, and at most **4 distinct ids per source IP**
+   (IPv4-mapped IPv6 `::ffff:a.b.c.d` is the same IP as `a.b.c.d`), so a flood of made-up
+   ids cannot grow memory and one host cannot fill the table:
+   - A datagram from an id that is not listed from that IP is ignored (not listed) while
+     4 other live (not expired) ids are listed from the same IP. Ids already listed from that
+     IP are refreshed as usual. Loopback sources (127/8, `::1`) are exempt: they are processes
+     on this machine (several nodes, tests), and hosts on the LAN cannot send from them.
+   - A node MAY mark ids as **protected**: the receivers mark devices in their trust store
+     (§7.5) or with a link (§8). Protected ids are exempt from the per-IP cap.
+   - When a datagram from a new id arrives with the table full, expired peers are dropped
+     first, then the **unprotected** peer heard least recently. A protected peer is never
+     evicted for an unprotected new id: if only protected peers are left, the new id is
+     ignored (a protected new id replaces the protected peer heard least recently).
+
+   What a flood can still do: a LAN attacker with more than 64 source addresses (or spoofed
+   ones) sending fresh ids continuously keeps the table full, so devices this node has
+   **never seen** (not trusted, no link) are hidden or pushed out again; protection is judged
+   by id, which is not authenticated (§7.7), so a forged datagram with a protected id is
+   listed like the real device (the session then fails, §7). Known devices stay listed.
 
 ### 2.1 Unicast sweep (nodes without multicast)
 

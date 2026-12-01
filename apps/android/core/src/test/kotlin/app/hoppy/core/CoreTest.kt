@@ -78,17 +78,91 @@ class CoreTest {
         assertEquals("invalid_offer", LinkRules.check(Offer(me, listOf(huge, huge)), encrypted = false))
     }
 
+    /** Table values are the source IPs here. */
+    private fun remember(map: HashMap<String, Pair<String, Long>>, id: String, ip: String, now: Long, protected: Set<String> = emptySet()) =
+        DiscoveryNode.remember(map, id, ip, now, { it }, { it in protected })
+
+    private fun nthIp(i: Int) = "10.0.${i / 250}.${1 + i % 250}"
+
     /** Spec §2 rule 7: at most MAX_PEERS; a new id evicts the least recently heard peer. */
     @Test
     fun peerTableIsCapped() {
         val map = HashMap<String, Pair<String, Long>>()
-        for (i in 0 until DiscoveryNode.MAX_PEERS) assertNull(DiscoveryNode.remember(map, "p$i", "x", i.toLong()))
-        assertEquals("x" to 0L, DiscoveryNode.remember(map, "p0", "x", 1000)) // refreshed: p1 is now the oldest
-        assertNull(DiscoveryNode.remember(map, "new", "x", 1001))
+        for (i in 0 until DiscoveryNode.MAX_PEERS) assertNull(remember(map, "p$i", nthIp(i), i.toLong()))
+        assertEquals(nthIp(0) to 0L, remember(map, "p0", nthIp(0), 1000)) // refreshed: p1 is now the oldest
+        assertNull(remember(map, "new", "10.9.9.9", 1001))
         assertEquals(DiscoveryNode.MAX_PEERS, map.size)
         assertTrue("p0" in map && "new" in map && "p1" !in map)
-        DiscoveryNode.remember(map, "late", "x", 500 + DiscoveryNode.PEER_TTL_MS + 1) // all but p0 and new expired
+        remember(map, "late", "10.9.9.8", 500 + DiscoveryNode.PEER_TTL_MS + 1) // all but p0 and new expired
         assertEquals(setOf("p0", "new", "late"), map.keys)
+    }
+
+    /** Spec §2 rule 7: at most MAX_PEERS_PER_IP live ids per source IP; refresh still works. */
+    @Test
+    fun peerTableCapsIdsPerIp() {
+        val map = HashMap<String, Pair<String, Long>>()
+        for (i in 0 until DiscoveryNode.MAX_PEERS_PER_IP) remember(map, "a$i", "192.168.1.5", 0)
+        remember(map, "a-extra", "192.168.1.5", 0)
+        assertFalse("a-extra" in map)
+        remember(map, "a0", "192.168.1.5", 1000)
+        assertEquals(1000L, map["a0"]!!.second, "refresh of a listed id")
+        remember(map, "b0", "192.168.1.6", 0)
+        remember(map, "known", "192.168.1.5", 0, protected = setOf("known"))
+        assertTrue("b0" in map && "known" in map)
+        for (i in 0 until 2 * DiscoveryNode.MAX_PEERS_PER_IP) remember(map, "lo$i", "127.0.0.1", 0)
+        remember(map, "lo-v6", DiscoveryNode.ipKey(InetAddress.getByName("::1")), 0)
+        assertTrue((0 until 2 * DiscoveryNode.MAX_PEERS_PER_IP).all { "lo$it" in map } && "lo-v6" in map, "loopback is exempt")
+        map.keys.removeIf { it.startsWith("lo") }
+        remember(map, "a-late", "192.168.1.5", DiscoveryNode.PEER_TTL_MS + 1)
+        assertTrue("a-late" in map, "expired ids free their slot")
+    }
+
+    /** IPv4-mapped IPv6 counts as the IPv4 address for the per-IP cap. */
+    @Test
+    fun ipKeyFoldsIpv4Mapped() {
+        val mapped = ByteArray(16).also { it[10] = 0xff.toByte(); it[11] = 0xff.toByte(); it[12] = 192.toByte(); it[13] = 168.toByte(); it[14] = 1; it[15] = 5 }
+        val v6 = java.net.Inet6Address.getByAddress(null, mapped, -1)
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(v6))
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(InetAddress.getByName("::ffff:192.168.1.5")))
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(InetAddress.getByName("192.168.1.5")))
+        assertEquals("fd00:0:0:0:0:0:0:1", DiscoveryNode.ipKey(InetAddress.getByName("fd00::1")))
+    }
+
+    /** Spec §2 rule 7: a 300-id flood from many IPs never evicts a protected peer. */
+    @Test
+    fun peerTableKeepsProtectedPeers() {
+        val map = HashMap<String, Pair<String, Long>>()
+        val known = setOf("trusted")
+        remember(map, "trusted", "192.168.1.2", 0, known)
+        remember(map, "stranger", "192.168.1.3", 0, known)
+        for (i in 0 until 300) remember(map, "fake-$i", nthIp(i), 1L + i, known)
+        assertEquals(DiscoveryNode.MAX_PEERS, map.size)
+        assertTrue("trusted" in map && "stranger" !in map && "fake-299" in map)
+        // All protected: an unprotected newcomer is ignored, a protected one replaces the oldest.
+        val full = HashMap<String, Pair<String, Long>>()
+        val all = (0 until DiscoveryNode.MAX_PEERS).map { "k$it" }.toSet() + "k-new"
+        for (i in 0 until DiscoveryNode.MAX_PEERS) remember(full, "k$i", nthIp(i), i.toLong(), all)
+        remember(full, "fake", "10.9.9.9", 999, all)
+        assertFalse("fake" in full)
+        remember(full, "k-new", "10.9.9.9", 999, all)
+        assertTrue("k-new" in full && "k0" !in full)
+    }
+
+    /** The receiver's protection predicate: trusted or linked ids; trust ids cached 5 s. */
+    @Test
+    fun knownPeersAreTrustedOrLinked() {
+        val trust = Trust.inMemory()
+        val links = Links()
+        var now = 0L
+        val known = KnownPeers({ trust }, links) { now }
+        assertFalse(known("pinned"))
+        trust.pin(PeerKey("pinned", "P", "linux", "A".repeat(52)))
+        assertFalse(known("pinned"), "cached")
+        now += KnownPeers.REFRESH_MS
+        assertTrue(known("pinned"))
+        assertFalse(known("other"))
+        assertTrue(links.add(Link("l1", "linked", "L", "B".repeat(52), LinkDir.BOTH, LinkAi.ASK, true, 0)))
+        assertTrue(known("linked"), "links are checked every time")
     }
 
     @Test
