@@ -163,6 +163,7 @@ pub(super) fn send_mode(s: &'static Strings, files: Vec<PathBuf>) -> Result<()> 
                 return Ok(());
             }
             let discovery = Arc::new(start_discovery(&local.device, 0, &[])?);
+            discovery.set_protected(local.known_peers());
             send_native(s, files, total, &identity, &local, &discovery)
         }
     }
@@ -267,7 +268,10 @@ pub(super) fn send_window(
                         }
                         // The first search (after the legal screen, if any).
                         None => match start_discovery(&local.device, 0, &[]) {
-                            Ok(d) => Arc::clone(discovery.insert(Arc::new(d))),
+                            Ok(d) => {
+                                d.set_protected(local.known_peers());
+                                Arc::clone(discovery.insert(Arc::new(d)))
+                            }
                             Err(e) => {
                                 failed = Some(e);
                                 ctl.exit();

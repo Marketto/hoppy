@@ -506,6 +506,7 @@ impl Node {
             }
             Err(e) => return Err(format!("discovery: {e}")),
         };
+        discovery.set_protected(local.known_peers());
         let shared = Arc::new(Shared {
             events: Emitter(Mutex::new(Some((callback, ctx)))),
             asking: Mutex::new(Asking::default()),

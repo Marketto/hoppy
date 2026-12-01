@@ -694,6 +694,7 @@ fn cmd_send(
         Some(Some(addr)) => Peer::at(addr),
         other => {
             let d = discovery.insert(start_discovery(&local.device, 0, seeds)?);
+            d.set_protected(local.known_peers());
             let wanted = match other {
                 Some(None) => to.clone(),
                 _ => None,
