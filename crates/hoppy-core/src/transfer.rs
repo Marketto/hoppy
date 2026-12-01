@@ -1970,7 +1970,8 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<Option<bool>> {
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
         Some(libc::EEXIST) => Ok(Some(false)),
-        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => Ok(None),
+        // EPERM: a sandbox (e.g. an older seccomp profile) that blocks the syscall.
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EPERM) => Ok(None),
         _ => Err(e),
     }
 }

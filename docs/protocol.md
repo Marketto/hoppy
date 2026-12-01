@@ -98,7 +98,9 @@ Rules:
    ones) sending fresh ids continuously keeps the table full, so devices this node has
    **never seen** (not trusted, no link) are hidden or pushed out again; protection is judged
    by id, which is not authenticated (§7.7), so a forged datagram with a protected id is
-   listed like the real device (the session then fails, §7). Known devices stay listed.
+   listed like the real device (the session then fails, §7). Known devices stay listed. With a
+   spoofed source IP, 4 forged ids every 15 s from a new device's own address also keep that
+   one device unlisted until it is trusted or linked.
 
 ### 2.1 Unicast sweep (nodes without multicast)
 
