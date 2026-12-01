@@ -62,7 +62,7 @@ python3 tools/dev.py interop   # if bytes on the wire could change
 `Local::with_links`; `LinkTable::watch(&discovery)` ends links on bye / 60 s silence; senders use
 `transfer::{open_link, close_link, send_files_on_link, send_message}`, receivers answer through
 `ReceiveHandler::{link_request, message_request, message_received, link_opened}`). The desktop
-receiver exposes them locally through `crates/hoppy-cli/src/control.rs` (control channel, used
+receiver exposes them locally through `crates/hoppy-cli/src/control/` (control channel, used
 by `hoppy link|msg` and `hoppy mcp` in `crates/hoppy-cli/src/mcp.rs`; how-to:
 `docs/platforms/desktop-links-mcp.md`). `crypto.rs` (keys, Noise XX via snow, framing), `session.rs` (handshake, SAS, version choice), `trust.rs`
 (TOFU store: New/Known/Verified/KeyChanged; `mark_verified` = «Coincide», local only). UIs use `Local`

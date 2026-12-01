@@ -1,7 +1,10 @@
 # Desktop: links, messages and the MCP server (CLI + AI)
 
 Design: [ADR 0012](../decisions/0012-links-and-ai-messages.md). Wire format: `docs/protocol.md` §8.
-Code: `crates/hoppy-cli/src/control.rs` (local control channel), `crates/hoppy-cli/src/mcp.rs`
+Code: `crates/hoppy-cli/src/control/` (local control channel: `mod.rs` public API,
+`ControlState`, `start_for`; `server.rs` listener, token/HMAC handshake, `control.json`, limits;
+`client.rs` `Client`; `commands.rs` request handlers; `ai_rules.rs` AI rules and "don't ask
+again" allowances; `prompt_ui.rs` the `hoppy receive` console questions), `crates/hoppy-cli/src/mcp.rs`
 (`hoppy mcp`), `crates/hoppy-cli/src/claude_setup.rs` (registration with Claude Code).
 
 Links and messages live in the **running receiver**: the tray app (`hoppyw`) or
@@ -38,7 +41,7 @@ a command asks for are themed questions with the safe answer first. Details:
   not a security boundary (an AI with a shell can run `hoppy` itself); `"tray"` is refused
   on the socket.
 - Commands: `status`, `devices`, `links`, `link_open`, `link_close`, `send_files`,
-  `send_message`, `inbox` (see the module docs of `control.rs` for the fields).
+  `send_message`, `inbox` (see the module docs of `control/mod.rs` for the fields).
   `link_open {device, files, messages, ai}`: `files` and `messages` are each
   `send|recv|both|none` from this computer (spec §8.6; `dir` is an older name for `files`),
   default `both`/`both`/`ask`; a link that allows nothing is refused, and so is a combination
@@ -171,7 +174,7 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 
 ## Tests
 
-- `crates/hoppy-cli/src/control.rs` tests: token, oversize, stale file / dead pid, server
+- `crates/hoppy-cli/src/control/` tests (next to the code they cover): token, oversize, stale file / dead pid, server
   proof (RFC 4231 HMAC vectors, a fake listener gets nothing), 5 s first-request deadline,
   `tray` refused, `ai: off` / new-device rules, trusted-name resolution, AI files on an `ask`
   link, "until Hoppy closes" bound to the key and options, console answers; AI files outside

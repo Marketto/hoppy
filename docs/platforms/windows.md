@@ -357,7 +357,7 @@ Developer notes for `crates/hoppy-cli` and `apps/windows/` (the agent skill
   [--restart-explorer]`, `log [--lines N]`, `firewall [--fix|--remove]` (these three run
   before `config::load_or_create`; for `firewall` the elevated copy may be another user). The CLI itself never plays sound. Kept intact for scripts, tests, Linux/macOS, and as a
   fallback (`send --pause` when `hoppyw.exe` is missing).
-- `crates/hoppy-cli/src/control.rs` — local control channel of the running receiver (ADR 0012
+- `crates/hoppy-cli/src/control/` — local control channel of the running receiver (ADR 0012
   §4): `127.0.0.1:0` + `control.json` (port, token, pid; 0600 / user-only folder) next to
   `device.json`; JSON lines; `start_for(discovery, local_with_links, Arc<dyn ControlUi>)` returns
   the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` with

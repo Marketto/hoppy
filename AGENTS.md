@@ -19,7 +19,7 @@ Match the request to a row, load the skill, follow it. One request may hit sever
 | Desktop CLI, Windows "Send to", installer, the desktop send window (all desktops) | `.claude/skills/hoppy-windows/SKILL.md` | `crates/hoppy-cli/src/`, `crates/hoppy-cli/src/sendui/`, `apps/windows/` | `python3 tools/dev.py check` (+ `python3 tools/sendui_audit.py`) |
 | Ubuntu/Linux desktop (tray, notifications, right-click entries, .deb) | `.claude/skills/hoppy-linux/SKILL.md` | `crates/hoppy-cli/src/linux/`, `crates/hoppy-cli/src/gui/`, `apps/linux/` | `python3 tools/dev.py check` (+ `cargo deb -p hoppy`) |
 | Mac desktop (menu-bar app, Finder service, login item, Hoppy.app/.dmg, signing) | `.claude/skills/hoppy-macos/SKILL.md` | `crates/hoppy-cli/src/macos/`, `crates/hoppy-cli/src/gui/`, `apps/macos/` | `python3 tools/dev.py check` + CI job `macOS · tests + universal Hoppy.app` (annotations) |
-| Links, messages, channels, control channel, MCP (all desktops) | `docs/platforms/desktop-links-mcp.md` | `crates/hoppy-cli/src/control.rs`, `crates/hoppy-cli/src/mcp.rs`, `crates/hoppy-cli/src/claude_setup.rs`, `crates/hoppy-core/src/links.rs` | `python3 tools/dev.py check` + `python3 tools/dev.py interop` |
+| Links, messages, channels, control channel, MCP (all desktops) | `docs/platforms/desktop-links-mcp.md` | `crates/hoppy-cli/src/control/`, `crates/hoppy-cli/src/mcp.rs`, `crates/hoppy-cli/src/claude_setup.rs`, `crates/hoppy-core/src/links.rs` | `python3 tools/dev.py check` + `python3 tools/dev.py interop` |
 | Android app (UI, service, share target, storage) | `.claude/skills/hoppy-android/SKILL.md` | `apps/android/` | `python3 tools/dev.py android-test` (+ CI build) |
 | iPhone/iPad app (SwiftUI, Share extension, Rust FFI, unicast sweep, unsigned .ipa / Sideloadly) | `.claude/skills/hoppy-ios/SKILL.md` | `apps/ios/`, `crates/hoppy-ffi/` | `python3 tools/dev.py check` + CI job `iOS · Rust core + unsigned Hoppy.app + simulator tests` (annotations) |
 | Themes, theme picker, animations, mascots, music, fonts, app icon | `.claude/skills/hoppy-themes/SKILL.md` | `apps/android/app/src/main/java/app/hoppy/ui/theme/`, `tools/gen_mascots.py`, `tools/gen_music.py`, `tools/fonts.py`, `docs/design/themes.md` | `python3 tools/dev.py mascots` / `music` (+ CI build) |
@@ -40,7 +40,7 @@ touches bytes on the wire or files written to disk.
 crates/hoppy-core/     Rust library: protocol.rs, discovery.rs, transfer.rs, sanitize.rs, crypto.rs/session.rs (v1 Noise), trust.rs (TOFU),
                        guard.rs (receiver limits: aborted handshakes, open connections), links.rs (§8 links + inbox)
 crates/hoppy-cli/      `hoppy` CLI (send / receive / peers / install) + `hoppyw` tray/Send GUI (Windows + Linux + macOS; themed send window in src/sendui/, ADR 0011)
-                       + links/messages control channel (src/control.rs; `hoppy link|msg`) and the MCP server `hoppy mcp` (src/mcp.rs, src/claude_setup.rs; ADR 0012)
+                       + links/messages control channel (src/control/; `hoppy link|msg`) and the MCP server `hoppy mcp` (src/mcp.rs, src/claude_setup.rs; ADR 0012)
 crates/hoppy-ffi/      C ABI over hoppy-core (staticlib → HoppyFFI.xcframework) for the iOS app
 apps/android/core/     Pure-JVM Kotlin: same protocol for Android (unit + interop tested)
 apps/android/app/      Android UI shell: share target, receive service, themes

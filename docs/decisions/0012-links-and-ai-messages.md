@@ -52,7 +52,7 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
    without the capability.
 
 ### Desktop implementation notes (points 4–5)
-- `crates/hoppy-cli/src/control.rs`: `control.json` also carries `pid`; each request names who
+- `crates/hoppy-cli/src/control/`: `control.json` also carries `pid`; each request names who
   asked (`requested_by`: `cli`, `ai`; `tray` only in-process, refused on the socket). A
   `link_open` through the channel always asks the local user first, whoever asked, showing the
   trust state (unless the user ticked "don't ask again until Hoppy closes" for that device's
@@ -82,7 +82,7 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   `MessageAnswer::AcceptUntilExit`), and its `ask` link becomes `auto`. It never covers link
   openings from other devices or files, `off` links stay `off`, a KeyChanged or other key
   never matches, and forgetting the device (or "Ask again" in the tray's active-links window,
-  Android's links card *Close*) asks again. AI side (`control.rs`, `Consent::YesUntilExit`):
+  Android's links card *Close*) asks again. AI side (`control/`, `Consent::YesUntilExit`):
   `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
   with the same options (never for a never-seen device). The "open a link" page keeps `ask`
   as the default and labels `auto` "no confirmation".

@@ -39,7 +39,7 @@
 //! - Links and messages (spec §8, ADR 0012), in memory only (they end when the tray quits;
 //!   on Quit each peer gets a best-effort `close`): the tray announces `"links":2`, asks
 //!   about link requests and messages with the themed pages (`GuiReceiver`), runs the local
-//!   control channel for `hoppy link|msg` and `hoppy mcp` (`control.rs`, `GuiControlUi`:
+//!   control channel for `hoppy link|msg` and `hoppy mcp` (`control/`, `GuiControlUi`:
 //!   every link asked by an AI or a command is confirmed here first), and offers "Link to a
 //!   device…", "Active links (N)…", "Messages (N)…" and "Connect to Claude Code…"
 //!   (`claude_setup.rs`) in its menu; the tooltip counts the open links.
