@@ -11,6 +11,7 @@ import app.hoppy.audio.Music
 import app.hoppy.core.CallbackRequest
 import app.hoppy.core.DeviceInfo
 import app.hoppy.core.DiscoveryNode
+import app.hoppy.core.KnownPeers
 import app.hoppy.core.Peer
 import app.hoppy.legal.Legal
 import app.hoppy.legal.LegalVersion
@@ -272,6 +273,9 @@ object Node {
             it.transferPort = receivePort
             it.callbackHandler = callbackHandler
             it.links = Security.links // advertises `links`, keeps links alive / ends them (§8.4)
+            // Trusted or linked devices stay listed through an id flood (spec §2 rule 7); the
+            // trust store is opened lazily, on the discovery thread.
+            it.isProtected = KnownPeers({ Security.trust(app) }, Security.links)
             it.addListener(forward)
             it.start()
         }

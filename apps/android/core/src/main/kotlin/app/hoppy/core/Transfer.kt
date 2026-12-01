@@ -15,6 +15,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 
 /** Something to send: Android wraps content URIs, tests wrap files. */
@@ -196,14 +199,19 @@ object TransferClient {
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
         link: Link? = null,
+        channel: String? = null,
     ): SendOutcome {
         require(sources.isNotEmpty()) { "nothing to send" }
+        requireChannel(channel)
+        val entries = sources.map { FileEntry(it.name, it.size) }
         if (link == null) {
-            return exchange(peer, local, Offer(local.device, sources.map { FileEntry(it.name, it.size) }), sources, node, listener)
+            // A channel (spec §8.5) needs a peer with `links ≥ 1` and an encrypted session.
+            if (channel != null) requireLinks(peer, local)
+            return exchange(peer, local, Offer(local.device, entries, channel = channel), sources, node, listener)
         }
         // On a link (spec §8.3 `use`): the receiver accepts without asking.
         requireLinks(peer, local)
-        val offer = Offer(local.device, sources.map { FileEntry(it.name, it.size) }, LinkField(LinkOp.USE, link.id))
+        val offer = Offer(local.device, entries, LinkField(LinkOp.USE, link.id), channel = channel)
         return onLink(local, link) { exchange(peer, local, offer, sources, node, listener, pinnedTo(link)) }
     }
 
@@ -221,11 +229,14 @@ object TransferClient {
     }
 
     /**
-     * Opens a link with [peer] (spec §8.2 `open`): [dir] and [ai] from this device's view
-     * (= the opener's view on the wire). The peer's user is asked. On [SendOutcome.Delivered]
-     * the link is in `local.links`; `Declined("busy")` without sending if this device already
-     * holds 8 links with others. [LinksUnsupportedException] if the peer did not advertise
-     * `links` and `crypto`. Blocking, like [sendToPeer].
+     * Opens a link with [peer] (spec §8.2 `open`): [dir] (files), [ai] and [msg] (messages,
+     * spec §8.6; null = same as [dir]) from this device's view (= the opener's view on the
+     * wire). The peer's user is asked. On [SendOutcome.Delivered] the link is in
+     * `local.links`; `Declined("busy")` without sending if this device already holds 8 links
+     * with others. [LinksUnsupportedException] if the peer did not advertise `links` and
+     * `crypto`, or if it advertised only `links:1` and the combination needs §8.6 (see
+     * [openField]); [IllegalArgumentException] for a link that allows nothing. Blocking,
+     * like [sendToPeer].
      */
     fun openLink(
         peer: Peer,
@@ -234,12 +245,14 @@ object TransferClient {
         ai: LinkAi,
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
+        msg: LinkDir? = null,
     ): SendOutcome {
         val links = requireLinks(peer, local)
-        if (!links.canAdd(peer.device.id)) return SendOutcome.Declined("busy")
         val id = LinkRules.newId()
+        val field = openField(peer, id, dir, ai, msg)
+        if (!links.canAdd(peer.device.id)) return SendOutcome.Declined("busy")
         var key: PeerKey? = null
-        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.OPEN, id, dir, ai))
+        val offer = Offer(local.device, emptyList(), field)
         val outcome = exchange(peer, local, offer, emptyList(), node, listener) { info -> key = info.peer }
         if (outcome == SendOutcome.Delivered) {
             val k = key ?: throw ProtocolException("no session key")
@@ -247,9 +260,38 @@ object TransferClient {
             // (another `open` filled the table meanwhile), the peer holds a link we do not:
             // it ends there by the idle rule or at our next `link_unknown`, and is harmless
             // meanwhile (only this device could use it).
-            if (!links.add(links.newLink(k, dir, ai, openedHere = true, id = id))) return SendOutcome.Declined("busy")
+            // Toward links:1 with messages off, the field says ai off and no messages (as Rust).
+            val downgraded = field.msg == null && msg != null && msg != dir
+            val record = links.newLink(
+                k, field.dir!!, field.ai!!, openedHere = true, id = id,
+                msgMine = if (downgraded) LinkDir.NONE else field.msgDir!!,
+            )
+            if (!links.add(record)) return SendOutcome.Declined("busy")
         }
         return outcome
+    }
+
+    /**
+     * The `open` field for [peer] (spec §8.6). Toward `links ≥ 2`: `dir` plus `msg` when it
+     * differs. Toward `links:1` only a single `dir` is expressible: [msg] must equal [dir], or
+     * messages must be off ([msg] `none` or [ai] `off`: sent as `ai:"off"` with [dir]);
+     * `dir:"none"` or other split directions throw [LinksUnsupportedException]. A link
+     * allowing nothing: [IllegalArgumentException].
+     */
+    fun openField(peer: Peer, id: String, dir: LinkDir, ai: LinkAi, msg: LinkDir?): LinkField {
+        val split = msg != null && msg != dir
+        val wireMsg = if (split || dir == LinkDir.NONE) msg else null
+        LinkRules.openProblem(dir, ai, wireMsg)?.let { throw IllegalArgumentException("invalid link: $it") }
+        if ((peer.links ?: 0) >= LinkRules.LINKS_SPLIT_MIN) return LinkField(LinkOp.OPEN, id, dir, ai, wireMsg)
+        if (dir == LinkDir.NONE || (split && ai != LinkAi.OFF && msg != LinkDir.NONE)) {
+            throw LinksUnsupportedException(
+                peer.device.name,
+                "${peer.device.name} cannot take separate directions for files and messages (needs a newer Hoppy)",
+            )
+        }
+        // links:1: files and messages share `dir`; messages off (`msg` none or ai off) become
+        // ai off with the files direction, like Rust `link_open_field`.
+        return LinkField(LinkOp.OPEN, id, dir, if (split) LinkAi.OFF else ai)
     }
 
     /**
@@ -265,7 +307,8 @@ object TransferClient {
 
     /**
      * Sends a text message (spec §8.2 `message`): on [link] if given (delivered per its `ai`),
-     * else without one (the peer's user is asked). Blocking.
+     * else without one (the peer's user is asked). [channel] (spec §8.5): the receiver files it
+     * under that channel; null = default. Blocking.
      */
     fun sendMessage(
         peer: Peer,
@@ -274,13 +317,22 @@ object TransferClient {
         node: DiscoveryNode?,
         listener: SendListener = SendListener.NONE,
         link: Link? = null,
+        channel: String? = null,
     ): SendOutcome {
         requireLinks(peer, local)
+        requireChannel(channel)
         val bytes = message.text.toByteArray(Charsets.UTF_8).size
         require(bytes in 1..LinkRules.MAX_TEXT_BYTES) { "message text must be 1–${LinkRules.MAX_TEXT_BYTES} bytes" }
-        if (link == null) return exchange(peer, local, Offer(local.device, emptyList(), message = message), emptyList(), node, listener)
-        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.USE, link.id), message)
+        if (link == null) {
+            val offer = Offer(local.device, emptyList(), message = message, channel = channel)
+            return exchange(peer, local, offer, emptyList(), node, listener)
+        }
+        val offer = Offer(local.device, emptyList(), LinkField(LinkOp.USE, link.id), message, channel)
         return onLink(local, link) { exchange(peer, local, offer, emptyList(), node, listener, pinnedTo(link)) }
+    }
+
+    private fun requireChannel(channel: String?) {
+        require(channel == null || LinkRules.isValidChannel(channel)) { "channel must be 1–64 of A–Z a–z 0–9 . _ -" }
     }
 
     private fun requireLinks(peer: Peer, local: Local): Links {
@@ -517,8 +569,8 @@ object TransferClient {
         listener: SendListener,
     ): SendOutcome {
         // Links and messages exist only inside encrypted sessions (spec §8).
-        if (secure == null && (offer.link != null || offer.message != null)) {
-            throw UnencryptedException("links and messages need an encrypted session")
+        if (secure == null && (offer.link != null || offer.message != null || offer.channel != null)) {
+            throw UnencryptedException("links, messages and channels need an encrypted session")
         }
         val total = offer.totalSize
         socket.tcpNoDelay = true
@@ -645,12 +697,14 @@ interface PendingFile {
     fun abort()
 }
 
-/** Writes `name.hoppy-part` then renames, like the Rust core. */
+/** Writes `name.hoppy-part` then publishes it without ever overwriting, like the Rust core. */
 class DirectorySink(private val dir: File) : FileSink {
     override fun create(name: String, size: Long): PendingFile {
         dir.mkdirs()
-        val part = FileNames.uniqueFile(dir, "$name.hoppy-part")
-        if (!part.createNewFile()) throw IOException("cannot create $part")
+        // Exclusive create: two parallel receives of the same name never share a part file.
+        val part = FileNames.candidates(dir, "$name.hoppy-part").first { f ->
+            if (f.createNewFile()) true else if (f.exists()) false else throw IOException("cannot create $f")
+        }
         val stream = FileOutputStream(part)
         return object : PendingFile {
             var closed = false
@@ -660,14 +714,59 @@ class DirectorySink(private val dir: File) : FileSink {
                 stream.fd.sync()
                 output.close()
                 closed = true
-                val target = FileNames.uniqueFile(dir, name)
-                if (!part.renameTo(target)) throw IOException("cannot rename $part")
-                return target.path
+                return publish(part, dir, name).path
             }
             override fun abort() {
                 if (!closed) runCatching { output.close() }
                 closed = true
                 part.delete()
+            }
+        }
+    }
+
+    companion object {
+        private val publishLock = Any()
+
+        /**
+         * Moves [part] to the first free `name`, `name (1)`, … in [dir], never replacing a file.
+         * "exists? then rename" races: two receives of the same name pick the same target and
+         * the second rename replaces the first file. A hard link fails if the name is taken,
+         * so each receive gets its own; then the part name is removed (retried once). Filesystems without
+         * hard links fall back to check + move (no REPLACE_EXISTING) under a process-wide lock.
+         * Same rule as Rust `publish_no_replace`.
+         */
+        fun publish(part: File, dir: File, name: String): File {
+            for (target in FileNames.candidates(dir, name)) {
+                try {
+                    Files.createLink(target.toPath(), part.toPath())
+                    removePart(part) // both names hold the data; a leftover part is only clutter
+                    return target
+                } catch (e: FileAlreadyExistsException) {
+                    continue
+                } catch (e: UnsupportedOperationException) {
+                    if (publishLocked(part, target)) return target
+                } catch (e: IOException) {
+                    if (publishLocked(part, target)) return target
+                }
+            }
+            error("candidates is endless")
+        }
+
+        /** Removes the part name after a hard-link publish, retried once (a scanner may hold it). */
+        internal fun removePart(part: File): Boolean {
+            if (part.delete() || !part.exists()) return true
+            Thread.sleep(200)
+            return part.delete() || !part.exists()
+        }
+
+        /** Fallback of [publish]: false = [target] is taken (even a dangling link), try the next. */
+        internal fun publishLocked(part: File, target: File): Boolean = synchronized(publishLock) {
+            if (Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+            try {
+                Files.move(part.toPath(), target.toPath()) // no REPLACE_EXISTING
+                true
+            } catch (e: FileAlreadyExistsException) {
+                false // another process took it in between
             }
         }
     }
@@ -700,10 +799,11 @@ interface ReceiveHandler {
 
     /**
      * A link request (spec §8.3 `open`): blocking, must ask the user (never automatic),
-     * showing the device, `session.trust` and [dir] **from this device's view**
-     * ([LinkDir.RECV] = "only receive from it") and [ai]. Default: decline.
+     * showing the device, `session.trust`, the files direction [dir] and the messages direction
+     * [msg] (spec §8.6) **from this device's view** ([LinkDir.RECV] = "only receive from it")
+     * and [ai]. Default: decline.
      */
-    fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean = false
+    fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean = false
 
     /**
      * A message to confirm (spec §8.3): sent without a link ([link] null), or on a link whose
@@ -720,16 +820,61 @@ interface ReceiveHandler {
     fun onMessage(from: InetAddress, message: InboxMessage) {}
 }
 
+/**
+ * Counts the connections a receiver is serving: over [MAX_CONNECTIONS] in total or
+ * [MAX_CONNECTIONS_PER_IP] from one source IP, a new connection is closed at once, unread, so
+ * a flood of idle connections cannot pin one thread each. Same rule as Rust `guard::ConnectionLimit`.
+ */
+class ConnectionLimit {
+    private var total = 0
+    private val perIp = HashMap<String, Int>()
+
+    /** A slot for a connection from [ip] (close it to free the slot), or null if a cap is reached. */
+    @Synchronized
+    fun tryAcquire(ip: InetAddress): AutoCloseable? {
+        val key = ip.hostAddress?.substringBefore('%') ?: "?"
+        val fromIp = perIp[key] ?: 0
+        if (total >= MAX_CONNECTIONS || fromIp >= MAX_CONNECTIONS_PER_IP) return null
+        total++
+        perIp[key] = fromIp + 1
+        var open = true
+        return AutoCloseable {
+            synchronized(this) {
+                if (open) {
+                    open = false
+                    total--
+                    val n = (perIp[key] ?: 1) - 1
+                    if (n <= 0) perIp.remove(key) else perIp[key] = n
+                }
+            }
+        }
+    }
+
+    /** Connections being served now. */
+    @Synchronized
+    fun open(): Int = total
+
+    companion object {
+        const val MAX_CONNECTIONS = 32
+        const val MAX_CONNECTIONS_PER_IP = 8
+    }
+}
+
 object TransferServer {
     private const val IO_TIMEOUT_MS = TransferClient.IO_TIMEOUT_MS
-    /** Receiver: messages 1 and 3 and the first encrypted frame within this (spec §7.2). */
+    /**
+     * Receiver: from the accepted connection, the hello and then the first v0 Offer, or v1
+     * messages 1 and 3 and the first encrypted frame, within this (spec §3, §7.2).
+     */
     const val HANDSHAKE_DEADLINE_MS = 10_000L
 
     /** Handles one connection (v0 or v1, chosen by the hello byte) to completion. Never throws. */
     fun handle(socket: Socket, sink: FileSink, handler: ReceiveHandler, local: Local) {
         socket.use { s ->
             try {
-                val timing = Timing(IO_TIMEOUT_MS, null)
+                // One deadline for the hello and the first frames (spec §3, §7.2): a peer
+                // trickling a byte every 29 s cannot hold one of the capped connection slots.
+                val timing = Timing(IO_TIMEOUT_MS, HandshakeGuard.nowMs() + HANDSHAKE_DEADLINE_MS)
                 val input = BufferedInputStream(TimedInputStream(s, timing), Protocol.CHUNK)
                 val from = s.inetAddress
                 if (Protocol.readHelloVersion(input) == Protocol.VERSION_V1) {
@@ -737,14 +882,17 @@ object TransferServer {
                     return
                 }
                 val out = BufferedOutputStream(s.getOutputStream())
-                val offer = try {
-                    Offer.from(Protocol.readJson(input))
-                } catch (e: InvalidOfferException) {
-                    reject(out, "invalid_offer") // a malformed link / message (spec §8.2)
+                // Without the transition allowance every v0 sender is refused, before its offer is read.
+                if (!local.allowPlaintext) {
+                    refuseUnread(s, out, input, "encryption_required")
                     return
                 }
-                if (!local.allowPlaintext) {
-                    reject(out, "encryption_required")
+                val first = Protocol.readJson(input)
+                timing.set(IO_TIMEOUT_MS, null)
+                val offer = try {
+                    Offer.from(first)
+                } catch (e: ProtocolException) {
+                    reject(out, "invalid_offer") // bad shape or size, malformed link / message (spec §3, §8.2)
                     return
                 }
                 // A device whose key we hold speaks v1: plaintext from its id is a downgrade
@@ -766,6 +914,25 @@ object TransferServer {
 
     private fun reject(out: OutputStream, reason: String) {
         runCatching { Protocol.writeJson(out, mapOf("accept" to false, "reason" to reason)); out.flush() }
+    }
+
+    /**
+     * Answers [reason] without reading the offer, then discards what the sender still writes
+     * (at most one JSON frame, within the deadline of [input]): closing with unread bytes
+     * would reset the connection and could drop the Decision before the sender reads it.
+     */
+    private fun refuseUnread(s: Socket, out: OutputStream, input: InputStream, reason: String) {
+        reject(out, reason)
+        runCatching {
+            s.shutdownOutput()
+            val buf = ByteArray(8192)
+            var left = Protocol.MAX_JSON_FRAME.toLong() + 4
+            while (left > 0) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                if (n < 0) break
+                left -= n
+            }
+        }
     }
 
     private fun ipKey(from: InetAddress) = from.hostAddress?.substringBefore('%') ?: "?"
@@ -799,8 +966,7 @@ object TransferServer {
         local: Local,
     ) {
         val ip = ipKey(from)
-        val started = HandshakeGuard.nowMs()
-        timing.set(IO_TIMEOUT_MS, started + HANDSHAKE_DEADLINE_MS)
+        val started = HandshakeGuard.nowMs() // the deadline of [timing] runs since the accept
         val refused = local.guard.admit(ip, started)
         val msg1 = Noise.readFrame(input, Noise.MAX_HANDSHAKE_MESSAGE) ?: return
         val raw = s.getOutputStream()
@@ -882,7 +1048,7 @@ object TransferServer {
         fun deliver(message: Message, link: Link?) {
             // Sender identity from the handshake, never from the offer.
             Protocol.writeJson(out, mapOf("accept" to true))
-            val delivered = links!!.inbox.add(peer!!.id, peer.name, message, link?.id)
+            val delivered = links!!.inbox.add(peer!!.id, peer.name, message, link?.id, offer.channel)
             Protocol.writeJson(out, mapOf("ok" to true))
             out.flush()
             handler.onMessage(from, delivered)
@@ -987,6 +1153,12 @@ object TransferServer {
         val error = if (failed.isEmpty()) null else "hash mismatch: ${failed.joinToString(", ")}"
         Protocol.writeJson(out, if (error == null) mapOf("ok" to true) else mapOf("ok" to false, "error" to error))
         out.flush()
+        // Spec §8.5: a delivered files offer with a channel tells that channel's reader (names only).
+        val channel = offer.channel
+        if (error == null && channel != null && links != null && peer != null && saved.isNotEmpty()) {
+            val published = saved.map { it.substringAfterLast('/').substringAfterLast('\\') }
+            links.inbox.addFiles(peer.id, peer.name, published, offer.link?.id, channel)
+        }
         handler.onFinished(from, offer, saved, error)
     }
 
@@ -1009,11 +1181,11 @@ object TransferServer {
         handler: ReceiveHandler,
         pin: () -> Unit,
     ) {
-        if (!handler.decideLink(offer, from, session, ask.dir, ask.ai)) {
+        if (!handler.decideLink(offer, from, session, ask.filesDir, ask.msgDir, ask.ai)) {
             reject(out, "declined")
             return
         }
-        val record = links.newLink(peer, ask.dir, ask.ai, openedHere = false, id = link.id)
+        val record = links.newLink(peer, ask.filesDir, ask.ai, openedHere = false, id = link.id, msgMine = ask.msgDir)
         if (!links.add(record)) {
             reject(out, "busy") // filled up (or the id got taken) while the user was deciding
             return

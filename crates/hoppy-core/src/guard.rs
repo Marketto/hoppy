@@ -7,9 +7,13 @@
 //! encrypted frame counts as an abort; [`Guard`] caps them per source IP and in total, with
 //! an exponential per-IP backoff, so within the sender's 130 s deadline an attacker gets a
 //! few dozen tries at a 1 in 2^24 chance each. It also rate-limits user-facing warnings.
+//!
+//! [`ConnectionLimit`] caps open receiver connections (all versions, before the hello is
+//! read), so a flood of idle TCP connections cannot pin one thread each.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Aborted handshakes allowed per source IP in any 60 s.
@@ -132,6 +136,66 @@ impl Guard {
     }
 }
 
+/// Receiver connections open at the same time, from all sources together.
+pub const MAX_CONNECTIONS: usize = 32;
+/// Receiver connections open at the same time from one source IP.
+pub const MAX_CONNECTIONS_PER_IP: usize = 8;
+
+#[derive(Debug, Default)]
+struct OpenConnections {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// Counts the connections a receiver is serving; over [`MAX_CONNECTIONS`] or
+/// [`MAX_CONNECTIONS_PER_IP`] a new one is closed at once, unread. Clones share the counts.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionLimit {
+    open: Arc<Mutex<OpenConnections>>,
+}
+
+/// One admitted connection; dropping it frees the slot.
+#[derive(Debug)]
+pub struct ConnectionPermit {
+    open: Arc<Mutex<OpenConnections>>,
+    ip: IpAddr,
+}
+
+impl ConnectionLimit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A slot for a connection from `ip`, or `None` if a cap is reached.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionPermit> {
+        let ip = ip.to_canonical(); // ::ffff:a.b.c.d counts as a.b.c.d
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let from_ip = open.per_ip.get(&ip).copied().unwrap_or(0);
+        if open.total >= MAX_CONNECTIONS || from_ip >= MAX_CONNECTIONS_PER_IP {
+            return None;
+        }
+        open.total += 1;
+        open.per_ip.insert(ip, from_ip + 1);
+        Some(ConnectionPermit {
+            open: Arc::clone(&self.open),
+            ip,
+        })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.total = open.total.saturating_sub(1);
+        if let Some(n) = open.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                open.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +266,29 @@ mod tests {
         assert!(!g.should_warn("k", t0 + Duration::from_secs(10)));
         assert!(g.should_warn("other", t0));
         assert!(g.should_warn("k", t0 + WARNING_INTERVAL));
+    }
+
+    #[test]
+    fn connection_caps_per_ip_and_total() {
+        let limit = ConnectionLimit::new();
+        let a = ip("192.168.1.9");
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_IP)
+            .map(|_| limit.try_acquire(a).unwrap())
+            .collect();
+        assert!(limit.try_acquire(a).is_none(), "per-IP cap");
+        assert!(
+            limit.try_acquire(ip("::ffff:192.168.1.9")).is_none(),
+            "mapped IPv6 is the same source"
+        );
+        held.pop();
+        assert!(limit.try_acquire(a).is_some(), "a freed slot is reusable");
+        held.extend((0..MAX_CONNECTIONS - held.len()).map(|i| {
+            let src = IpAddr::from([10, 0, (i / 4) as u8, i as u8]);
+            limit.try_acquire(src).unwrap()
+        }));
+        assert!(limit.try_acquire(ip("10.9.9.9")).is_none(), "global cap");
+        held.clear();
+        assert!(limit.try_acquire(a).is_some(), "all slots freed");
+        assert!(limit.open.lock().unwrap().per_ip.is_empty());
     }
 }

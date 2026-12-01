@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  "Link to <device>" (ui/LinkUi.kt, docs/protocol.md §8): files direction and AI messages, both
-  from this phone's view, plus a verification hint for devices that are not Verified.
+  "Link to <device>" (ui/LinkUi.kt, docs/protocol.md §8, §8.6): files direction, AI messages
+  direction and AI mode, all from this phone's view, plus a verification hint for devices that
+  are not Verified.
 -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
@@ -58,6 +59,13 @@
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
                 android:text="@string/link_choice_recv" />
+
+            <RadioButton
+                android:id="@+id/linkDirNone"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/link_choice_none" />
         </RadioGroup>
 
         <TextView
@@ -71,17 +79,56 @@
             android:textStyle="bold" />
 
         <RadioGroup
-            android:id="@+id/linkAi"
+            android:id="@+id/linkMsg"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:checkedButton="@+id/linkAiOff">
+            android:checkedButton="@+id/linkMsgBoth">
 
             <RadioButton
-                android:id="@+id/linkAiOff"
+                android:id="@+id/linkMsgBoth"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
-                android:text="@string/link_ai_choice_off" />
+                android:text="@string/link_choice_both" />
+
+            <RadioButton
+                android:id="@+id/linkMsgSend"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/link_choice_send" />
+
+            <RadioButton
+                android:id="@+id/linkMsgRecv"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/link_choice_recv" />
+
+            <RadioButton
+                android:id="@+id/linkMsgNone"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:text="@string/link_choice_none" />
+        </RadioGroup>
+
+        <TextView
+            android:id="@+id/linkAiLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:accessibilityHeading="true"
+            android:text="@string/link_ai_mode_label"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <RadioGroup
+            android:id="@+id/linkAi"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checkedButton="@+id/linkAiAsk">
 
             <RadioButton
                 android:id="@+id/linkAiAsk"
@@ -97,6 +144,17 @@
                 android:minHeight="48dp"
                 android:text="@string/link_ai_choice_auto" />
         </RadioGroup>
+
+        <TextView
+            android:id="@+id/linkNothing"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:accessibilityLiveRegion="polite"
+            android:text="@string/link_nothing"
+            android:textColor="?attr/colorOnSurface"
+            android:textSize="14sp"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/linkVerifyHint"

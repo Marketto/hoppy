@@ -13,6 +13,7 @@ The protocol has **three implementations** that must agree byte for byte:
 | discovery | `crates/hoppy-core/src/discovery.rs` | `.../core/Discovery.kt` | `hoppy_ref.py` `announcer` / `peers` |
 | transfer | `crates/hoppy-core/src/transfer.rs` | `.../core/Transfer.kt` | `hoppy_ref.py` `send` / `handle` |
 | names (§4) | `crates/hoppy-core/src/sanitize.rs` | `.../core/FileNames.kt` | `hoppy_ref.py` `sanitize` |
+| links and messages (§8) | `crates/hoppy-core/src/links.rs` | `.../core/Links.kt` | `hoppy_ref.py` `LinkTable` / `judge` / `Inbox` |
 
 ## Steps
 
@@ -48,3 +49,14 @@ The protocol has **three implementations** that must agree byte for byte:
   the `v1` block of `docs/test-vectors.json` byte for byte.
 - Security checklist: keep the SAS commit/reveal, never fall back to plaintext for a peer that advertised
   `crypto` or whose key is remembered, KeyChanged always blocks, the emoji table is fixed (64 entries).
+
+## Links, messages, channels (§8, ADR 0012)
+
+- Offer member order is `sender, files, link, channel, message`; inside `link`: `op, id, dir,
+  ai, msg` (§8.6). Every implementation re-serializes `valid_offers` /
+  `channel_valid_offers` byte for byte.
+- §8.6: files (`dir`, may be `none`) and messages (`msg`, absent = `dir`) have their own
+  direction; receiver step 6 checks the one of the offer's kind; `msg`/`none` only toward
+  `links ≥ 2`. `receiver_cases` link tables may carry `msg` (receiver's view).
+- `python3 tools/hoppy_ref.py vectors --links` regenerates the `links` block; replace only
+  that block in `docs/test-vectors.json` (do not re-dump the whole file).

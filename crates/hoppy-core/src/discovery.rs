@@ -18,6 +18,12 @@ use crate::protocol::{
 
 pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(5);
 pub const PEER_TTL: Duration = Duration::from_secs(15);
+/// Most peers listed at once (spec §2 rule 7): a flood of made-up ids cannot grow the table;
+/// when full, the unprotected peer heard least recently makes room.
+pub const MAX_PEERS: usize = 256;
+/// Most distinct peer ids listed per source IP (spec §2 rule 7; IPv4-mapped IPv6 counts as
+/// the IPv4 address; loopback is exempt): one host cannot fill the table with made-up ids.
+pub const MAX_PEERS_PER_IP: usize = 4;
 /// How long a sender keeps its callback listener open and keeps asking (spec §6).
 pub const CALLBACK_WINDOW: Duration = Duration::from_secs(20);
 /// Sender re-sends the `callback` datagram this often (and on every announce/query of the target).
@@ -67,7 +73,7 @@ pub struct DiscoveryConfig {
     pub use_multicast: bool,
     /// Unicast sweep (spec §2.1). Off by default.
     pub sweep: Sweep,
-    /// Advertise `"links":1` (spec §8.1). Off by default: turn it on only where the
+    /// Advertise `"links":2` (spec §8.1, §8.5). Off by default: turn it on only where the
     /// receiver handles links (a [`crate::Local`] with links and a handler that asks).
     pub links: bool,
 }
@@ -108,7 +114,8 @@ pub struct Peer {
     /// `crypto` of its last datagram: `Some(1)` = v1 (encrypted sessions), `Some(0)` = a v0
     /// node (old app), `None` = not discovered (an address typed by the user).
     pub crypto: Option<u8>,
-    /// `links` of its last datagram (spec §8.1): `Some(1)` = accepts links and messages.
+    /// `links` of its last datagram (spec §8.1): `Some(1)` = accepts links and messages,
+    /// `Some(2)` = also files them by channel (§8.5).
     /// `None` = not advertised (or not discovered).
     pub links: Option<u8>,
 }
@@ -130,7 +137,7 @@ impl Peer {
 
     /// Advertised links (spec §8.1) **and** encryption: links and messages may go to it.
     pub fn supports_links(&self) -> bool {
-        self.links.unwrap_or(0) >= crate::protocol::LINKS_VERSION
+        self.links.unwrap_or(0) >= crate::protocol::MIN_LINKS_VERSION
             && self.crypto.unwrap_or(0) >= crate::protocol::CRYPTO_VERSION
     }
 }
@@ -140,6 +147,8 @@ struct Seen {
     /// UDP source of the peer's last datagram: where `callback` datagrams go.
     udp: SocketAddr,
     last: Instant,
+    /// [`ProtectHook`] verdict at the last datagram (spec §2 rule 7).
+    protected: bool,
 }
 
 /// A receiver-side request to connect back (spec §6), already validated and rate-limited.
@@ -176,6 +185,10 @@ pub type CallbackHook = Arc<dyn Fn(CallbackRequest) + Send + Sync>;
 
 /// Called with the id of a peer that sent `bye` (see [`Discovery::on_peer_gone`]).
 pub type PeerGoneHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// `true` for a peer id the user knows (trust store, link): see [`Discovery::set_protected`].
+/// Called on the discovery thread once per datagram, so it must be cheap.
+pub type ProtectHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Upper bound of the "last datagram per id" map ([`Discovery::last_heard`]).
 const MAX_HEARD: usize = 1024;
@@ -221,9 +234,17 @@ struct Inner {
     /// `peers` it is not cut at `PEER_TTL`: links (spec §8.4) wait 60 s.
     heard: Mutex<HashMap<String, Instant>>,
     gone_hook: Mutex<Option<PeerGoneHook>>,
+    protect_hook: Mutex<Option<ProtectHook>>,
 }
 
 impl Inner {
+    /// [`ProtectHook`] verdict for `id`; never called while the peer map is locked (the hook
+    /// may take other locks, e.g. the link table's).
+    fn is_protected(&self, id: &str) -> bool {
+        let hook = self.protect_hook.lock().expect("hook poisoned").clone();
+        hook.is_some_and(|h| h(id))
+    }
+
     fn last_heard(&self, id: &str) -> Option<Instant> {
         self.heard
             .lock()
@@ -322,6 +343,7 @@ impl Discovery {
             sweep_requested: AtomicBool::new(false),
             heard: Mutex::new(HashMap::new()),
             gone_hook: Mutex::new(None),
+            protect_hook: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -455,6 +477,14 @@ impl Discovery {
     /// Replaces any previous hook. Normally installed by `LinkTable::watch`.
     pub fn on_peer_gone(&self, hook: PeerGoneHook) {
         *self.inner.gone_hook.lock().expect("hook poisoned") = Some(hook);
+    }
+
+    /// Marks peer ids the user knows (trust store, link) as protected (spec §2 rule 7): with
+    /// the table full they are never evicted to make room for an unprotected new id, and the
+    /// per-IP cap does not apply to them. Checked on every datagram (the verdict is kept until
+    /// the next one), so `hook` must be cheap. Replaces any previous hook.
+    pub fn set_protected(&self, hook: ProtectHook) {
+        *self.inner.protect_hook.lock().expect("hook poisoned") = Some(hook);
     }
 
     /// Live peers, sorted by name.
@@ -772,6 +802,9 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
             handle_callback(inner, msg, from);
             continue;
         }
+        // Before the peer map is locked (see `Inner::is_protected`).
+        let protected =
+            msg.kind != MessageKind::Bye && msg.port != 0 && inner.is_protected(&msg.id);
         let mut map = inner.peers.lock().expect("peer map poisoned");
         match msg.kind {
             MessageKind::Callback => {}
@@ -809,16 +842,13 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
                         crypto: Some(msg.crypto.unwrap_or(0)),
                         links: msg.links,
                     };
-                    learned = map
-                        .insert(
-                            msg.id.clone(),
-                            Seen {
-                                peer,
-                                udp: from,
-                                last: Instant::now(),
-                            },
-                        )
-                        .is_none();
+                    let seen = Seen {
+                        peer,
+                        udp: from,
+                        last: Instant::now(),
+                        protected,
+                    };
+                    learned = remember_peer(&mut map, &msg.id, seen);
                 }
                 drop(map);
                 // Spec §2.1 rule 3: a sweeping receiver that learns a peer from its announce
@@ -848,6 +878,53 @@ fn receive_loop(inner: &Arc<Inner>, rx: &UdpSocket, stop: &AtomicBool) {
             }
         }
     }
+}
+
+/// Records `seen` as peer `id` (spec §2 rule 7); true when the id was not listed and now is.
+///
+/// - An unprotected id is ignored when [`MAX_PEERS_PER_IP`] other live ids already came from
+///   its source IP (a listed id heard again from the same IP is always refreshed; loopback
+///   sources are exempt).
+/// - At [`MAX_PEERS`] a new id first drops the expired peers, then the unprotected peer heard
+///   least recently (a protected newcomer may also replace the oldest protected one when
+///   every peer is protected); if nothing may go, the new id is ignored.
+fn remember_peer(map: &mut HashMap<String, Seen>, id: &str, seen: Seen) -> bool {
+    let now = seen.last;
+    let live = |s: &Seen| now.saturating_duration_since(s.last) < PEER_TTL;
+    let ip = seen.udp.ip().to_canonical();
+    let same_ip = |s: &Seen| s.udp.ip().to_canonical() == ip;
+    let listed_here = map.get(id).is_some_and(|s| live(s) && same_ip(s));
+    // Loopback = processes on this machine (tests, several nodes); the LAN cannot send from it.
+    if !seen.protected && !listed_here && !ip.is_loopback() {
+        let from_ip = map
+            .iter()
+            .filter(|(k, s)| k.as_str() != id && live(s) && same_ip(s))
+            .count();
+        if from_ip >= MAX_PEERS_PER_IP {
+            return false;
+        }
+    }
+    if !map.contains_key(id) && map.len() >= MAX_PEERS {
+        map.retain(|_, s| live(s));
+        while map.len() >= MAX_PEERS {
+            let oldest = |protected: bool| {
+                map.iter()
+                    .filter(|(_, s)| s.protected == protected)
+                    .min_by_key(|(_, s)| s.last)
+                    .map(|(k, _)| k.clone())
+            };
+            let victim = match oldest(false) {
+                Some(k) => k,
+                None if seen.protected => match oldest(true) {
+                    Some(k) => k,
+                    None => break,
+                },
+                None => return false, // every slot holds a protected peer
+            };
+            map.remove(&victim);
+        }
+    }
+    map.insert(id.to_string(), seen).is_none()
 }
 
 /// Receiver side of spec §6: validate, rate-limit, then run the hook on its own thread.
@@ -1111,6 +1188,215 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// A peer heard from `udp_ip` at `last`.
+    fn seen(udp_ip: &str, last: Instant, protected: bool) -> Seen {
+        Seen {
+            peer: Peer {
+                device: DeviceInfo {
+                    id: "x".into(),
+                    name: "x".into(),
+                    platform: "linux".into(),
+                },
+                addr: SocketAddr::new(ip(udp_ip), 1),
+                crypto: Some(1),
+                links: None,
+            },
+            udp: SocketAddr::new(ip(udp_ip), 2),
+            last,
+            protected,
+        }
+    }
+
+    /// A distinct private IPv4 address per `i`.
+    fn nth_ip(i: u64) -> String {
+        format!("10.0.{}.{}", i / 250, 1 + i % 250)
+    }
+
+    /// Spec §2 rule 7: at most `MAX_PEERS`; a new id evicts the peer heard least recently,
+    /// a known id only refreshes.
+    #[test]
+    fn peer_table_is_capped() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut map = HashMap::new();
+        for i in 0..MAX_PEERS as u64 {
+            assert!(remember_peer(
+                &mut map,
+                &format!("p{i}"),
+                seen(&nth_ip(i), at(i), false)
+            ));
+        }
+        // Refreshing p0 makes p1 the oldest.
+        assert!(!remember_peer(
+            &mut map,
+            "p0",
+            seen(&nth_ip(0), at(1000), false)
+        ));
+        assert!(remember_peer(
+            &mut map,
+            "new",
+            seen("10.9.9.9", at(1001), false)
+        ));
+        assert_eq!(map.len(), MAX_PEERS);
+        assert!(map.contains_key("p0") && map.contains_key("new"));
+        assert!(!map.contains_key("p1"));
+        // Expired peers go first, all at once.
+        let late = at(500) + PEER_TTL; // p0 and "new" are still fresh
+        assert!(remember_peer(
+            &mut map,
+            "late",
+            seen("10.9.9.8", late, false)
+        ));
+        assert_eq!(map.len(), 3, "{:?}", map.keys().collect::<Vec<_>>());
+    }
+
+    /// Spec §2 rule 7: at most `MAX_PEERS_PER_IP` live ids per source IP; listed ids refresh;
+    /// IPv4-mapped IPv6 is the same IP; expired ids free their slot.
+    #[test]
+    fn peer_table_caps_ids_per_ip() {
+        let t0 = Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..MAX_PEERS_PER_IP {
+            assert!(remember_peer(
+                &mut map,
+                &format!("a{i}"),
+                seen("192.168.1.5", t0, false)
+            ));
+        }
+        assert!(!remember_peer(
+            &mut map,
+            "a-extra",
+            seen("192.168.1.5", t0, false)
+        ));
+        assert!(
+            !remember_peer(&mut map, "a-mapped", seen("::ffff:192.168.1.5", t0, false)),
+            "IPv4-mapped IPv6 is the same IP"
+        );
+        assert!(!map.contains_key("a-extra") && !map.contains_key("a-mapped"));
+        // Refresh of a listed id still works, also through the mapped form.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(!remember_peer(
+            &mut map,
+            "a0",
+            seen("::ffff:192.168.1.5", t1, false)
+        ));
+        assert_eq!(map["a0"].last, t1);
+        // Other IPs are not affected; a protected id is exempt.
+        assert!(remember_peer(
+            &mut map,
+            "b0",
+            seen("192.168.1.6", t0, false)
+        ));
+        assert!(remember_peer(
+            &mut map,
+            "known",
+            seen("192.168.1.5", t0, true)
+        ));
+        // Loopback (this machine) is exempt, also mapped.
+        for i in 0..2 * MAX_PEERS_PER_IP {
+            assert!(remember_peer(
+                &mut map,
+                &format!("lo{i}"),
+                seen("127.0.0.1", t0, false)
+            ));
+        }
+        assert!(remember_peer(
+            &mut map,
+            "lo-mapped",
+            seen("::ffff:127.0.0.1", t0, false)
+        ));
+        assert!(remember_peer(&mut map, "lo-v6", seen("::1", t0, false)));
+        map.retain(|k, _| !k.starts_with("lo"));
+        // Once the four expire, new ids from that IP are listed again.
+        let late = t0 + PEER_TTL + Duration::from_millis(1);
+        assert!(remember_peer(
+            &mut map,
+            "a-late",
+            seen("192.168.1.5", late, false)
+        ));
+        // A listed id moving to a full IP counts as new there.
+        for i in 1..MAX_PEERS_PER_IP {
+            assert!(remember_peer(
+                &mut map,
+                &format!("c{i}"),
+                seen("192.168.1.7", late, false)
+            ));
+        }
+        let mut full = map.len();
+        assert!(remember_peer(
+            &mut map,
+            "c0",
+            seen("192.168.1.7", late, false)
+        ));
+        full += 1;
+        assert!(!remember_peer(
+            &mut map,
+            "b0",
+            seen("192.168.1.7", late, false)
+        ));
+        assert_eq!(map.len(), full);
+        assert_eq!(map["b0"].udp.ip(), ip("192.168.1.6"), "b0 not moved");
+    }
+
+    /// Spec §2 rule 7: a flood of new ids from many IPs never evicts a protected peer;
+    /// unprotected ones go, least recently heard first.
+    #[test]
+    fn peer_table_keeps_protected_peers() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut map = HashMap::new();
+        assert!(remember_peer(
+            &mut map,
+            "trusted",
+            seen("192.168.1.2", at(0), true)
+        ));
+        assert!(remember_peer(
+            &mut map,
+            "stranger",
+            seen("192.168.1.3", at(0), false)
+        ));
+        for i in 0..300u64 {
+            remember_peer(
+                &mut map,
+                &format!("fake-{i}"),
+                seen(&nth_ip(i), at(1 + i), false),
+            );
+        }
+        assert_eq!(map.len(), MAX_PEERS);
+        assert!(
+            map.contains_key("trusted"),
+            "protected peer survived the flood"
+        );
+        assert!(!map.contains_key("stranger"), "unprotected peer evicted");
+        assert!(map.contains_key("fake-299"), "newest listed");
+        // A table full of protected peers ignores unprotected newcomers...
+        let mut map = HashMap::new();
+        for i in 0..MAX_PEERS as u64 {
+            remember_peer(&mut map, &format!("k{i}"), seen(&nth_ip(i), at(i), true));
+        }
+        assert!(!remember_peer(
+            &mut map,
+            "fake",
+            seen("10.9.9.9", at(999), false)
+        ));
+        assert!(!map.contains_key("fake"));
+        // ...a protected newcomer replaces the oldest protected peer...
+        assert!(remember_peer(
+            &mut map,
+            "k-new",
+            seen("10.9.9.9", at(999), true)
+        ));
+        assert!(!map.contains_key("k0") && map.len() == MAX_PEERS);
+        // ...and expired protected peers still go.
+        let late = at(500) + PEER_TTL;
+        assert!(remember_peer(
+            &mut map,
+            "fake2",
+            seen("10.9.9.8", late, false)
+        ));
+        assert!(!map.contains_key("k1"));
     }
 
     #[test]

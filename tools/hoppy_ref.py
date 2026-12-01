@@ -21,11 +21,13 @@ Usage:
                                            many were answered and how many refused ("busy")
   hoppy_ref.py vectors [--v1|--links]      print the byte-level example of spec §5, or
                                            the deterministic v1 / links vectors as JSON
-  hoppy_ref.py link-open HOST[:PORT] [--dir both] [--ai ask]
-                                           open a link (spec §8); prints its id as JSON
+  hoppy_ref.py link-open HOST[:PORT] [--dir both] [--msg both] [--ai ask]
+                                           open a link (spec §8; --dir files, --msg messages,
+                                           §8.6); prints its id as JSON
   hoppy_ref.py link-close HOST[:PORT] ID   close a link
-  hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt]
-                                           send a text message (spec §8)
+  hoppy_ref.py msg HOST[:PORT] TEXT [--link ID] [--kind prompt] [--channel NAME]
+                                           send a text message (spec §8; channel §8.5)
+  hoppy_ref.py send ... --channel NAME     files on a channel (spec §8.5; encrypted only)
   hoppy_ref.py send ... --link ID          send files on a link (no question on the peer); this
                                            one-shot tool keeps no link table, so it does not
                                            check that the peer still has the link's pinned key
@@ -61,7 +63,9 @@ CALLBACK_MAGIC = b"HOPC"
 VERSION = 0
 VERSION_V1 = 1  # hello byte of an encrypted session (spec §7.2)
 CRYPTO_VERSION = 1  # `crypto` field of v1 datagrams / callback hellos
-LINKS_VERSION = 1  # `links` field of nodes with links and messages (spec §8.1)
+LINKS_VERSION = 2  # `links` field of nodes with links, messages and channels (spec §8.1, §8.5)
+MIN_LINKS_VERSION = 1  # `links` value from which a peer takes links and messages (spec §8.1)
+MAX_CHANNEL_LEN = 64  # spec §8.5
 MAX_LINKS = 8  # per node; one per peer device (spec §8.3)
 LINK_IDLE = 60.0  # a link ends after this long without a datagram from the peer (§8.4)
 MIN_MESSAGE_BYTES, MAX_MESSAGE_BYTES = 1, 65_536
@@ -71,6 +75,8 @@ TRANSFER_PORT = 47471
 MCAST = "239.255.72.80"
 MAX_FRAME = 1 << 20
 MAX_FILES = 10_000
+MAX_PEERS = 256  # spec §2 rule 7: peers listed at once, least recently heard unprotected one dropped first
+MAX_PEERS_PER_IP = 4  # spec §2 rule 7: distinct ids listed per source IP (IPv4-mapped = IPv4)
 CHUNK = 256 * 1024
 # Callback (spec §6); same values as Rust/Kotlin.
 DIRECT_CONNECT_TIMEOUT = 3.0
@@ -83,7 +89,12 @@ MAX_CALLBACKS_PER_MINUTE = 10  # per source IP
 MAX_CALLBACKS_PER_MINUTE_TOTAL = 30
 TOKEN_MEMORY = 120.0
 ROOT = Path(__file__).resolve().parent.parent
-RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+# Spec §4 step 7: Windows device names (superscript ¹ ² ³ too), compared ASCII case-insensitively.
+RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            *(f"{d}{i}" for d in ("COM", "LPT") for i in (*"0123456789", "\u00b9", "\u00b2", "\u00b3"))}
+MAX_NAME_BYTES = 200  # spec §4: sanitized names, in UTF-8 bytes
+MAX_EXT_BYTES = 20
+MAX_OFFER_BYTES = (1 << 53) - 1  # spec §3: largest file size and offer total
 
 
 # ---------------------------------------------------------------- framing
@@ -237,7 +248,7 @@ MAX_PLAINTEXT = MAX_NOISE_MESSAGE - 16
 MAX_HANDSHAKE_MESSAGE = 2048
 PROLOGUE = MAGIC + bytes([VERSION_V1])
 SESSION_DEADLINE = 130.0  # sender: handshake + Decision, one wall-clock deadline (§7.3)
-RECEIVER_HANDSHAKE_DEADLINE = 10.0  # receiver: messages 1, 3 and the first frame
+RECEIVER_HANDSHAKE_DEADLINE = 10.0  # receiver: hello + first v0 Offer, or v1 messages 1, 3 + first frame
 MAX_ABORTS_PER_IP = 5  # aborted handshakes per source IP in any 60 s (§7.3)
 MAX_ABORTS_TOTAL = 20  # ... from all sources together
 MAX_NAME_CHARS, MAX_PLATFORM_CHARS, MAX_ID_BYTES = 64, 16, 128
@@ -678,12 +689,13 @@ class Refused(Exception):
     """The aborted-handshake limit refused this connection (spec §7.3)."""
 
 
-def respond(sock: socket.socket, ident: Identity) -> tuple[NoiseSocket, dict, dict]:
+def respond(sock: socket.socket, ident: Identity, deadline: float | None = None) -> tuple[NoiseSocket, dict, dict]:
     """Responder side of spec §7.3, after the `HOPY 0x01` hello was read, up to and including
-    the first encrypted frame (returned too). Sessions that end after message 2 without a
-    first frame are recorded as aborted handshakes."""
+    the first encrypted frame (returned too), by `deadline` (default: 10 s from now). Sessions
+    that end after message 2 without a first frame are recorded as aborted handshakes."""
     ip = sock.getpeername()[0]
-    deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
+    if deadline is None:
+        deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
     admitted = ident.guard.admit(ip)
     hs = NoiseXX(False, ident.private)
     nonce = os.urandom(32)
@@ -731,11 +743,28 @@ def lenient_crypto(v) -> int | None:
 
 lenient_links = lenient_crypto
 
-DIR_VIEW = {"send": "recv", "recv": "send", "both": "both"}  # opener's `dir` → the peer's view
+DIR_VIEW = {"send": "recv", "recv": "send", "both": "both", "none": "none"}  # opener's `dir`/`msg` → the peer's view
+
+
+def open_terms(link: dict) -> tuple[str, str, str] | None:
+    """Spec §8.2 + §8.6: (files dir, messages dir, ai) of a valid `open`, seen from the opener;
+    None if `dir`/`ai` is missing, `dir` "none" comes without `msg`, or nothing is allowed.
+    Absent (or null) `msg` = the same as `dir`."""
+    dr, ai, m = link.get("dir"), link.get("ai"), link.get("msg")
+    if dr is None or ai is None or (dr == "none" and m is None):
+        return None
+    m = dr if m is None else m
+    return None if dr == "none" and (m == "none" or ai == "off") else (dr, m, ai)
 
 
 def _is_u64(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 1 << 64
+
+
+def valid_channel(c) -> bool:
+    """Spec §8.5: 1–64 ASCII characters from A–Z a–z 0–9 . _ -"""
+    return isinstance(c, str) and 1 <= len(c) <= MAX_CHANNEL_LEN and all(
+        ch.isascii() and (ch.isalnum() or ch in "._-") for ch in c)
 
 
 def offer_shape(offer, encrypted: bool) -> str | None:
@@ -755,18 +784,21 @@ def offer_shape(offer, encrypted: bool) -> str | None:
         return bad
     if message is not None and (not isinstance(message, dict) or not isinstance(message.get("text"), str)):
         return bad
-    if not encrypted and (link is not None or message is not None):
+    channel = offer.get("channel")  # spec §8.5: null = absent (default channel)
+    if channel is not None and not valid_channel(channel):
+        return bad
+    if not encrypted and (link is not None or message is not None or channel is not None):
         return bad
     if link is not None:
-        op, dr, ai = link.get("op"), link.get("dir"), link.get("ai")
+        op, dr, ai, m = link.get("op"), link.get("dir"), link.get("ai"), link.get("msg")
         if op not in ("open", "close", "use") or not valid_token(link.get("id")):
             return bad
-        if dr is not None and dr not in ("send", "recv", "both") or ai is not None and ai not in ("off", "ask", "auto"):
+        if any(v is not None and v not in ("send", "recv", "both", "none") for v in (dr, m)) or ai is not None and ai not in ("off", "ask", "auto"):
             return bad
         if op in ("open", "close"):
-            options_ok = (dr is not None and ai is not None) if op == "open" else (dr is None and ai is None)
-            return None if options_ok and not files and message is None else bad
-        if dr is not None or ai is not None:
+            options_ok = open_terms(link) is not None if op == "open" else (dr is None and ai is None and m is None)
+            return None if options_ok and not files and message is None and channel is None else bad
+        if dr is not None or ai is not None or m is not None:
             return bad
     if message is not None:
         try:
@@ -776,7 +808,10 @@ def offer_shape(offer, encrypted: bool) -> str | None:
         return None if not files and MIN_MESSAGE_BYTES <= n <= MAX_MESSAGE_BYTES else bad
     if not files:
         return bad
-    return "too_many_files" if len(files) > MAX_FILES else None
+    if len(files) > MAX_FILES:
+        return "too_many_files"
+    # Spec §3: every size and the total ≤ 2^53 − 1 (Rust's u64 sum wraps, Kotlin's Long overflows).
+    return None if sum(f["size"] for f in files) <= MAX_OFFER_BYTES else bad
 
 
 def message_kind(message: dict) -> str:
@@ -866,7 +901,7 @@ def judge(offer, info: dict, links: LinkTable | None) -> tuple[str, object]:
     → link_direction, file names → invalid_offer, then `ai` / asking. Same table as Rust
     `links::judge` and Kotlin `LinkRules.judge`. `info`: {"encrypted": False} for v0, else
     the session (peer, public, trust). Returns (verdict, data):
-    ("reject", reason) · ("blocked", None) · ("ask_files", names) · ("ask_link", (view, ai))
+    ("reject", reason) · ("blocked", None) · ("ask_files", names) · ("ask_link", (files view, messages view, ai))
     · ("ask_message", link or None) · ("close", None) · ("link_files", (link, names)) ·
     ("deliver", link)."""
     encrypted = info["encrypted"]
@@ -894,13 +929,17 @@ def judge(offer, info: dict, links: LinkTable | None) -> tuple[str, object]:
     if link["op"] == "open":
         if not links.has_room_for(peer["id"], link["id"]):
             return "reject", "busy"
-        return "ask_link", (DIR_VIEW[link["dir"]], link["ai"])
+        dr, m, ai = open_terms(link)
+        return "ask_link", (DIR_VIEW[dr], DIR_VIEW[m], ai)
     if link["op"] == "close":
         return "close", None
     found = links.get(link["id"])
     if not found or found["peer_id"] != peer["id"] or not hmac.compare_digest(found["key"], key):
         return "reject", "link_unknown"
-    if found["dir"] == "send":  # from this side: only sends, never receives
+    # Spec §8.6: files check the files direction, messages the messages one (this side's view;
+    # absent "msg" = "dir").
+    way = found.get("msg", found["dir"]) if message is not None else found["dir"]
+    if way not in ("recv", "both"):
         return "reject", "link_direction"
     if message is not None:
         return {"off": ("reject", "declined"), "ask": ("ask_message", found), "auto": ("deliver", found)}[found["ai"]]
@@ -918,22 +957,35 @@ def verdict_summary(verdict: tuple[str, object]) -> str:
 
 
 class Inbox:
-    """Spec §8.3: ≤ 256 messages, ≤ 4 MiB of text, oldest dropped first; memory only."""
+    """Spec §8.3: ≤ 256 messages, ≤ 4 MiB of text, oldest dropped first; memory only. Each
+    entry carries its channel (§8.5, "" = default); `take` gives a channel's entries to one
+    reader. Kind "files" = a delivered files offer that carried a channel (names, no text)."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.entries: list[dict] = []
+        self.taken: set[int] = set()
         self.seq = 0
 
-    def push(self, from_id: str, from_name: str, link_id: str | None, kind: str, text: str) -> dict:
+    def push(self, from_id: str, from_name: str, link_id: str | None, kind: str, text: str,
+             channel: str = "", names: list | None = None) -> dict:
         with self.lock:
             self.seq += 1
-            e = {"seq": self.seq, "from_id": from_id, "from": from_name, "link": link_id, "kind": kind, "text": text}
+            e = {"seq": self.seq, "from_id": from_id, "from": from_name, "link": link_id, "channel": channel,
+                 "kind": kind, "text": text, **({"names": names} if names is not None else {})}
             self.entries.append(e)
+            weight = lambda x: len(x["text"].encode()) + sum(len(n.encode()) for n in x.get("names", ()))  # noqa: E731
             while len(self.entries) > INBOX_MAX_MESSAGES or (
-                    len(self.entries) > 1 and sum(len(x["text"].encode()) for x in self.entries) > INBOX_MAX_BYTES):
-                self.entries.pop(0)
+                    len(self.entries) > 1 and sum(weight(x) for x in self.entries) > INBOX_MAX_BYTES):
+                self.taken.discard(self.entries.pop(0)["seq"])
             return e
+
+    def take(self, channel: str) -> list[dict]:
+        """The entries of `channel` no reader has taken yet (they stay listed in `entries`)."""
+        with self.lock:
+            found = [e for e in self.entries if e["channel"] == channel and e["seq"] not in self.taken]
+            self.taken.update(e["seq"] for e in found)
+            return found
 
 
 def describe(info: dict) -> str:
@@ -944,34 +996,133 @@ def describe(info: dict) -> str:
 
 
 # ---------------------------------------------------------------- names (spec §4)
+def _ascii_upper(s: str) -> str:
+    return "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in s)
+
+
+def _prefix_bytes(s: str, limit: int) -> str:
+    """Longest prefix of at most `limit` UTF-8 bytes that does not split a code point."""
+    return s.encode()[:limit].decode(errors="ignore")
+
+
+def _truncate(name: str) -> str:
+    if len(name.encode()) <= MAX_NAME_BYTES:
+        return name
+    dot = name.rfind(".")
+    if dot > 0 and len(name[dot + 1:].encode()) <= MAX_EXT_BYTES:
+        ext = name[dot:]
+        return _prefix_bytes(name[:dot], MAX_NAME_BYTES - len(ext.encode())) + ext
+    return _prefix_bytes(name, MAX_NAME_BYTES)
+
+
+def _fit(name: str) -> str:
+    """Spec §4 steps 4 and 6: trim, truncate to 200 bytes, trim again."""
+    return _truncate(name.strip(" .")).strip(" .")
+
+
 def sanitize(raw: str) -> str | None:
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in raw):
+        return None  # a lone surrogate is not UTF-8 (Rust refuses the whole JSON)
     last = raw.replace("\\", "/").split("/")[-1]
     cleaned = "".join(c for c in last if not (ord(c) <= 0x1F or ord(c) == 0x7F))
     cleaned = "".join("_" if c in '<>:"|?*' else c for c in cleaned)
-    trimmed = cleaned.strip(" .")
-    if not trimmed:
+    if not cleaned.strip(" ."):
         return None
-    if trimmed.split(".")[0].upper() in RESERVED:
-        trimmed = "_" + trimmed
-    if len(trimmed) <= 200:
-        return trimmed
-    dot = trimmed.rfind(".")
-    if dot > 0 and len(trimmed) - dot - 1 <= 20:
-        ext = trimmed[dot:]
-        return trimmed[:dot][: 200 - len(ext)] + ext
-    return trimmed[:200]
+    name = _fit(cleaned)
+    if _ascii_upper(name.split(".")[0].rstrip(" ")) in RESERVED:
+        name = _fit("_" + name)  # the prefix may add the 201st byte; the stem keeps its `_`
+    return name
 
 
-def unique_path(directory: Path, name: str) -> Path:
-    p = directory / name
-    if not p.exists():
-        return p
+def candidate_paths(directory: Path, name: str):
+    """`name`, `name (1).ext`, `name (2).ext`, … in `directory` (spec §4 clash rule), endless.
+    Creating/publishing walks it with an exclusive operation (never "exists? then use")."""
+    yield directory / name
     dot = name.rfind(".")
     stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
     n = 1
-    while (directory / f"{stem} ({n}){ext}").exists():
+    while True:
+        yield directory / f"{stem} ({n}){ext}"
         n += 1
-    return directory / f"{stem} ({n}){ext}"
+
+
+def create_part(directory: Path, name: str):
+    """Exclusively creates the first free `name.hoppy-part`; returns (path, open file)."""
+    for p in candidate_paths(directory, name + ".hoppy-part"):
+        try:
+            return p, p.open("xb")
+        except FileExistsError:
+            continue
+
+
+_PUBLISH_LOCK = threading.Lock()
+
+
+def publish_no_replace(part: Path, directory: Path, name: str) -> Path:
+    """Moves `part` to the first free candidate, never overwriting (same rule as Rust
+    `publish_no_replace`): a hard link fails if the name is taken (then the part name is
+    removed, retried once); without hard links, check + rename under a process-wide lock."""
+    for target in candidate_paths(directory, name):
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            continue
+        except OSError:
+            with _PUBLISH_LOCK:
+                if os.path.lexists(target):
+                    continue
+                part.rename(target)
+                return target
+        remove_part(part)
+        return target
+    raise AssertionError("candidate_paths is endless")
+
+
+def remove_part(part: Path) -> None:
+    """Removes the part name after a hard-link publish, retried once (Windows scanners may
+    hold new files); a leftover is only clutter, so it is reported, never raised."""
+    for attempt in range(2):
+        try:
+            part.unlink(missing_ok=True)
+            return
+        except OSError as e:
+            if attempt:
+                print(f"warning: could not remove {part.name}: {e}", file=sys.stderr)
+            else:
+                time.sleep(0.2)
+
+
+MAX_CONNECTIONS = 32  # receiver connections open at once (same caps as Rust guard.rs)
+MAX_CONNECTIONS_PER_IP = 8
+
+
+class ConnectionLimit:
+    """Over a cap a new connection is closed unread (an idle flood cannot pin threads)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.total = 0
+        self.per_ip: dict[str, int] = {}
+
+    def acquire(self, ip: str) -> bool:
+        ip = ip.removeprefix("::ffff:")
+        with self._lock:
+            n = self.per_ip.get(ip, 0)
+            if self.total >= MAX_CONNECTIONS or n >= MAX_CONNECTIONS_PER_IP:
+                return False
+            self.total += 1
+            self.per_ip[ip] = n + 1
+            return True
+
+    def release(self, ip: str) -> None:
+        ip = ip.removeprefix("::ffff:")
+        with self._lock:
+            self.total -= 1
+            n = self.per_ip.get(ip, 1) - 1
+            if n <= 0:
+                self.per_ip.pop(ip, None)
+            else:
+                self.per_ip[ip] = n
 
 
 # ---------------------------------------------------------------- identity
@@ -1238,26 +1389,29 @@ class callback_connect:
 # ---------------------------------------------------------------- receive
 def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
     with conn:
-        conn.settimeout(30)
-        hello = read_exact(conn, 5)
+        # One deadline for the hello and the first frames (spec §3, §7.2): a peer trickling a
+        # byte every 29 s cannot hold one of the capped connection slots.
+        deadline = time.monotonic() + RECEIVER_HANDSHAKE_DEADLINE
+        hello = read_exact(conn, 5, deadline)
         if hello[:4] != MAGIC:
             return
         if hello[4] == VERSION_V1 and not ident.v0:
             try:
-                stream, info, first = respond(conn, ident)
+                stream, info, first = respond(conn, ident, deadline)
             except Refused as e:
                 log(f"WARNING: {e}")
                 return
         elif hello[4] == VERSION:
+            if ident.require_encryption:  # refused before the offer is read
+                refuse_unread(conn, "encryption_required", deadline)
+                return
             stream, info = conn, {"encrypted": False}
-            first = read_json(stream)
+            first = read_json(stream, deadline=deadline)
         else:
             return  # a v0 node closes on any other version (the sender then falls back)
+        conn.settimeout(30)
         offer = first if isinstance(first, dict) else {}
         sender = offer.get("sender") if isinstance(offer.get("sender"), dict) else {}
-        if not info["encrypted"] and ident.require_encryption:
-            write_json(stream, {"accept": False, "reason": "encryption_required"})
-            return
         if not info["encrypted"] and sender.get("id") in ident.peers:
             write_json(stream, {"accept": False, "reason": "declined"})  # specific reason stays local
             log(f"refused plaintext offer from {sender.get('name')}: that device encrypts")
@@ -1280,19 +1434,54 @@ def handle(conn: socket.socket, out: Path, ident: Identity, log=print) -> None:
         # This tool accepts automatically, so it never remembers keys on accept (TOFU needs a
         # person's yes, spec §7.5); keys are remembered when it sends or verifies.
         write_json(stream, {"accept": True})
-        receive_files(stream, files, names, out, sender.get("name"), log)
+        saved = receive_files(stream, files, names, out, sender.get("name"), log)
+        if info["encrypted"]:
+            note_channel_files(offer, saved, None, ident, log)
 
 
-def receive_files(stream, files: list, names: list, out: Path, sender_name, log, note: str = "") -> None:
-    """The file loop of spec §3 after an accepting Decision, then the Result."""
+def refuse_unread(conn: socket.socket, reason: str, deadline: float) -> None:
+    """Answers `reason` without reading the offer, then discards what the sender still writes
+    (at most one JSON frame, by `deadline`): closing with unread bytes would reset the
+    connection and could drop the Decision before the sender reads it."""
+    write_json(conn, {"accept": False, "reason": reason})
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        left = MAX_FRAME + 4
+        while left > 0:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                break
+            conn.settimeout(wait)
+            chunk = conn.recv(min(CHUNK, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+    except OSError:
+        pass
+
+
+def note_channel_files(offer: dict, saved: list, link_id: str | None, ident: Identity, log) -> None:
+    """Spec §8.5: a delivered files offer with a `channel` becomes a "files" inbox entry of
+    that channel (published names, no contents) on nodes with links."""
+    channel = offer.get("channel")
+    if channel is None or not LINKS_MODE or not saved:
+        return
+    sender = offer["sender"]
+    e = ident.inbox.push(sender["id"], sender["name"], link_id, "files", "", channel=channel, names=saved)
+    event(log, event="files", **e)
+
+
+def receive_files(stream, files: list, names: list, out: Path, sender_name, log, note: str = "") -> list:
+    """The file loop of spec §3 after an accepting Decision, then the Result. Returns the
+    published names when every file arrived (else [])."""
     out.mkdir(parents=True, exist_ok=True)
-    failed = []
+    failed, saved = [], []
     for f, name in zip(files, names):
-        part = unique_path(out, name + ".hoppy-part")
+        part, w = create_part(out, name)
         h = hashlib.sha256()
         remaining = int(f["size"])
         try:
-            with part.open("xb") as w:
+            with w:
                 while remaining:
                     chunk = stream.recv(min(CHUNK, remaining))
                     if not chunk:
@@ -1301,7 +1490,8 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
                     w.write(chunk)
                     remaining -= len(chunk)
             if read_exact(stream, 32) == h.digest():
-                part.rename(unique_path(out, name))
+                final = publish_no_replace(part, out, name)
+                saved.append(final.name)
             else:
                 failed.append(name)
                 part.unlink()
@@ -1311,6 +1501,7 @@ def receive_files(stream, files: list, names: list, out: Path, sender_name, log,
     result = {"ok": True} if not failed else {"ok": False, "error": "hash mismatch: " + ", ".join(failed)}
     write_json(stream, result)
     log(f"received {len(files) - len(failed)}/{len(files)} file(s) from {sender_name}{note}")
+    return [] if failed else saved
 
 
 def event(log, **fields) -> None:
@@ -1330,7 +1521,8 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
         if link_id:
             ident.links.touch(link_id)  # an accepted session keeps the link alive (§8.4)
         write_json(stream, {"accept": True})
-        e = ident.inbox.push(peer["id"], peer["name"], link_id, message_kind(message), message["text"])
+        e = ident.inbox.push(peer["id"], peer["name"], link_id, message_kind(message), message["text"],
+                             channel=offer.get("channel") or "")
         write_json(stream, {"ok": True})
         event(log, event="message", **e)
 
@@ -1340,16 +1532,17 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
         return deliver(data)
     lid = link["id"]
     if kind == "ask_link":
-        view, ai = data
+        view, msg_view, ai = data
         if not ident.accept_links:
             event(log, event="link_declined", id=lid, peer=peer["name"])
             return no("declined")
         if not ident.links.insert({"id": lid, "peer_id": peer["id"], "peer_name": peer["name"], "key": key,
-                                   "dir": view, "ai": ai}):
+                                   "dir": view, "msg": msg_view, "ai": ai}):
             return no("busy")
         write_json(stream, {"accept": True})
         write_json(stream, {"ok": True})
-        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, ai=ai)
+        event(log, event="link_opened", id=lid, peer=peer["name"], peer_id=peer["id"], dir=view, msg=msg_view,
+              ai=ai)
         return
     if kind == "close":
         if ident.links.close_from(lid, key):
@@ -1360,7 +1553,8 @@ def handle_link_offer(stream, offer: dict, kind: str, data, info: dict, ident: I
     found, names = data  # "link_files": no question (spec §8.3)
     ident.links.touch(lid)
     write_json(stream, {"accept": True})
-    receive_files(stream, offer["files"], names, out, peer["name"], log, note=f" on link {lid}")
+    saved = receive_files(stream, offer["files"], names, out, peer["name"], log, note=f" on link {lid}")
+    note_channel_files(offer, saved, lid, ident, log)
 
 
 def _handle_logged(conn: socket.socket, out: Path, ident: Identity) -> None:
@@ -1378,9 +1572,20 @@ def receive(out: Path, port: int, ident: Identity, announce: bool = True, udp_po
     print(f"receiving as {ident.device['name']!r} on port {port} into {out}", flush=True)
     if not ident.v0:
         print(f"fingerprint {ident.fingerprint}", flush=True)
+    limit = ConnectionLimit()
     while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=_handle_logged, args=(conn, out, ident), daemon=True).start()
+        conn, (ip, *_) = srv.accept()
+        if not limit.acquire(ip):
+            conn.close()
+            continue
+
+        def run(conn=conn, ip=ip) -> None:
+            try:
+                _handle_logged(conn, out, ident)
+            finally:
+                limit.release(ip)
+
+        threading.Thread(target=run, daemon=True).start()
 
 
 # ---------------------------------------------------------------- discovery
@@ -1460,7 +1665,7 @@ def announcer(ident: Identity, port: int, out: Path | None = None, udp_port: int
                              args=(addr[0], m["port"], m["token"], ident, out, limiter)).start()
 
 
-def peers(wait: float, seeds: list[str]) -> dict:
+def peers(wait: float, seeds: list[str], protected: frozenset = frozenset()) -> dict:
     device = me()
     s = udp_socket(0)  # send-only node (spec §2 rule 6)
     s.settimeout(0.2)
@@ -1478,11 +1683,97 @@ def peers(wait: float, seeds: list[str]) -> dict:
             continue
         m = decode(data)
         if m and m["type"] in ("announce", "query") and m["port"]:
-            found[m["id"]] = {**m, "ip": addr[0]}
+            remember_peer(found, m["id"], {**m, "ip": addr[0]}, protected)
     return found
 
 
+def ip_key(ip: str) -> str:
+    """Source IP for the per-IP cap: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is the IPv4 address."""
+    try:
+        a = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return ip
+    mapped = getattr(a, "ipv4_mapped", None)
+    return str(mapped or a)
+
+
+def remember_peer(table: dict, peer_id: str, entry: dict, protected: frozenset = frozenset()) -> bool:
+    """Spec §2 rule 7 (this short-lived listing has no expiry); `entry["ip"]` is the source IP.
+    An unprotected id is ignored when MAX_PEERS_PER_IP other ids came from its IP (a listed id
+    heard again from the same IP is refreshed; loopback is exempt). At MAX_PEERS the dict order is the order heard:
+    a new id evicts the unprotected peer heard least recently; if only protected peers are
+    left, an unprotected id is ignored (a protected one replaces the oldest). True if recorded."""
+    ip = ip_key(entry["ip"])
+    old = table.get(peer_id)
+    loopback = ip.startswith("127.") or ip == "::1"  # this machine (tests, several nodes): exempt
+    if peer_id not in protected and not loopback and not (old and ip_key(old["ip"]) == ip):
+        if sum(1 for k, e in table.items() if k != peer_id and ip_key(e["ip"]) == ip) >= MAX_PEERS_PER_IP:
+            return False
+    if old is None:
+        while len(table) >= MAX_PEERS:
+            victim = next((k for k in table if k not in protected), None)
+            if victim is None:
+                if peer_id not in protected:
+                    return False
+                victim = next(iter(table))
+            del table[victim]
+    table.pop(peer_id, None)
+    table[peer_id] = entry
+    return True
+
+
 # ---------------------------------------------------------------- selftest
+def selftest_peer_table() -> int:
+    """Spec §2 rule 7: total cap, per-IP cap (IPv4-mapped = IPv4), protected peers."""
+    bad = 0
+
+    def nth(i: int) -> dict:
+        return {"ip": f"10.0.{i // 250}.{1 + i % 250}"}
+
+    def fail(what: str) -> None:
+        nonlocal bad
+        bad += 1
+        print(f"FAIL peer table: {what}")
+
+    table: dict = {}
+    for i in range(MAX_PEERS + 3):  # 3 too many: p1, p2, p3 go
+        remember_peer(table, f"p{i}", nth(i))
+        if i == 5:
+            remember_peer(table, "p0", nth(0))  # heard again: now newer than p1…p5
+    if len(table) != MAX_PEERS or "p0" not in table or "p3" in table or "p4" not in table:
+        fail("cap")
+    table = {}
+    one = {"ip": "192.168.1.5"}
+    for i in range(MAX_PEERS_PER_IP):
+        remember_peer(table, f"a{i}", one)
+    if remember_peer(table, "extra", one) or remember_peer(table, "mapped", {"ip": "::ffff:192.168.1.5"}):
+        fail("per-IP cap")
+    if not remember_peer(table, "a0", {"ip": "::ffff:192.168.1.5"}) or list(table)[-1] != "a0":
+        fail("refresh of a listed id")
+    if not remember_peer(table, "known", one, frozenset({"known"})):
+        fail("protected id exempt from the per-IP cap")
+    lo = ["127.0.0.1"] * 8 + ["::1", "::ffff:127.0.0.1"]
+    if not all(remember_peer(table, f"lo{i}", {"ip": ip}) for i, ip in enumerate(lo)):
+        fail("loopback exempt from the per-IP cap")
+    table = {}
+    known = frozenset({"trusted"})
+    remember_peer(table, "trusted", {"ip": "192.168.1.2"}, known)
+    remember_peer(table, "stranger", {"ip": "192.168.1.3"}, known)
+    for i in range(300):
+        remember_peer(table, f"fake-{i}", nth(i), known)
+    if len(table) != MAX_PEERS or "trusted" not in table or "stranger" in table or "fake-299" not in table:
+        fail("protected peer through a flood")
+    everyone = frozenset(f"k{i}" for i in range(MAX_PEERS)) | {"k-new"}
+    table = {}
+    for i in range(MAX_PEERS):
+        remember_peer(table, f"k{i}", nth(i), everyone)
+    if remember_peer(table, "fake", {"ip": "10.9.9.9"}, everyone) or "fake" in table:
+        fail("all protected: unprotected newcomer ignored")
+    if not remember_peer(table, "k-new", {"ip": "10.9.9.9"}, everyone) or "k0" in table:
+        fail("all protected: protected newcomer replaces the oldest")
+    return bad
+
+
 def selftest() -> int:
     vectors = json.loads((ROOT / "docs" / "test-vectors.json").read_text())
     bad = 0
@@ -1491,6 +1782,30 @@ def selftest() -> int:
         if got != case["output"]:
             bad += 1
             print(f"FAIL sanitize({case['input']!r}) = {got!r}, want {case['output']!r}")
+    # Spec §4: lone surrogates are not names; every result (+ part suffix + clash counter)
+    # fits 255 bytes and 255 UTF-16 units.
+    if sanitize("a\ud800.txt") is not None:
+        bad += 1
+        print("FAIL sanitize accepted a lone surrogate")
+    for unit in ("a", "è", "日", "🐰", "👩‍💻"):
+        for ext in ("", ".txt", ".日本語", ".🐰🐰🐰🐰🐰"):
+            out = sanitize(unit * 400 + ext) or ""
+            worst = out + " (4294967295).hoppy-part"
+            if not out or len(out.encode()) > MAX_NAME_BYTES or len(worst.encode()) > 255 \
+                    or len(worst.encode("utf-16-le")) // 2 > 255:
+                bad += 1
+                print(f"FAIL sanitize length for {unit!r}{ext!r}: {len(out.encode())} bytes")
+    bad += selftest_peer_table()
+    sizes = vectors["offer_sizes"]
+    if sizes["max_bytes"] != MAX_OFFER_BYTES:
+        bad += 1
+        print("FAIL offer_sizes max_bytes")
+    for case in sizes["cases"]:
+        for encrypted in (False, True):
+            got = offer_shape(json.loads(case["json"]), encrypted)
+            if got != case["reason"]:
+                bad += 1
+                print(f"FAIL offer size {case['json'][-60:]} encrypted={encrypted}: {got}, want {case['reason']}")
     ex = vectors["offer_example"]
     for name, content in ex["files_content_utf8"].items():
         if hashlib.sha256(content.encode()).hexdigest() != ex["sha256_hex"][name]:
@@ -1542,11 +1857,58 @@ def selftest() -> int:
     if not all(checks):
         bad += 1
         print(f"FAIL callback limits/addresses: {checks}")
+    if not receiver_limit_checks():
+        bad += 1
+        print("FAIL connection caps / no-overwrite publish")
     bad += rfc_checks()
     bad += v1_checks(vectors["v1"])
     bad += links_checks(vectors["links"])
     print("selftest:", "OK" if not bad else f"{bad} failure(s)")
     return 1 if bad else 0
+
+
+def receiver_limit_checks() -> bool:
+    """Connection caps and no-overwrite publish under parallel receives (Rust/Kotlin: same tests)."""
+    import tempfile
+    lim = ConnectionLimit()
+    checks = [all(lim.acquire("192.168.1.9") for _ in range(MAX_CONNECTIONS_PER_IP))]
+    checks += [not lim.acquire("192.168.1.9"), not lim.acquire("::ffff:192.168.1.9")]
+    checks += [all(lim.acquire(f"10.0.0.{i}") for i in range(MAX_CONNECTIONS - MAX_CONNECTIONS_PER_IP))]
+    checks += [not lim.acquire("10.9.9.9")]
+    lim.release("192.168.1.9")
+    checks += [lim.acquire("10.9.9.9")]
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        (d / "a.txt").write_text("already here")
+        n = 12
+        barrier = threading.Barrier(n)
+        got: list[Path] = []
+
+        def one(i: int) -> None:
+            part = d / f"part{i}"
+            part.write_text(f"content {i}")
+            barrier.wait()
+            got.append(publish_no_replace(part, d, "a.txt"))
+
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        checks += [len(set(got)) == n, (d / "a.txt").read_text() == "already here",
+                   sorted(p.read_text() for p in got) == sorted(f"content {i}" for i in range(n)),
+                   len(list(d.iterdir())) == n + 1]
+        # Plaintext disabled: refused right after the v0 hello, before any offer is sent.
+        a, b = socket.socketpair()
+        strict = Identity(me("selftest-rx"), require_encryption=True)
+        t = threading.Thread(target=handle, args=(b, d, strict, lambda *_: None), daemon=True)
+        t.start()
+        a.settimeout(5)
+        a.sendall(MAGIC + bytes([VERSION]))
+        checks += [read_json(a).get("reason") == "encryption_required"]
+        a.close()
+        t.join(5)
+    return all(checks)
 
 
 def rfc_checks() -> int:
@@ -1905,12 +2267,47 @@ def links_vectors() -> dict:
         offer(link=op("use"), message=text("ciao 🐰")),
         offer(message=text("Summarise the file I sent", "prompt")),
         offer(message=text("é" * (MAX_MESSAGE_BYTES // 2))),  # exactly 65 536 bytes, 32 768 characters
+        # Spec §8.6: separate directions (member order op, id, dir, ai, msg).
+        offer(link=op("open", dir="send", ai="ask", msg="both")),  # files one way, messages both
+        offer(link=op("open", dir="none", ai="auto", msg="both")),  # messages only
+        offer(link=op("open", dir="both", ai="ask", msg="none")),  # files only (ai unused)
+        offer(link=op("open", dir="recv", ai="off", msg="send")),  # ai off refuses messages anyway
+        offer(link=op("open", dir="none", ai="ask", msg="recv")),
+        offer(link=op("open", dir="both", ai="auto", msg="both")),  # msg equal to dir
     ]
     lenient = [
         {"json": offer(message={"kind": "shout", "text": "hi"}), "message_kind": "text"},
         {"json": offer(message={"text": "hi"}), "message_kind": "text"},
         {"json": offer(message={"kind": 7, "text": "hi"}), "message_kind": "text"},
         {"json": offer(link={**op("close"), "future": 1}), "message_kind": None},
+        {"json": offer(channel=None, message=text("hi")), "message_kind": "text"},  # null = default channel
+        {"json": offer(link=op("open", dir="both", ai="ask", msg=None)), "message_kind": None},  # null msg = dir
+    ]
+    # Spec §8.5 channels. Field order: sender, files, link, channel, message.
+    channel_valid = [
+        offer(link=op("use"), channel="hoppy-website", message=text("ciao", "prompt")),
+        offer(channel="A.b_c-9", message=text("hi")),
+        offer(a_txt, channel="docs"),
+        offer(a_txt, link=op("use"), channel="x" * MAX_CHANNEL_LEN),
+        offer(channel=".", message=text("hi")),
+    ]
+    channel_bad = [
+        offer(channel="", message=text("hi")),
+        offer(channel="x" * (MAX_CHANNEL_LEN + 1), message=text("hi")),
+        offer(channel="a b", message=text("hi")),
+        offer(channel="a/b", message=text("hi")),
+        offer(channel="caffè", message=text("hi")),
+        offer(channel="ｈｏｐｐｙ", message=text("hi")),
+        offer(channel="a\nb", message=text("hi")),
+        offer(channel=5, message=text("hi")),
+        offer(channel=True, message=text("hi")),
+        offer(channel=["a"], message=text("hi")),
+        offer(channel={"name": "a"}, message=text("hi")),
+        offer(a_txt, channel="a b"),
+        offer(link=op("open", dir="both", ai="ask"), channel="a"),
+        offer(link=op("close"), channel="a"),
+        offer(channel="a"),
+        offer(a_txt, channel="a", message=text("hi")),
     ]
     bad = [
         offer(a_txt, link=op("open", dir="both", ai="ask")),
@@ -1939,6 +2336,21 @@ def links_vectors() -> dict:
         offer(link={"op": "use"}),
         offer(link={"id": lid}),
         offer(),
+        # Spec §8.6.
+        offer(link=op("open", dir="none", ai="ask")),  # dir none needs msg
+        offer(link=op("open", dir="none", ai="ask", msg=None)),
+        offer(link=op("open", dir="none", ai="ask", msg="none")),  # allows nothing
+        offer(link=op("open", dir="none", ai="off", msg="both")),  # allows nothing (ai off)
+        offer(link=op("open", dir="none", ai="off", msg="none")),
+        offer(link=op("open", dir="both", ai="ask", msg="sideways")),
+        offer(link=op("open", dir="both", ai="ask", msg="BOTH")),
+        offer(link=op("open", dir="both", ai="ask", msg=1)),
+        offer(link=op("open", dir="both", ai="ask", msg=["both"])),
+        offer(link=op("open", ai="ask", msg="both")),  # dir is still required
+        offer(link=op("close", msg="both")),
+        offer(link=op("use", msg="both")),
+        offer(a_txt, link=op("use", msg="send")),
+        offer(link=op("use", msg="both"), message=text("hi")),
     ]
     # Lone surrogates are not UTF-8 (spec §8.2): the JSON escape is written by hand, since
     # Python strings could carry them but no UTF-8 encoder can.
@@ -1949,14 +2361,21 @@ def links_vectors() -> dict:
         "_comment": "Spec §8 (links and messages). Generated by `python3 tools/hoppy_ref.py vectors --links`. "
                     "valid_offers / lenient_offers pass in a v1 session (valid_offers also re-serialize to the "
                     "same bytes); every invalid_offers entry is answered with its reason; invalid_in_v0 are "
-                    "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` to the "
-                    "receiver's view; callback_json is a §6 callback datagram from a node with links; "
+                    "valid in v1 but invalid_offer in a v0 session; dir_views maps the opener's `dir` (and "
+                    "`msg`, §8.6) to the receiver's view; callback_json is a §6 callback datagram from a node with links; "
                     "receiver_cases is the §8.3 decision table (link table, v1 session, offer -> accept / ask / "
-                    "reason), run by every implementation.",
-        "announce_json": j({"hoppy": 0, "type": "announce", **dev_r, "port": 47471, "crypto": 1, "links": 1}),
-        "callback_hello_json": j({"id": dev_r["id"], "token": code, "crypto": 1, "links": 1}),
+                    "reason; a link_table entry may carry `msg`, the messages direction from the receiver's view, "
+                    "absent = `dir`), run by every implementation. Separate directions (spec §8.6) are covered by "
+                    "valid_offers, lenient_offers, invalid_offers, dir_views and receiver_cases. Channels (spec §8.5, field order sender, files, "
+                    "link, channel, message): channel_valid_offers pass in a v1 session and re-serialize to the "
+                    "same bytes; channel_invalid_offers are answered with their reason; channel_invalid_in_v0 "
+                    "are valid in v1 but invalid_offer in a v0 session; channel_receiver_cases has the format of "
+                    "receiver_cases.",
+        "announce_json": j({"hoppy": 0, "type": "announce", **dev_r, "port": 47471, "crypto": 1,
+                            "links": LINKS_VERSION}),
+        "callback_hello_json": j({"id": dev_r["id"], "token": code, "crypto": 1, "links": LINKS_VERSION}),
         "callback_json": j({"hoppy": 0, "type": "callback", **dev_i, "port": 50123, "token": code,
-                            "to": dev_r["id"], "crypto": 1, "links": 1}),
+                            "to": dev_r["id"], "crypto": 1, "links": LINKS_VERSION}),
         "valid_offers": valid,
         "lenient_offers": lenient,
         "invalid_offers": [{"json": b, "reason": "invalid_offer"} for b in bad],
@@ -1965,7 +2384,39 @@ def links_vectors() -> dict:
                           for v in (True, False, -1, 1.5, "1", None, {"v": 2}, 300, 2, 0)],
         "dir_views": dict(DIR_VIEW),
         "receiver_cases": receiver_cases(dev_i, lid, offer, op, text, a_txt),
+        "channel_valid_offers": channel_valid,
+        "channel_invalid_offers": [{"json": b, "reason": "invalid_offer"} for b in channel_bad],
+        "channel_invalid_in_v0": [channel_valid[1], channel_valid[2]],
+        "channel_receiver_cases": channel_receiver_cases(dev_i, lid, offer, op, text, a_txt),
     }
+
+
+def channel_receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
+    """Spec §8.5: a channel changes no §8.3 decision (same format as receiver_cases)."""
+    k_tx = "11" * 32
+
+    def lk(d="both", ai="ask") -> dict:
+        return {"id": lid, "peer_id": dev_i["id"], "peer_key": k_tx, "dir": d, "ai": ai}
+
+    cases = [
+        ("plain files on a channel ask", [], offer(a_txt, channel="c"), "ask"),
+        ("no link table: plain files on a channel still ask", None, offer(a_txt, channel="c"), "ask"),
+        ("no link table: message on a channel", None, offer(channel="c", message=text("hi")), "declined"),
+        ("message on a channel without a link asks", [], offer(channel="c", message=text("hi")), "ask"),
+        ("files on a link and a channel", [lk()], offer(a_txt, link=op("use"), channel="c"), "accept"),
+        ("message on a link and a channel, ai auto", [lk(ai="auto")],
+         offer(link=op("use"), channel="c", message=text("hi")), "accept"),
+        ("message on a link and a channel, ai off", [lk(ai="off")],
+         offer(link=op("use"), channel="c", message=text("hi")), "declined"),
+        ("a channel does not bypass link_unknown", [], offer(a_txt, link=op("use"), channel="c"), "link_unknown"),
+        ("a channel does not bypass the direction", [lk(d="send")],
+         offer(link=op("use"), channel="c", message=text("hi")), "link_direction"),
+        ("an invalid channel is a shape error first", [lk(ai="auto")],
+         offer(link=op("use"), channel="", message=text("hi")), "invalid_offer"),
+        ("open with a channel", [], offer(link=op("open", dir="both", ai="ask"), channel="c"), "invalid_offer"),
+    ]
+    return [{"name": name, "link_table": table, "session_id": dev_i["id"], "session_key": k_tx,
+             "session_trust": "known", "offer_json": raw, "expect": want} for name, table, raw, want in cases]
 
 
 def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
@@ -1976,8 +2427,8 @@ def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
     k_tx, k_other, k_evil = "11" * 32, "22" * 32, "33" * 32
     other = "00000000-0000-4000-8000-000000000009"
 
-    def lk(i=lid, peer=dev_i["id"], key=k_tx, d="both", ai="ask") -> dict:
-        return {"id": i, "peer_id": peer, "peer_key": key, "dir": d, "ai": ai}
+    def lk(i=lid, peer=dev_i["id"], key=k_tx, d="both", ai="ask", msg=None) -> dict:
+        return {"id": i, "peer_id": peer, "peer_key": key, "dir": d, "ai": ai, **({"msg": msg} if msg else {})}
 
     full = [lk(f"{n + 1:032x}", f"00000000-0000-4000-8000-0000000001{n:02d}", k_other) for n in range(MAX_LINKS)]
     bad_name = [{"name": "..", "size": 1}]
@@ -2019,6 +2470,33 @@ def receiver_cases(dev_i: dict, lid: str, offer, op, text, a_txt: list) -> list:
         ("a linked id with another key: close", [lk()], k_evil, "new", offer(link=op("close")), "declined"),
         ("a linked id with another key: plain files", [lk()], k_evil, "new", offer(a_txt), "declined"),
         ("the sender is not the handshake's id", [lk()], None, None, use_files, "invalid_offer"),
+        # Spec §8.6: separate directions for files (`dir`) and messages (`msg`).
+        ("open with separate directions asks", [], None, None,
+         offer(link=op("open", dir="send", ai="ask", msg="both")), "ask"),
+        ("open for messages only asks", [], None, None, offer(link=op("open", dir="none", ai="auto", msg="both")), "ask"),
+        ("open allowing nothing", [], None, None, offer(link=op("open", dir="none", ai="ask", msg="none")),
+         "invalid_offer"),
+        ("open for messages only with ai off", [], None, None,
+         offer(link=op("open", dir="none", ai="off", msg="both")), "invalid_offer"),
+        ("messages-only link: files", [lk(d="none", msg="both", ai="auto")], None, None, use_files, "link_direction"),
+        ("messages-only link: message", [lk(d="none", msg="both", ai="auto")], None, None, use_msg, "accept"),
+        ("files-only link: message", [lk(d="both", msg="none", ai="auto")], None, None, use_msg, "link_direction"),
+        ("files-only link: files", [lk(d="both", msg="none", ai="auto")], None, None, use_files, "accept"),
+        ("files only to the peer, messages both: message", [lk(d="send", msg="both", ai="auto")], None, None,
+         use_msg, "accept"),
+        ("files only to the peer, messages both: files", [lk(d="send", msg="both", ai="auto")], None, None,
+         use_files, "link_direction"),
+        ("files from the peer, messages only to it: message", [lk(d="recv", msg="send", ai="auto")], None, None,
+         use_msg, "link_direction"),
+        ("files from the peer, messages only to it: files", [lk(d="recv", msg="send", ai="auto")], None, None,
+         use_files, "accept"),
+        ("messages direction before ai off", [lk(d="both", msg="send", ai="off")], None, None, use_msg,
+         "link_direction"),
+        ("ai off refuses what the messages direction allows", [lk(d="none", msg="recv", ai="off")], None, None,
+         use_msg, "declined"),
+        ("messages direction, ai ask", [lk(d="send", msg="recv", ai="ask")], None, None, use_msg, "ask"),
+        ("a bad name after the files direction", [lk(d="none", msg="both", ai="auto")], None, None, use_bad,
+         "link_direction"),
     ]
     out = []
     for name, table, key, trust, raw, want in cases:
@@ -2069,9 +2547,20 @@ def links_checks(want: dict) -> int:
     for c in want["invalid_offers"]:
         if offer_shape(json.loads(c["json"]), True) != c["reason"]:
             fail(f"accepted invalid offer {c['json'][:120]}")
-    for raw in want["invalid_in_v0"]:
+    for raw in want["invalid_in_v0"] + want["channel_invalid_in_v0"]:
         if offer_shape(json.loads(raw), False) != "invalid_offer":
             fail(f"v0 session accepted {raw}")
+    for raw in want["channel_valid_offers"]:
+        if offer_shape(json.loads(raw), True) is not None:
+            fail(f"rejected valid channel offer {raw[:120]}")
+        if json.dumps(json.loads(raw), separators=(",", ":"), ensure_ascii=False) != raw:
+            fail(f"channel offer does not round-trip {raw[:120]}")
+    for c in want["channel_invalid_offers"]:
+        if offer_shape(json.loads(c["json"]), True) != c["reason"]:
+            fail(f"accepted invalid channel offer {c['json'][:120]}")
+    for c in want["channel_receiver_cases"]:
+        if (got_case := run_receiver_case(c)) != c["expect"]:
+            fail(f"channel receiver case {c['name']!r}: {got_case}, expected {c['expect']}")
     for c in want["lenient_links"]:
         if lenient_links(c["value"]) != c["links"]:
             fail(f"lenient links {c['value']!r}")
@@ -2116,6 +2605,15 @@ def links_checks(want: dict) -> int:
     for i in range(300):
         inbox.push("p", "P", None, "text", f"m{i}")
     checks += [len(inbox.entries) == INBOX_MAX_MESSAGES, inbox.entries[0]["seq"] == 300 - INBOX_MAX_MESSAGES + 1]
+    # Channels (spec §8.5): a reader takes only its channel, and each entry only once.
+    inbox = Inbox()
+    inbox.push("p", "P", None, "text", "a1", channel="a")
+    inbox.push("p", "P", None, "prompt", "b1", channel="b")
+    inbox.push("p", "P", None, "files", "", channel="a", names=["x.txt"])
+    inbox.push("p", "P", None, "text", "d1")
+    took_a = inbox.take("a")
+    checks += [[e["seq"] for e in took_a] == [1, 3], inbox.take("a") == [], [e["text"] for e in inbox.take("b")] == ["b1"],
+               [e["text"] for e in inbox.take("")] == ["d1"], len(inbox.entries) == 4, took_a[1]["names"] == ["x.txt"]]
     if not all(checks):
         fail(f"table/inbox {checks}")
     return bad
@@ -2162,6 +2660,8 @@ def main() -> int:
     p = sub.add_parser("peers")
     p.add_argument("--wait", type=float, default=3)
     p.add_argument("--seed", action="append", default=[])
+    p.add_argument("--protect", action="append", default=[], metavar="ID",
+                   help="keep this device id listed through an id flood (spec §2 rule 7)")
     r = sub.add_parser("receive", parents=[common])
     r.add_argument("dir", type=Path)
     r.add_argument("--port", type=int, default=TRANSFER_PORT)
@@ -2174,8 +2674,13 @@ def main() -> int:
     s.add_argument("files", nargs="+", type=Path)
     s.add_argument("--link", help="send on this link (spec §8: the receiver does not ask; "
                                   "the peer's pinned key is not checked here, the receiver checks it)")
+    s.add_argument("--channel", help="channel label (spec §8.5; encrypted sessions only)")
     lo = sub.add_parser("link-open", parents=[common, target], help="open a link (spec §8)")
-    lo.add_argument("--dir", choices=("send", "recv", "both"), default="both", help="seen from this side")
+    lo.add_argument("--dir", choices=("send", "recv", "both", "none"), default="both",
+                    help="files direction, seen from this side (none needs --msg, spec §8.6)")
+    lo.add_argument("--msg", choices=("send", "recv", "both", "none"),
+                    help="messages direction, seen from this side (default: same as --dir; spec §8.6, "
+                         "for peers with links >= 2)")
     lo.add_argument("--ai", choices=("off", "ask", "auto"), default="ask")
     lc = sub.add_parser("link-close", parents=[common, target], help="close a link (spec §8)")
     lc.add_argument("link_id", metavar="ID")
@@ -2183,6 +2688,7 @@ def main() -> int:
     ms.add_argument("text")
     ms.add_argument("--link", help="send on this link")
     ms.add_argument("--kind", choices=("text", "prompt"), default="text")
+    ms.add_argument("--channel", help="channel label (spec §8.5)")
     ab = sub.add_parser("abort-handshakes", help="play a code-guessing attacker (spec §7.3)")
     ab.add_argument("target")
     ab.add_argument("count", type=int)
@@ -2197,9 +2703,9 @@ def main() -> int:
         vectors(a.v1)
         return 0
     if a.cmd == "peers":
-        for m in peers(a.wait, a.seed).values():
+        for m in peers(a.wait, a.seed, frozenset(a.protect)).values():
             crypto = "v1" if (lenient_crypto(m.get("crypto")) or 0) >= 1 else "v0"
-            links = " links" if (lenient_links(m.get("links")) or 0) >= LINKS_VERSION else ""
+            links = " links" if (lenient_links(m.get("links")) or 0) >= MIN_LINKS_VERSION else ""
             print(f"{m['name']:<24} {m['platform']:<8} {crypto} {m['ip']}:{m['port']}  {m['id']}{links}")
         return 0
     if a.cmd == "abort-handshakes":
@@ -2220,13 +2726,17 @@ def main() -> int:
         paths = a.files
         if a.link:
             extra = {"link": {"op": "use", "id": a.link}}
+        if a.channel is not None:
+            extra["channel"] = a.channel
     elif a.cmd == "link-open":
-        extra = {"link": {"op": "open", "id": os.urandom(16).hex(), "dir": a.dir, "ai": a.ai}}
+        extra = {"link": {"op": "open", "id": os.urandom(16).hex(), "dir": a.dir, "ai": a.ai,
+                          **({"msg": a.msg} if a.msg is not None else {})}}  # order: op, id, dir, ai, msg
     elif a.cmd == "link-close":
         extra = {"link": {"op": "close", "id": a.link_id}}
     elif a.cmd == "msg":
         extra = {**({"link": {"op": "use", "id": a.link}} if a.link else {}),
-                 "message": {"kind": a.kind, "text": a.text}}
+                 **({"channel": a.channel} if a.channel is not None else {}),
+                 "message": {"kind": a.kind, "text": a.text}}  # field order of spec §8.5
     host, _, port = a.target.rpartition(":") if a.target.count(":") == 1 else (a.target, "", "")
     host = host or a.target
     uhost, _, uport = (a.peer_udp or host).rpartition(":") if a.peer_udp else (host, "", "")
@@ -2238,7 +2748,8 @@ def main() -> int:
         return 1
     if a.cmd == "link-open" and result.get("ok"):
         lk = extra["link"]
-        result["link"] = {"id": lk["id"], "dir": lk["dir"], "ai": lk["ai"], "peer": result.get("peer")}
+        result["link"] = {"id": lk["id"], "dir": lk["dir"], "msg": lk.get("msg", lk["dir"]), "ai": lk["ai"],
+                          "peer": result.get("peer")}
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok") else 1
 

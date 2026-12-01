@@ -66,7 +66,7 @@ interface CallbackTicket : AutoCloseable {
 
 /**
  * LAN discovery (spec §2), pure java.net. Every datagram carries `"crypto":1` (spec §7.1),
- * and `"links":1` while [links] is set (spec §8.1). On Android the caller must hold a
+ * and `"links":2` while [links] is set (spec §8.1, §8.5). On Android the caller must hold a
  * WifiManager.MulticastLock while this runs.
  *
  * [transferPort] can change at runtime: 0 = send-only node (queries, never announces).
@@ -102,11 +102,18 @@ class DiscoveryNode(
     @Volatile var callbackHandler: ((CallbackRequest) -> Unit)? = null
 
     /**
-     * The process's link table (spec §8): when set, datagrams advertise `"links":1`, and
+     * The process's link table (spec §8): when set, datagrams advertise `"links":2`, and
      * every announce/query/callback keeps the sender's links alive, `bye` ends them, and links idle
      * for 60 s end (checked every announce interval).
      */
     @Volatile var links: Links? = null
+
+    /**
+     * Peer ids the user knows (trust store, link; see [KnownPeers]): with the table full they
+     * are never evicted for an unprotected new id, and the per-IP cap skips them (spec §2
+     * rule 7). Called on the discovery thread, so it must be cheap.
+     */
+    @Volatile var isProtected: (String) -> Boolean = { false }
 
     private val linksField: Int? get() = if (links != null) LinkRules.LINKS_VERSION else null
     private val listeners = CopyOnWriteArraySet<(List<Peer>) -> Unit>()
@@ -248,7 +255,6 @@ class DiscoveryNode(
                     // While we wait for this id to connect back, only its known IP may speak
                     // for it: a claim from elsewhere would collect the token (spec §6 step 2).
                     if (pending.values.any { it.peerId == msg.device.id && !trustedSource(it.peerIp, packet.address) }) continue
-                    if (msg.port != 0) udpSources[msg.device.id] = source
                     links?.seen(msg.device.id)
                     // A firewalled receiver accepts unicast replies to its announces for a few
                     // seconds only: answer pending callback requests right now (spec §6).
@@ -260,8 +266,12 @@ class DiscoveryNode(
                     if (msg.port != 0) {
                         val isNew = !peers.containsKey(msg.device.id)
                         val peer = Peer(msg.device, packet.address, msg.port, msg.crypto ?: 0, msg.links)
-                        val old = peers.put(msg.device.id, peer to System.currentTimeMillis())
-                        if (isNew || old?.first != peer) notifyListeners()
+                        val old = remember(peers, msg.device.id, peer, System.currentTimeMillis(), { ipKey(it.address) }, isProtected)
+                        if (peers[msg.device.id]?.first === peer) {
+                            udpSources[msg.device.id] = source
+                            if (udpSources.size > MAX_PEERS) udpSources.keys.retainAll(peers.keys)
+                            if (isNew || old?.first != peer) notifyListeners()
+                        }
                     }
                     if (msg.type == DiscoveryMessage.QUERY && transferPort != 0) {
                         val reply = DiscoveryMessage(
@@ -316,6 +326,62 @@ class DiscoveryNode(
     companion object {
         const val ANNOUNCE_INTERVAL_MS = 5_000L
         const val PEER_TTL_MS = 15_000L
+        /** Most peers listed at once (spec §2 rule 7); same value in Rust and Python. */
+        const val MAX_PEERS = 256
+        /** Most distinct peer ids listed per source IP (spec §2 rule 7); same in Rust and Python. */
+        const val MAX_PEERS_PER_IP = 4
+
+        /** Source IP for the per-IP cap: IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is the IPv4 address. */
+        fun ipKey(address: InetAddress): String {
+            val b = address.address
+            if (b.size == 16 && (0 until 10).all { b[it] == 0.toByte() } && b[10] == 0xff.toByte() && b[11] == 0xff.toByte()) {
+                return InetAddress.getByAddress(b.copyOfRange(12, 16)).hostAddress
+            }
+            return address.hostAddress?.substringBefore('%') ?: ""
+        }
+
+        /** An [ipKey] of this machine (127/8, ::1): exempt from the per-IP cap. */
+        internal fun isLoopbackKey(ip: String) = ip.startsWith("127.") || ip == "0:0:0:0:0:0:0:1" || ip == "::1"
+
+        /**
+         * Records [value] as peer [id] heard at [now] (spec §2 rule 7); returns the previous
+         * entry. The id is **not** recorded (the map is unchanged) when:
+         * - it is not protected and [MAX_PEERS_PER_IP] other live ids already came from its IP
+         *   ([ipOf], an [ipKey]; a listed id heard again from the same IP is always refreshed;
+         *   loopback sources are exempt), or
+         * - the table is full after dropping expired peers and only protected peers could make
+         *   room for an unprotected id (otherwise the unprotected peer heard least recently goes;
+         *   a protected newcomer may replace the oldest protected peer when all are protected).
+         */
+        internal fun <V> remember(
+            map: MutableMap<String, Pair<V, Long>>,
+            id: String,
+            value: V,
+            now: Long,
+            ipOf: (V) -> String,
+            isProtected: (String) -> Boolean = { false },
+        ): Pair<V, Long>? {
+            fun live(e: Pair<V, Long>) = now - e.second < PEER_TTL_MS
+            val ip = ipOf(value)
+            val current = map[id]
+            val protectedNew = isProtected(id)
+            val listedHere = current != null && live(current) && ipOf(current.first) == ip
+            // Loopback = processes on this machine (tests, several nodes); the LAN cannot send from it.
+            if (!protectedNew && !listedHere && !isLoopbackKey(ip)) {
+                val fromIp = map.entries.count { it.key != id && live(it.value) && ipOf(it.value.first) == ip }
+                if (fromIp >= MAX_PEERS_PER_IP) return current
+            }
+            if (current == null && map.size >= MAX_PEERS) {
+                map.entries.removeIf { !live(it.value) }
+                while (map.size >= MAX_PEERS) {
+                    val byAge = map.entries.map { it.key to it.value.second }
+                    val unprotected = byAge.filter { !isProtected(it.first) }
+                    val pool = if (unprotected.isNotEmpty()) unprotected else if (protectedNew) byAge else return null
+                    map.remove(pool.minBy { it.second }.first)
+                }
+            }
+            return map.put(id, value to now)
+        }
         /** Spec §6 timings; same values in Rust and Python. */
         const val CALLBACK_WINDOW_MS = 20_000L
         const val CALLBACK_RESEND_MS = 2_000L
@@ -381,5 +447,36 @@ class CallbackLimiter {
     private companion object {
         const val TOKEN_MEMORY_MS = 120_000L
         const val MAX_TOKENS = 256
+    }
+}
+
+/**
+ * The [DiscoveryNode.isProtected] predicate of a receiver: ids in the trust store or with a
+ * link (spec §2 rule 7). [trust] is opened lazily on the discovery thread; its ids are
+ * re-read at most every [REFRESH_MS].
+ */
+class KnownPeers(
+    private val trust: () -> Trust,
+    private val links: Links? = null,
+    private val clock: () -> Long = System::currentTimeMillis,
+) : (String) -> Boolean {
+    private var ids: Set<String> = emptySet()
+    private var readAt: Long? = null
+
+    override fun invoke(id: String): Boolean {
+        if (links?.forPeer(id) != null) return true
+        synchronized(this) {
+            val now = clock()
+            val at = readAt
+            if (at == null || now - at >= REFRESH_MS) {
+                ids = runCatching { trust().snapshot().peers.keys.toSet() }.getOrDefault(ids)
+                readAt = now
+            }
+            return id in ids
+        }
+    }
+
+    companion object {
+        const val REFRESH_MS = 5_000L
     }
 }

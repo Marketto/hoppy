@@ -52,12 +52,13 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
    without the capability.
 
 ### Desktop implementation notes (points 4–5)
-- `crates/hoppy-cli/src/control.rs`: `control.json` also carries `pid`; each request names who
+- `crates/hoppy-cli/src/control/`: `control.json` also carries `pid`; each request names who
   asked (`requested_by`: `cli`, `ai`; `tray` only in-process, refused on the socket). A
   `link_open` through the channel always asks the local user first, whoever asked, showing the
   trust state (unless the user ticked "don't ask again until Hoppy closes" for that device's
   key with the same directions and AI mode; see the amendment below). An AI (`requested_by: "ai"`, i.e. `hoppy mcp`) may not use a link opened with
-  `ai: off` at all (files or messages), refused locally; on an `ask` link its file transfers
+  `ai: off` at all (files or messages), refused locally — nor send a plain offer to a device
+  whose only link is `ai: off` (e.g. receive-only); on an `ask` link its file transfers
   need the local user (`ControlUi::confirm_ai_files`); without a link it may send only to a
   trusted device (Known/Verified, or with an open link), which asks the other user as usual.
   Device names come from unauthenticated datagrams: a trusted device wins over an unknown
@@ -81,7 +82,7 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   `MessageAnswer::AcceptUntilExit`), and its `ask` link becomes `auto`. It never covers link
   openings from other devices or files, `off` links stay `off`, a KeyChanged or other key
   never matches, and forgetting the device (or "Ask again" in the tray's active-links window,
-  Android's links card *Close*) asks again. AI side (`control.rs`, `Consent::YesUntilExit`):
+  Android's links card *Close*) asks again. AI side (`control/`, `Consent::YesUntilExit`):
   `confirm_ai_files` for that device's key, and `confirm_ai_link` for that device's pinned key
   with the same options (never for a never-seen device). The "open a link" page keeps `ask`
   as the default and labels `auto` "no confirmation".
@@ -106,3 +107,80 @@ with a KeyChanged device), three implementations in lockstep (invariant 1).
   plaintext discovery datagrams, so anyone on the LAN can end a link early (denial of service).
   Nobody else can use one: every `use`/`close` needs a session with the pinned key, and a
   session claiming the device's id with another key is refused without ending the link.
+
+## Amendment (2026-11-30): channels
+Several Claude sessions per PC got each other's messages (one global inbox, every reader saw
+everything), so requests were handled twice. Spec §8.5 adds an optional `channel` label on
+messages and files offers (`links:2`). The local inbox is per channel and a read consumes the
+messages. `hoppy mcp` picks its channel from `HOPPY_CHANNEL`, else the name of the folder
+Claude Code runs in (so the two sessions of the same project on two PCs pair up by
+themselves), and a `set_channel` tool changes it.
+
+
+Implementation notes (channels):
+- Core (`hoppy_core`): `Offer::channel` (wire order sender, files, link, channel, message),
+  `protocol::is_valid_channel`, `LINKS_VERSION = 2` (`Peer::supports_links` still `links ≥ 1`).
+  Senders: `send_message(.., link_id, channel, ..)`, `send_files_on_link(.., channel, ..)`,
+  `send_files_on_channel` (no link; encrypted, `links ≥ 1` peers). `InboxEntry` has `channel`
+  (`""` = default), `kind: InboxKind::{Message(TextKind), Files { names, dir }}` and `taken`;
+  `Inbox::take(channel, wait)` hands each entry of a channel to one reader, `since`/`wait_since`
+  still list everything (UIs). A files note is added only when every file of an offer with a
+  `channel` arrived, after the Result. Python (`tools/hoppy_ref.py`) and Kotlin match it.
+- Control channel: `send_files`/`send_message` take `channel`; `inbox {channel, consume: true}`
+  takes. CLI: `hoppy msg send|recv --channel`, `hoppy send --to|--link … --channel`.
+- `hoppy mcp`: channel = `HOPPY_CHANNEL`, else the cleaned base name of its working folder,
+  else the default channel `""`; `read_messages` takes only that channel (no `after` any more); new tools
+  `get_channel`, `set_channel` (empty name = the default channel).
+- Tray: reads without taking; message balloons and windows add "· channel NAME" for a
+  non-default channel; files notes are not shown as messages (the files balloon already is).
+- The MCP fallback channel (no `HOPPY_CHANNEL`, no usable folder name) is the default channel
+  `""`, not a channel literally named `default`, so messages from phones and older nodes reach it.
+
+## Amendment (2026-11-30): separate directions for files and messages
+The product owner wants an AI to request and set up a two-way connection valid for files and
+messages, and one-way or two-way connections for files and/or messages. Spec §8.6: `open`
+gains `msg` (messages direction, absent = `dir`) and `dir` may be `none`; a link must allow
+something. Only toward `links ≥ 2`; a `links:1` peer gets a single `dir`.
+
+Implementation notes:
+- Core: `LinkDir::None`, `LinkField::msg` (member order op, id, dir, ai, msg), `Link::msg`
+  (this device's view), `Verdict::AskLink { dir, msg, ai }`,
+  `ReceiveHandler::link_request(.., dir, msg, ai)`, `open_link_split(.., files, msg, ai, ..)`
+  and `link_open_field` (the `links:1` fallback; refuses what it cannot express).
+- Control channel / CLI / MCP: `link_open {device, files, messages, ai}`, defaults
+  both/both/ask (`dir` = `files`); `hoppy link open DEVICE --files .. --messages .. --ai ..`;
+  MCP `open_link {device, files, messages, ai_messages}` — "opens a two-way link for files and
+  messages by default". "Don't ask again" for `link_open` matches files, messages and AI mode.
+- Tray: the "open a link" page has *Files* and *AI messages* (Both ways / Send only / Receive
+  only / None) and *AI mode* (Ask / Automatic); the request page and *Active links* show both
+  directions. Python and Kotlin implement the same rules.
+
+## Amendment (2026-11-30): AI file sends outside the project need consent
+An AI could send any absolute path (e.g. `~/.ssh/id_ed25519`) with no local question on an
+`ai: auto` link, or to a trusted device without a link: a prompt injection in a received
+message could make it exfiltrate keys or documents. **Owner decision:** an AI sends files
+silently only from its own project.
+
+- `hoppy mcp` knows its project folder: `HOPPY_PROJECT_ROOT`, else the folder it was started
+  in (Claude Code starts MCP servers in the project), canonicalized; it sends it as
+  `project_root` with each `send_files` request.
+- The control channel canonicalizes every path an AI gives (symlinks and `..` resolved) and
+  sends the canonical paths. It sends without a local question (still subject to every rule
+  above: `ai: off`, `ask` links, trusted devices only) only when **every** file is inside the
+  project folder. Otherwise `ControlUi::confirm_ai_files` asks the local user, listing the
+  files outside the project (tray: a themed warning; `hoppy receive`: the console question),
+  on any link or none. No `project_root` (an older client), a missing folder, `/`, the home
+  folder or above it, or a folder with a hidden component (`.ssh`, `.gnupg`, `.aws`,
+  `.config`, `.kube`, …) or inside `AppData`, `Keychains` or `Credentials` count as no
+  project: every file is outside.
+- The "don't ask again until Hoppy closes" box is offered only for a device whose key is known
+  and covers that device's key and the folders of the files listed (files directly in them,
+  not subfolders); never global, memory only.
+
+Consequences: a hijacked AI session can still send project files (the project's `.env`
+included) on an `auto` link, which the user chose; anything else needs a click on this
+computer. The project check guards against a prompt-injected AI that only uses the MCP
+tools, not against a client with a shell: `requested_by` and `project_root` are a courtesy of
+the MCP client, not a security boundary against software that runs as the user (an AI with a
+shell can run `hoppy send` itself). Paths are checked when the request arrives; a local program that swaps
+folders between the check and the read is outside this threat model.

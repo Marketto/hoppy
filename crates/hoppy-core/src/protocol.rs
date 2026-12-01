@@ -27,11 +27,19 @@ pub const MAX_JSON_FRAME: u32 = 1 << 20;
 /// Max JSON frame of the callback hello (spec §6); the real one is under 200 bytes.
 pub const MAX_CALLBACK_HELLO_FRAME: u32 = 1024;
 pub const MAX_FILES: usize = 10_000;
+/// Largest file size and largest offer total in bytes (spec §3): 2^53 − 1, the largest
+/// integer every JSON implementation reads exactly. Larger offers are `invalid_offer`.
+pub const MAX_OFFER_BYTES: u64 = (1 << 53) - 1;
 pub const HASH_LEN: usize = 32;
 /// Callback token: 128 random bits as 32 lowercase hex characters (spec §6).
 pub const TOKEN_HEX_LEN: usize = 32;
-/// Value of the `links` field of nodes that implement spec §8.
-pub const LINKS_VERSION: u8 = 1;
+/// Value of the `links` field of nodes that implement spec §8: 2 = with channels (§8.5).
+/// Links and messages need only `links ≥ 1` ([`MIN_LINKS_VERSION`]).
+pub const LINKS_VERSION: u8 = 2;
+/// Lowest `links` value that accepts links and messages (spec §8.1).
+pub const MIN_LINKS_VERSION: u8 = 1;
+/// Longest `channel` label (spec §8.5).
+pub const MAX_CHANNEL_LEN: usize = 64;
 /// Link id: 128 random bits as 32 lowercase hex characters (spec §8.2), like a token.
 pub const LINK_ID_HEX_LEN: usize = 32;
 /// Bounds of `message.text` in UTF-8 bytes (spec §8.2).
@@ -76,6 +84,11 @@ pub struct Offer {
     /// Spec §8.2: open, close or use a link. v1 sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkField>,
+    /// Spec §8.5: routing label of a message or a files offer ([`is_valid_channel`]); `None`
+    /// = the default channel. v1 sessions only. Field order on the wire: sender, files, link,
+    /// channel, message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     /// Spec §8.2: a text message instead of files. v1 sessions only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
@@ -88,35 +101,61 @@ impl Offer {
             sender,
             files,
             link: None,
+            channel: None,
             message: None,
         }
     }
 
+    /// Sum of the file sizes (saturating; at most [`MAX_OFFER_BYTES`] once validated).
     pub fn total_size(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files
+            .iter()
+            .fold(0u64, |total, f| total.saturating_add(f.size))
+    }
+
+    /// Spec §3: every size and the total are at most [`MAX_OFFER_BYTES`].
+    pub fn sizes_fit(&self) -> bool {
+        self.files
+            .iter()
+            .try_fold(0u64, |total, f| {
+                total.checked_add(f.size).filter(|&t| t <= MAX_OFFER_BYTES)
+            })
+            .is_some()
     }
 
     /// Shape rules of spec §3 and §8.2, before any file name is looked at. `encrypted`:
     /// the offer arrived in a v1 session (a v0 session never carries `link`/`message`).
-    /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`).
+    /// Returns the Decision reason on failure (`invalid_offer` or `too_many_files`; sizes
+    /// over [`MAX_OFFER_BYTES`] are checked after the file count).
     pub fn validate(&self, encrypted: bool) -> Result<(), &'static str> {
         const INVALID: &str = "invalid_offer";
-        if !encrypted && (self.link.is_some() || self.message.is_some()) {
+        if !encrypted && (self.link.is_some() || self.message.is_some() || self.channel.is_some()) {
+            return Err(INVALID);
+        }
+        if self
+            .channel
+            .as_deref()
+            .is_some_and(|c| !is_valid_channel(c))
+        {
             return Err(INVALID);
         }
         if let Some(link) = &self.link {
             if !is_valid_token(&link.id) {
                 return Err(INVALID);
             }
-            let has_options = link.dir.is_some() || link.ai.is_some();
+            let has_options = link.dir.is_some() || link.ai.is_some() || link.msg.is_some();
             match link.op {
                 LinkOp::Open | LinkOp::Close => {
                     let options_ok = if link.op == LinkOp::Open {
-                        link.dir.is_some() && link.ai.is_some()
+                        link.open_terms().is_some()
                     } else {
                         !has_options
                     };
-                    if !options_ok || !self.files.is_empty() || self.message.is_some() {
+                    if !options_ok
+                        || !self.files.is_empty()
+                        || self.message.is_some()
+                        || self.channel.is_some()
+                    {
                         return Err(INVALID);
                     }
                     return Ok(());
@@ -138,8 +177,18 @@ impl Offer {
         if self.files.len() > MAX_FILES {
             return Err("too_many_files");
         }
+        if !self.sizes_fit() {
+            return Err(INVALID);
+        }
         Ok(())
     }
+}
+
+/// Spec §8.5: 1–[`MAX_CHANNEL_LEN`] ASCII characters from `A–Z a–z 0–9 . _ -`.
+pub fn is_valid_channel(c: &str) -> bool {
+    (1..=MAX_CHANNEL_LEN).contains(&c.len())
+        && c.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// `link.op` (spec §8.2).
@@ -151,9 +200,9 @@ pub enum LinkOp {
     Use,
 }
 
-/// Directions of a link. On the wire (`link.dir` of an `open`) it is seen **from the
-/// opener**: `send` = opener → peer only, `recv` = peer → opener only. In a
-/// [`crate::links::Link`] it is seen from this device.
+/// One direction setting of a link (files: `link.dir`; messages: `link.msg`, spec §8.6). On
+/// the wire (an `open`) it is seen **from the opener**: `send` = opener → peer only, `recv`
+/// = peer → opener only. In a [`crate::links::Link`] it is seen from this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkDir {
     /// This side only sends (wire `send`).
@@ -164,6 +213,9 @@ pub enum LinkDir {
     RecvOnly,
     #[serde(rename = "both")]
     Both,
+    /// Neither side (wire `none`, spec §8.6): only toward peers with `links ≥ 2`.
+    #[serde(rename = "none")]
+    None,
 }
 
 impl LinkDir {
@@ -173,25 +225,27 @@ impl LinkDir {
             Self::SendOnly => Self::RecvOnly,
             Self::RecvOnly => Self::SendOnly,
             Self::Both => Self::Both,
+            Self::None => Self::None,
         }
     }
 
     /// May this side send on the link?
     pub fn can_send(self) -> bool {
-        self != Self::RecvOnly
+        matches!(self, Self::SendOnly | Self::Both)
     }
 
     /// May this side receive on the link?
     pub fn can_receive(self) -> bool {
-        self != Self::SendOnly
+        matches!(self, Self::RecvOnly | Self::Both)
     }
 
-    /// Wire string (`send`, `recv`, `both`).
+    /// Wire string (`send`, `recv`, `both`, `none`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SendOnly => "send",
             Self::RecvOnly => "recv",
             Self::Both => "both",
+            Self::None => "none",
         }
     }
 
@@ -200,6 +254,7 @@ impl LinkDir {
             "send" => Some(Self::SendOnly),
             "recv" => Some(Self::RecvOnly),
             "both" => Some(Self::Both),
+            "none" => Some(Self::None),
             _ => None,
         }
     }
@@ -236,26 +291,41 @@ impl LinkAi {
     }
 }
 
-/// The `link` member of an Offer. Field order is part of the vectors.
+/// The `link` member of an Offer. Field order is part of the vectors: op, id, dir, ai, msg.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkField {
     pub op: LinkOp,
     pub id: String,
-    /// `open` only, seen from the opener.
+    /// `open` only: direction of **files**, seen from the opener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<LinkDir>,
     /// `open` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<LinkAi>,
+    /// `open` only, optional (spec §8.6): direction of **messages**, seen from the opener;
+    /// absent = the same as `dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msg: Option<LinkDir>,
 }
 
 impl LinkField {
+    /// An `open` whose messages go the same way as the files (no `msg` member).
     pub fn open(id: &str, dir: LinkDir, ai: LinkAi) -> Self {
         Self {
             op: LinkOp::Open,
             id: id.to_string(),
             dir: Some(dir),
             ai: Some(ai),
+            msg: None,
+        }
+    }
+
+    /// An `open` with separate directions (spec §8.6): `msg` is sent only when it differs
+    /// from `dir`. Only toward peers with `links ≥ 2`.
+    pub fn open_split(id: &str, dir: LinkDir, msg: LinkDir, ai: LinkAi) -> Self {
+        Self {
+            msg: (msg != dir).then_some(msg),
+            ..Self::open(id, dir, ai)
         }
     }
 
@@ -265,6 +335,7 @@ impl LinkField {
             id: id.to_string(),
             dir: None,
             ai: None,
+            msg: None,
         }
     }
 
@@ -274,7 +345,21 @@ impl LinkField {
             id: id.to_string(),
             dir: None,
             ai: None,
+            msg: None,
         }
+    }
+
+    /// The terms of a valid `open` (spec §8.2, §8.6), seen from the opener: (files direction,
+    /// messages direction, ai). `None` if `dir` or `ai` is missing, `dir:"none"` comes
+    /// without `msg`, or the link would allow nothing.
+    pub fn open_terms(&self) -> Option<(LinkDir, LinkDir, LinkAi)> {
+        let (dir, ai) = (self.dir?, self.ai?);
+        if dir == LinkDir::None && self.msg.is_none() {
+            return None;
+        }
+        let msg = self.msg.unwrap_or(dir);
+        let nothing = dir == LinkDir::None && (msg == LinkDir::None || ai == LinkAi::Off);
+        (!nothing).then_some((dir, msg, ai))
     }
 }
 
@@ -826,7 +911,21 @@ mod tests {
                 "{raw:.120}"
             );
         }
-        for raw in v["invalid_in_v0"].as_array().unwrap() {
+        // Spec §8.5 channels.
+        for raw in v["channel_valid_offers"].as_array().unwrap() {
+            let raw = raw.as_str().unwrap();
+            let offer = parse(raw, true).unwrap_or_else(|e| panic!("{e}: {raw:.120}"));
+            assert!(offer.channel.is_some(), "{raw}");
+            assert_eq!(serde_json::to_string(&offer).unwrap(), raw, "field order");
+        }
+        let invalid = v["channel_invalid_offers"].as_array().unwrap();
+        assert!(invalid.len() >= 10);
+        for case in invalid {
+            let raw = case["json"].as_str().unwrap();
+            assert_eq!(parse(raw, true).err(), case["reason"].as_str(), "{raw}");
+        }
+        let in_v0 = v["invalid_in_v0"].as_array().unwrap().iter();
+        for raw in in_v0.chain(v["channel_invalid_in_v0"].as_array().unwrap()) {
             let raw = raw.as_str().unwrap();
             assert!(parse(raw, true).is_ok());
             assert_eq!(parse(raw, false).err(), Some("invalid_offer"), "{raw}");
@@ -844,7 +943,7 @@ mod tests {
             assert_eq!(h.links, want, "{hello}");
         }
         let views = v["dir_views"].as_object().unwrap();
-        assert_eq!(views.len(), 3);
+        assert_eq!(views.len(), 4, "send, recv, both, none (spec §8.6)");
         for (opener, receiver) in views {
             let dir = LinkDir::parse(opener).unwrap();
             assert_eq!(dir.flipped().as_str(), receiver.as_str().unwrap());
@@ -865,6 +964,39 @@ mod tests {
             r#"{"sender":{"id":"i","name":"n","platform":"p"},"files":[]}"#
         );
         assert_eq!(plain.validate(true), Err("invalid_offer"));
+    }
+
+    /// Spec §3 size limit (`offer_sizes` vectors): same answer in v0 and v1 sessions.
+    #[test]
+    fn offer_size_vectors() {
+        let v = &vectors()["offer_sizes"];
+        assert_eq!(v["max_bytes"].as_u64(), Some(MAX_OFFER_BYTES));
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let raw = case["json"].as_str().unwrap();
+            for encrypted in [false, true] {
+                let got = serde_json::from_str::<Offer>(raw)
+                    .map_err(|_| "invalid_offer")
+                    .and_then(|o| o.validate(encrypted));
+                assert_eq!(got.err(), case["reason"].as_str(), "{raw}");
+            }
+        }
+        // The file count is checked first; the total saturates instead of wrapping.
+        let huge = FileEntry {
+            name: "a".into(),
+            size: u64::MAX,
+        };
+        let sender = DeviceInfo {
+            id: "i".into(),
+            name: "n".into(),
+            platform: "p".into(),
+        };
+        let many = Offer::files(sender.clone(), vec![huge.clone(); MAX_FILES + 1]);
+        assert_eq!(many.validate(false), Err("too_many_files"));
+        let two = Offer::files(sender, vec![huge.clone(), huge]);
+        assert_eq!(two.total_size(), u64::MAX);
+        assert_eq!(two.validate(false), Err("invalid_offer"));
     }
 
     #[test]

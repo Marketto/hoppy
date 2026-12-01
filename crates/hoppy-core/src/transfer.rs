@@ -24,14 +24,16 @@ use crate::discovery::{
     CALLBACK_CONNECT_TIMEOUT, CALLBACK_RESEND, CALLBACK_WINDOW, CallbackRequest, Discovery, Peer,
     same_ip,
 };
-use crate::guard::{Guard, MAX_ABORTS_PER_IP};
-use crate::links::{InboxEntry, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id};
+use crate::guard::{ConnectionLimit, Guard, MAX_ABORTS_PER_IP};
+use crate::links::{
+    InboxEntry, InboxKind, Link, LinkEnd, Links, RemoteEnd, Verdict, judge, new_link_id,
+};
 use crate::protocol::{
     self, CRYPTO_VERSION, CallbackHello, Decision, DeviceInfo, FileEntry, HASH_LEN, LINKS_VERSION,
     LinkAi, LinkDir, LinkField, MAX_MESSAGE_BYTES, MIN_MESSAGE_BYTES, Message, Offer, TextKind,
     TransferResult, VERSION_V1,
 };
-use crate::sanitize::unique_path;
+use crate::sanitize::candidate_paths;
 use crate::session::{
     Cipher, Initiator, MAX_HANDSHAKE_MESSAGE, NoiseReader, NoiseWriter, Responder, read_frame,
     write_frame,
@@ -50,7 +52,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Sender: one wall-clock deadline for handshake + Decision (spec §7.3), so a man in the
 /// middle cannot keep the sender waiting while it grinds codes against the receiver.
 pub const SESSION_DEADLINE: Duration = Duration::from_secs(130);
-/// Receiver: handshake messages 1 and 3 and the first encrypted frame within this.
+/// Receiver: from the accepted connection, the hello and then the first v0 Offer, or v1
+/// handshake messages 1 and 3 and the first encrypted frame, within this (spec §3, §7.2).
 pub const RECEIVER_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Transition period (ADR 0010): v1 nodes still talk to v0 peers (old apps) without
@@ -139,7 +142,34 @@ impl Local {
     pub fn fingerprint(&self) -> String {
         self.key.fingerprint()
     }
+
+    /// The [`Discovery::set_protected`] hook of a receiver: ids in the trust store or with a
+    /// link (spec §2 rule 7). The trust ids are re-read at most every [`KNOWN_IDS_REFRESH`].
+    pub fn known_peers(&self) -> crate::discovery::ProtectHook {
+        let (trust, links) = (self.trust.clone(), self.links.clone());
+        let cache: Mutex<Option<(Instant, std::collections::HashSet<String>)>> = Mutex::new(None);
+        Arc::new(move |id: &str| {
+            if links
+                .as_ref()
+                .is_some_and(|l| l.table.for_peer(id).is_some())
+            {
+                return true;
+            }
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let stale = cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= KNOWN_IDS_REFRESH);
+            if stale {
+                let ids = trust.snapshot().peers.into_keys().collect();
+                *cache = Some((Instant::now(), ids));
+            }
+            cache.as_ref().is_some_and(|(_, ids)| ids.contains(id))
+        })
+    }
 }
+
+/// How long [`Local::known_peers`] trusts its copy of the trust store's ids.
+pub const KNOWN_IDS_REFRESH: Duration = Duration::from_secs(5);
 
 /// Progress callbacks, shared by sender and receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +206,9 @@ pub enum Warning {
     HandshakeAborts { recent: usize },
     /// The list of known devices could not be saved (the device will look new next time).
     TrustNotSaved(String),
+    /// A received file was published but its `.hoppy-part` name could not be removed, even
+    /// after a retry (e.g. an antivirus held it): leftover clutter the user may delete.
+    PartNotRemoved { path: PathBuf, error: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,16 +297,71 @@ pub enum LinkSendOutcome {
 }
 
 /// Opens a link with `peer` (spec §8.3–8.4): `dir` and `ai` as seen from this device
-/// (`SendOnly` = only this device sends). The peer's user is asked; on acceptance the link
-/// is recorded in `local.links` (replacing an older link with that device). Direct first,
-/// then the callback of spec §6 when `discovery` is given. Errors: [`Error::Input`] if
-/// `local` has no links or the peer does not advertise `links` and `crypto`, or this
-/// device already holds [`crate::links::MAX_LINKS`] links with others.
+/// (`SendOnly` = only this device sends); messages go the same way as files. The peer's
+/// user is asked; on acceptance the link is recorded in `local.links` (replacing an older
+/// link with that device). Direct first, then the callback of spec §6 when `discovery` is
+/// given. Errors: [`Error::Input`] if `local` has no links or the peer does not advertise
+/// `links` and `crypto`, or this device already holds [`crate::links::MAX_LINKS`] links with
+/// others.
 pub fn open_link(
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
     dir: LinkDir,
+    ai: LinkAi,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<LinkOpenOutcome, Error> {
+    open_link_split(peer, local, discovery, dir, dir, ai, progress)
+}
+
+/// The `link` member of an `open` for these terms (spec §8.6), seen from this device, toward
+/// a peer advertising `links` (`peer_links`): `msg` only to peers with `links ≥ 2`. Toward a
+/// `links:1` peer, files and messages share one direction: messages off (`msg` `none` or `ai`
+/// `off`) become `ai` `off` with the files direction; other differing directions, and links
+/// without files, are refused ([`Error::Input`]). Returns the field and the terms recorded
+/// here (files, messages, ai). A link that allows nothing is refused too.
+pub fn link_open_field(
+    id: &str,
+    peer_name: &str,
+    peer_links: Option<u8>,
+    files: LinkDir,
+    msg: LinkDir,
+    ai: LinkAi,
+) -> Result<(LinkField, (LinkDir, LinkDir, LinkAi)), Error> {
+    let messages_off = msg == LinkDir::None || ai == LinkAi::Off;
+    if files == LinkDir::None && messages_off {
+        return Err(Error::Input(
+            "a link must allow files or messages (files none needs messages and ai not off)".into(),
+        ));
+    }
+    if peer_links.unwrap_or(0) >= protocol::LINKS_VERSION {
+        let field = LinkField::open_split(id, files, msg, ai);
+        return Ok((field, (files, msg, ai)));
+    }
+    if files == msg {
+        return Ok((LinkField::open(id, files, ai), (files, msg, ai)));
+    }
+    if files != LinkDir::None && messages_off {
+        let field = LinkField::open(id, files, LinkAi::Off);
+        return Ok((field, (files, LinkDir::None, LinkAi::Off)));
+    }
+    Err(Error::Input(format!(
+        "{peer_name} runs an older Hoppy whose links carry files and messages in the same \
+         direction (files {}, messages {} cannot be expressed): use the same direction for \
+         both, turn messages off, or update Hoppy on {peer_name}",
+        files.as_str(),
+        msg.as_str()
+    )))
+}
+
+/// [`open_link`] with separate directions for files (`files`) and messages (`msg`), both seen
+/// from this device (spec §8.6). See [`link_open_field`] for peers with `links:1`.
+pub fn open_link_split(
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    files: LinkDir,
+    msg: LinkDir,
     ai: LinkAi,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<LinkOpenOutcome, Error> {
@@ -285,7 +373,9 @@ pub fn open_link(
         )));
     }
     let id = new_link_id();
-    let offer = control_offer(local, LinkField::open(&id, dir, ai), None);
+    let (field, (dir, msg, ai)) =
+        link_open_field(&id, &peer.device.name, peer.links, files, msg, ai)?;
+    let offer = control_offer(local, field, None);
     let (stream, route) = connect(peer, discovery, true, progress)?;
     let rules = SessionRules::link(None);
     let (outcome, key) = send_session(stream, route, peer, local, &offer, &[], rules, progress)?;
@@ -295,7 +385,7 @@ pub fn open_link(
             // (another `open` filled the table meanwhile), the peer holds a link we do not:
             // it ends there by the idle rule or at our next `link_unknown`, and is harmless
             // meanwhile (only this device could use it).
-            let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true);
+            let link = Link::new(&id, &peer.device.id, &name, key, dir, ai, true).with_msg(msg);
             links
                 .table
                 .insert(link.clone())
@@ -331,34 +421,63 @@ pub fn close_link(
 }
 
 /// Sends files on link `link_id` (spec §8.3 `use`): the peer accepts them without asking
-/// when the link allows this direction. Fails with [`Error::Input`] if the link is not in
-/// `local.links`, belongs to another device, or does not let this device send.
+/// when the link allows this direction. `channel` (spec §8.5; `None` or `""` = default): the
+/// receiver notes the delivery in that channel of its inbox. Fails with [`Error::Input`] if
+/// the link is not in `local.links`, belongs to another device, or does not let this device
+/// send, or if `channel` is not a valid label.
+#[allow(clippy::too_many_arguments)]
 pub fn send_files_on_link(
     link_id: &str,
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
+    channel: Option<&str>,
     paths: &[PathBuf],
     progress: &mut dyn FnMut(Progress),
 ) -> Result<LinkSendOutcome, Error> {
+    let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
-    let link = sendable_link(links, link_id, peer)?;
+    let link = sendable_link(links, link_id, peer, false)?;
     let mut offer = build_offer(&local.device, paths)?;
     offer.link = Some(LinkField::use_link(link_id));
+    offer.channel = channel;
     let (stream, route) = connect(peer, discovery, true, progress)?;
     let rules = SessionRules::link(Some(link.peer_key));
     let (outcome, _) = send_session(stream, route, peer, local, &offer, paths, rules, progress)?;
     Ok(link_outcome(links, link_id, outcome))
 }
 
+/// Sends files without a link but on `channel` (spec §8.5): a plain files offer (the peer's
+/// user is asked as usual) that also carries the channel, so the receiver notes the delivery
+/// in that channel of its inbox. Encrypted only, to a peer that advertises `links` (§8.1).
+pub fn send_files_on_channel(
+    channel: &str,
+    peer: &Peer,
+    local: &Local,
+    discovery: Option<&Discovery>,
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(Progress),
+) -> Result<SendOutcome, Error> {
+    let channel = channel_field(Some(channel))?;
+    link_capable(peer, local)?;
+    let mut offer = build_offer(&local.device, paths)?;
+    offer.channel = channel;
+    let (stream, route) = connect(peer, discovery, true, progress)?;
+    let rules = SessionRules::link(None);
+    send_session(stream, route, peer, local, &offer, paths, rules, progress)
+        .map(|(outcome, _)| outcome)
+}
+
 /// Sends a text message (spec §8.2): on link `link_id` (delivered per the link's `ai`), or
-/// without a link (the peer's user is asked). `text`: 1 – 65 536 UTF-8 bytes.
+/// without a link (the peer's user is asked). `channel` (spec §8.5; `None` or `""` =
+/// default): the receiver files it under that channel. `text`: 1 – 65 536 UTF-8 bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn send_message(
     peer: &Peer,
     local: &Local,
     discovery: Option<&Discovery>,
     link_id: Option<&str>,
+    channel: Option<&str>,
     kind: TextKind,
     text: &str,
     progress: &mut dyn FnMut(Progress),
@@ -368,9 +487,10 @@ pub fn send_message(
             "a message is {MIN_MESSAGE_BYTES} to {MAX_MESSAGE_BYTES} bytes"
         )));
     }
+    let channel = channel_field(channel)?;
     let links = link_capable(peer, local)?;
     let pinned = match link_id {
-        Some(id) => Some(sendable_link(links, id, peer)?.peer_key),
+        Some(id) => Some(sendable_link(links, id, peer, true)?.peer_key),
         None => None,
     };
     let message = Message {
@@ -380,6 +500,7 @@ pub fn send_message(
     let field = link_id.map(LinkField::use_link);
     let offer = Offer {
         link: field,
+        channel,
         message: Some(message),
         ..Offer::files(local.device.clone(), Vec::new())
     };
@@ -393,6 +514,19 @@ pub fn send_message(
             SendOutcome::Declined(r) => LinkSendOutcome::Declined(r),
         },
     })
+}
+
+/// The Offer's `channel` (spec §8.5): `None`/`""` = default (absent on the wire).
+fn channel_field(channel: Option<&str>) -> Result<Option<String>, Error> {
+    match channel {
+        None | Some("") => Ok(None),
+        Some(c) if protocol::is_valid_channel(c) => Ok(Some(c.to_string())),
+        Some(c) => Err(Error::Input(format!(
+            "invalid channel {:?}: 1 to {} characters among A-Z a-z 0-9 . _ -",
+            crate::sanitize::display_text(c, 80),
+            protocol::MAX_CHANNEL_LEN
+        ))),
+    }
 }
 
 /// Spec §8.1: links and messages only with `links` + encryption on both sides.
@@ -410,7 +544,9 @@ fn link_capable<'a>(peer: &Peer, local: &'a Local) -> Result<&'a Links, Error> {
     Ok(links)
 }
 
-fn sendable_link(links: &Links, id: &str, peer: &Peer) -> Result<Link, Error> {
+/// The link `id` with `peer`, if it lets this device send files (`message: false`) or
+/// messages (`message: true`, spec §8.6).
+fn sendable_link(links: &Links, id: &str, peer: &Peer, message: bool) -> Result<Link, Error> {
     let link = links
         .table
         .get(id)
@@ -421,13 +557,29 @@ fn sendable_link(links: &Links, id: &str, peer: &Peer) -> Result<Link, Error> {
             link.peer_name, peer.device.name
         )));
     }
-    if !link.dir.can_send() {
+    let (way, what) = if message {
+        (link.msg, "messages")
+    } else {
+        (link.dir, "files")
+    };
+    if !way.can_send() {
         return Err(Error::Input(format!(
-            "link {id} only lets {} send to this device",
-            link.peer_name
+            "link {id} does not let this device send {what} to {} ({what}: {})",
+            link.peer_name,
+            way_text(way)
         )));
     }
     Ok(link)
+}
+
+/// A direction seen from this device, for error texts.
+fn way_text(way: LinkDir) -> &'static str {
+    match way {
+        LinkDir::SendOnly => "this device only sends",
+        LinkDir::RecvOnly => "this device only receives",
+        LinkDir::Both => "both ways",
+        LinkDir::None => "none",
+    }
 }
 
 fn control_offer(local: &Local, link: LinkField, message: Option<Message>) -> Offer {
@@ -1024,13 +1176,15 @@ pub trait ReceiveHandler: Send + Sync {
     }
     /// Spec §8.3 `open`: may `offer.sender` open a link with this device? Blocking; ask the
     /// user, showing the device, `session` (trust state, SAS) and the directions **from this
-    /// device's view** (`RecvOnly` = "only receive from it"). Default: decline.
+    /// device's view** (`RecvOnly` = "only receive from it"): `dir` for files, `msg` for
+    /// messages (spec §8.6; `ai` `off` refuses messages whatever `msg` says). Default: decline.
     fn link_request(
         &self,
         _from: SocketAddr,
         _offer: &Offer,
         _session: &SessionInfo,
         _dir: LinkDir,
+        _msg: LinkDir,
         _ai: LinkAi,
     ) -> bool {
         false
@@ -1058,20 +1212,28 @@ pub trait ReceiveHandler: Send + Sync {
     fn link_opened(&self, _from: SocketAddr, _link: &Link) {}
 }
 
-/// Accepts connections forever, one thread each.
+/// Accepts connections forever, one thread each, at most [`crate::guard::MAX_CONNECTIONS`]
+/// at once ([`crate::guard::MAX_CONNECTIONS_PER_IP`] per source IP); a connection over a cap
+/// is closed unread.
 pub fn serve(
     listener: TcpListener,
     dir: PathBuf,
     local: Local,
     handler: Arc<dyn ReceiveHandler>,
 ) -> ! {
+    let limit = ConnectionLimit::new();
     loop {
         match listener.accept() {
             Ok((stream, from)) => {
+                let Some(permit) = limit.try_acquire(from.ip()) else {
+                    drop(stream);
+                    continue;
+                };
                 let dir = dir.clone();
                 let handler = Arc::clone(&handler);
                 let local = local.clone();
                 thread::spawn(move || {
+                    let _permit = permit;
                     let result = receive_one(stream, from, &dir, &local, handler.as_ref());
                     if let Some(result) = result {
                         handler.finished(from, &result);
@@ -1127,28 +1289,35 @@ pub fn receive_one(
     local: &Local,
     handler: &dyn ReceiveHandler,
 ) -> Option<Result<Vec<PathBuf>, Error>> {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    // One deadline for the hello and the first frames (spec §3, §7.2): a peer trickling a
+    // byte every 29 s cannot hold one of the capped connection slots.
+    let timing = Timing::new(
+        IO_TIMEOUT,
+        Some(Instant::now() + RECEIVER_HANDSHAKE_DEADLINE),
+    );
+    let mut timed = TimedStream::new(&stream, &timing).ok()?;
     // Unbuffered: nothing past the hello may be consumed before we know the version.
-    let version = protocol::read_hello(&mut &stream).ok()?;
-    let reader = stream.try_clone().ok()?;
+    let version = protocol::read_hello(&mut timed).ok()?;
     if version == VERSION_V1 {
-        return receive_v1(stream, reader, from, dir, local, handler);
+        return receive_v1(stream, timed, timing, from, dir, local, handler);
     }
-    let mut reader: Box<dyn Read> = Box::new(BufReader::with_capacity(CHUNK, reader));
-    let mut writer: Box<dyn Write> = Box::new(stream);
+    // Without the transition allowance every v0 sender is refused, before its offer is read.
+    if !local.policy.allow_plaintext {
+        refuse_unread(&stream, timed, "encryption_required");
+        return None;
+    }
+    let mut reader: Box<dyn Read> = Box::new(BufReader::with_capacity(CHUNK, timed));
     let first: serde_json::Value = protocol::read_json(&mut reader).ok()?;
+    timing.set(IO_TIMEOUT, None);
+    let mut writer: Box<dyn Write> = Box::new(stream);
     let Ok(offer) = serde_json::from_value::<Offer>(first) else {
         reject(&mut writer, "invalid_offer");
         return None;
     };
     let session = SessionInfo::plaintext();
     // A device whose key we hold speaks v1: plaintext from its id is a downgrade (or an
-    // impersonation). Without the transition allowance, every v0 sender is refused.
-    if !local.policy.allow_plaintext {
-        reject(&mut writer, "encryption_required");
-        return None;
-    }
+    // impersonation).
     if local.trust.get(&offer.sender.id).is_some() {
         // The specific reason stays local: an impostor learns nothing (spec §7.4).
         reject(&mut writer, "declined");
@@ -1176,6 +1345,18 @@ pub fn receive_one(
 fn reject(writer: &mut dyn Write, reason: &str) {
     let _ = protocol::write_json(writer, &Decision::reject(reason));
     let _ = writer.flush();
+}
+
+/// Answers `reason` without reading the offer, then discards what the sender still writes
+/// (at most one JSON frame, within the deadline of `unread`): closing with unread bytes would
+/// reset the connection and could drop the Decision before the sender reads it.
+fn refuse_unread(stream: &TcpStream, unread: TimedStream, reason: &str) {
+    reject(&mut &*stream, reason);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(
+        &mut unread.take(u64::from(protocol::MAX_JSON_FRAME) + 4),
+        &mut std::io::sink(),
+    );
 }
 
 /// `handler.blocked`, at most once a minute per sender id and reason.
@@ -1206,7 +1387,8 @@ fn report_aborts(local: &Local, handler: &dyn ReceiveHandler, from: SocketAddr, 
 /// after message 2 without a first frame count as aborted handshakes ([`Guard`]).
 fn receive_v1(
     stream: TcpStream,
-    raw: TcpStream,
+    mut timed: TimedStream,
+    timing: Timing,
     from: SocketAddr,
     dir: &Path,
     local: &Local,
@@ -1214,8 +1396,6 @@ fn receive_v1(
 ) -> Option<Result<Vec<PathBuf>, Error>> {
     let ip = from.ip().to_canonical();
     let started = Instant::now();
-    let timing = Timing::new(IO_TIMEOUT, Some(started + RECEIVER_HANDSHAKE_DEADLINE));
-    let mut timed = TimedStream::new(&raw, &timing).ok()?;
     let admitted = local.guard().admit(ip, started);
     let msg1 = read_frame(&mut timed, MAX_HANDSHAKE_MESSAGE).ok()??;
     if let Err(refused) = admitted {
@@ -1380,7 +1560,40 @@ fn accept_and_receive(
     };
     let _ = protocol::write_json(writer, &reply);
     let _ = writer.flush();
+    if let Ok(saved) = &result {
+        note_channel_files(offer, saved, ctx); // after the Result, like Kotlin and Python
+    }
     Some(result)
+}
+
+/// Spec §8.5: a delivered files offer that carried a `channel` becomes a files note in that
+/// channel of the inbox (published names, no contents), so the reader of the channel learns
+/// the files arrived. Only v1 sessions carry a channel (`validate`), only nodes with links
+/// keep an inbox.
+fn note_channel_files(offer: &Offer, saved: &[PathBuf], ctx: &Ctx<'_>) {
+    let (Some(channel), Some(links)) = (offer.channel.as_deref(), ctx.local.links.as_ref()) else {
+        return;
+    };
+    if ctx.remote_key.is_none() || saved.is_empty() {
+        return;
+    }
+    let names = saved
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    let link_id = offer.link.as_ref().map(|l| l.id.as_str());
+    links.inbox.push_entry(
+        &offer.sender.id,
+        &offer.sender.name,
+        link_id,
+        channel,
+        InboxKind::Files {
+            names,
+            dir: ctx.dir.to_path_buf(),
+        },
+        "",
+    );
 }
 
 /// Decision accept + Result ok, no file loop (spec §8.3 open/close/message).
@@ -1413,17 +1626,17 @@ fn receive_link_offer(
         return None;
     };
     match verdict {
-        Verdict::AskLink { dir, ai } => {
+        Verdict::AskLink { dir, msg, ai } => {
             let id = offer
                 .link
                 .as_ref()
                 .map(|f| f.id.clone())
                 .unwrap_or_default();
-            if !handler.link_request(from, &offer, &session, dir, ai) {
+            if !handler.link_request(from, &offer, &session, dir, msg, ai) {
                 reject(writer, "declined");
                 return None;
             }
-            let link = Link::new(&id, &peer.id, &peer.name, key, dir, ai, false);
+            let link = Link::new(&id, &peer.id, &peer.name, key, dir, ai, false).with_msg(msg);
             if links.table.insert(link.clone()).is_err() {
                 reject(writer, "busy"); // filled up (or the id got taken) while asking
                 return None;
@@ -1466,6 +1679,7 @@ fn receive_link_offer(
                 links,
                 peer,
                 link.as_ref().map(|l| l.id.as_str()),
+                offer.channel.as_deref(),
                 message,
                 ctx,
             );
@@ -1474,7 +1688,8 @@ fn receive_link_offer(
         Verdict::DeliverMessage(link) => {
             let message = offer.message.as_ref()?;
             links.table.touch(&link.id, Instant::now());
-            deliver_message(writer, links, peer, Some(&link.id), message, ctx);
+            let channel = offer.channel.as_deref();
+            deliver_message(writer, links, peer, Some(&link.id), channel, message, ctx);
             None
         }
         Verdict::LinkFiles(link, names) => {
@@ -1495,15 +1710,21 @@ fn deliver_message(
     links: &Links,
     peer: &PeerKey,
     link_id: Option<&str>,
+    channel: Option<&str>,
     message: &Message,
     ctx: &Ctx<'_>,
 ) {
     if accept(writer).is_err() {
         return;
     }
-    let entry = links
-        .inbox
-        .push(&peer.id, &peer.name, link_id, message.kind, &message.text);
+    let entry = links.inbox.push_entry(
+        &peer.id,
+        &peer.name,
+        link_id,
+        channel.unwrap_or(""),
+        InboxKind::Message(message.kind),
+        &message.text,
+    );
     let ok = TransferResult {
         ok: true,
         error: None,
@@ -1537,8 +1758,7 @@ fn receive_files(
                 size: entry.size,
             },
         );
-        let part = unique_path(dir, &format!("{name}.hoppy-part"));
-        let mut out = PartFile::create(&part)?;
+        let mut out = PartFile::create(dir, &format!("{name}.hoppy-part"))?;
         let mut hasher = Sha256::new();
         let mut remaining = entry.size;
         while remaining > 0 {
@@ -1561,8 +1781,19 @@ fn receive_files(
             handler.progress(from, Progress::FileDone { index, path: None });
             continue; // PartFile drop deletes the partial file; stream is still in sync.
         }
-        let final_path = unique_path(dir, name);
-        out.commit(&final_path)?;
+        let Published {
+            path: final_path,
+            part_left,
+        } = out.commit(dir, name)?;
+        if let Some((part, e)) = part_left {
+            handler.warning(
+                from,
+                &Warning::PartNotRemoved {
+                    path: part,
+                    error: e.to_string(),
+                },
+            );
+        }
         handler.progress(
             from,
             Progress::FileDone {
@@ -1592,13 +1823,23 @@ struct PartFile {
 }
 
 impl PartFile {
-    fn create(path: &Path) -> Result<Self, Error> {
-        let file = File::create_new(path)?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            file: Some(BufWriter::with_capacity(CHUNK, file)),
-            committed: false,
-        })
+    /// Creates the first free `name`, `name (1)`, … in `dir` (exclusive create, so two
+    /// parallel receives of the same name never share a part file).
+    fn create(dir: &Path, name: &str) -> Result<Self, Error> {
+        for path in candidate_paths(dir, name) {
+            match File::create_new(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        path,
+                        file: Some(BufWriter::with_capacity(CHUNK, file)),
+                        committed: false,
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!("candidate_paths is endless")
     }
 
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -1609,15 +1850,135 @@ impl PartFile {
         Ok(())
     }
 
-    fn commit(mut self, to: &Path) -> Result<(), Error> {
+    /// Publishes the verified file as the first free `name`, `name (1)`, … in `dir`, never
+    /// replacing an existing file (spec §4), and returns where it went, with the error if the
+    /// `.hoppy-part` name could not be removed afterwards (the file itself is published).
+    fn commit(mut self, dir: &Path, name: &str) -> Result<Published, Error> {
         let mut writer = self.file.take().expect("open until commit");
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
-        fs::rename(&self.path, to)?;
+        let published = publish_no_replace(&self.path, dir, name)?;
         self.committed = true;
-        Ok(())
+        Ok(published)
     }
+}
+
+/// Where [`publish_no_replace`] put a file.
+#[derive(Debug)]
+struct Published {
+    path: PathBuf,
+    /// The part name is still there (after a retry): e.g. an antivirus held it open on
+    /// Windows. Only clutter; the caller reports it ([`Warning::PartNotRemoved`]).
+    part_left: Option<(PathBuf, std::io::Error)>,
+}
+
+/// Serialises the fallback publish of [`publish_no_replace`] within this process.
+static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Moves `from` to the first free `name`, `name (1)`, … in `dir` without ever overwriting.
+/// A plain "exists? then rename" races: two receives of the same name pick the same target
+/// and the second rename replaces the first file (on every OS). A hard link fails with
+/// `AlreadyExists` instead, so each receive gets its own name; then the part name is removed
+/// (retried once). Filesystems without hard links (FAT/exFAT, some shares) fall back to
+/// [`publish_locked`].
+fn publish_no_replace(from: &Path, dir: &Path, name: &str) -> Result<Published, Error> {
+    for to in candidate_paths(dir, name) {
+        match fs::hard_link(from, &to) {
+            Ok(()) => {
+                // Both names point at the data now; a leftover part name is only clutter.
+                let part_left = remove_part(from).err().map(|e| (from.to_path_buf(), e));
+                return Ok(Published {
+                    path: to,
+                    part_left,
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => {
+                if publish_locked(from, &to)? {
+                    return Ok(Published {
+                        path: to,
+                        part_left: None,
+                    });
+                }
+            }
+        }
+    }
+    unreachable!("candidate_paths is endless")
+}
+
+/// Removes the part name after a hard-link publish, once more after a short pause if the
+/// first try fails (Windows antivirus scanners briefly hold new files open).
+fn remove_part(part: &Path) -> std::io::Result<()> {
+    let attempt = || match fs::remove_file(part) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    attempt().or_else(|_| {
+        thread::sleep(Duration::from_millis(200));
+        attempt()
+    })
+}
+
+/// Fallback of [`publish_no_replace`]: renames `from` to `to` only if nothing is there (not
+/// even a dangling symlink). `Ok(false)` = taken, try the next name. Linux and Apple systems
+/// rename atomically without replacing (`renameat2(RENAME_NOREPLACE)`,
+/// `renamex_np(RENAME_EXCL)`), which also holds against other processes. Elsewhere (Windows,
+/// filesystems without that flag) it checks and renames under [`PUBLISH_LOCK`]: safe within
+/// this process, but another program creating the same name in between could be replaced.
+fn publish_locked(from: &Path, to: &Path) -> Result<bool, Error> {
+    if let Some(renamed) = rename_no_replace(from, to)? {
+        return Ok(renamed);
+    }
+    let _guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if fs::symlink_metadata(to).is_ok() {
+        return Ok(false);
+    }
+    fs::rename(from, to)?;
+    Ok(true)
+}
+
+/// An atomic rename that fails if `to` exists: `Some(true)` renamed, `Some(false)` taken,
+/// `None` = not available on this system or filesystem.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<Option<bool>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))
+    };
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both arguments are valid NUL-terminated paths that outlive the call.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    // SAFETY: as above.
+    #[cfg(target_vendor = "apple")]
+    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(Some(true));
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EEXIST) => Ok(Some(false)),
+        // EPERM: a sandbox (e.g. an older seccomp profile) that blocks the syscall.
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EPERM) => Ok(None),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_replace(_from: &Path, _to: &Path) -> std::io::Result<Option<bool>> {
+    Ok(None)
 }
 
 impl Drop for PartFile {
@@ -1658,5 +2019,89 @@ mod tests {
         assert_eq!(plan(None, true, allow), enc(false));
         assert_eq!(plan(Some(0), false, strict), enc(false));
         assert_eq!(plan(None, false, strict), enc(false));
+    }
+
+    /// Many receives of the same name publishing at the same instant: each file keeps its
+    /// own name and content, nothing is overwritten, no part file is left behind.
+    fn concurrent_publish(publish: fn(&Path, &Path, &str) -> Result<PathBuf, Error>) {
+        const N: usize = 12;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"already here").unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(N));
+        let threads: Vec<_> = (0..N)
+            .map(|i| {
+                let dir = dir.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let part = dir.join(format!("part{i}"));
+                    fs::write(&part, format!("content {i}")).unwrap();
+                    barrier.wait();
+                    publish(&part, &dir, "a.txt").unwrap()
+                })
+            })
+            .collect();
+        let mut paths: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), N, "every publish got its own name");
+        let mut contents: Vec<String> = paths
+            .iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
+        contents.sort();
+        let mut expected: Vec<String> = (0..N).map(|i| format!("content {i}")).collect();
+        expected.sort();
+        assert_eq!(contents, expected, "no file was overwritten");
+        assert_eq!(
+            fs::read(dir.path().join("a.txt")).unwrap(),
+            b"already here",
+            "the existing file is untouched"
+        );
+        let left = fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, N + 1, "part files are gone");
+    }
+
+    #[test]
+    fn concurrent_publish_never_overwrites() {
+        concurrent_publish(|from, dir, name| {
+            let p = publish_no_replace(from, dir, name)?;
+            assert!(p.part_left.is_none());
+            Ok(p.path)
+        });
+    }
+
+    #[test]
+    fn concurrent_publish_without_hard_links_never_overwrites() {
+        fn locked_only(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, Error> {
+            for to in candidate_paths(dir, name) {
+                if publish_locked(from, &to)? {
+                    return Ok(to);
+                }
+            }
+            unreachable!()
+        }
+        concurrent_publish(locked_only);
+    }
+
+    /// The fallback rename never replaces a file, even one another process created.
+    #[test]
+    fn fallback_rename_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, taken, free) = (
+            dir.path().join("p.hoppy-part"),
+            dir.path().join("a.txt"),
+            dir.path().join("a (1).txt"),
+        );
+        fs::write(&part, b"new").unwrap();
+        fs::write(&taken, b"old").unwrap();
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        assert_eq!(rename_no_replace(&part, &taken).unwrap(), Some(false));
+        assert!(!publish_locked(&part, &taken).unwrap());
+        assert_eq!(fs::read(&taken).unwrap(), b"old");
+        assert!(publish_locked(&part, &free).unwrap());
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert!(!part.exists());
+        // Removing a part name that is already gone is fine.
+        remove_part(&part).unwrap();
     }
 }

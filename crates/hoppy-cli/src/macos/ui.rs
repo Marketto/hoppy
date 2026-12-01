@@ -1,6 +1,6 @@
 //! `platform::ui` on macOS: the API of `platform::win`, on AppKit (objc2).
 //!
-//! Threading: AppKit lives on the main thread, where `gui.rs` runs its event loop.
+//! Threading: AppKit lives on the main thread, where `gui/tray.rs` runs its event loop.
 //! `Tray::next_event` pumps AppKit events (`nextEventMatchingMask…` + `sendEvent`) until
 //! our own channel has a `TrayEvent`; events from other threads (wakers, timers,
 //! notification clicks) are sent to the channel, then the main thread is woken by an

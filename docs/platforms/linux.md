@@ -38,11 +38,11 @@ UX (`docs/platforms/macos-ios.md`, ADR 0008).
 | **Tray menu** | header "Hoppy · receiving as NAME", *Send files…*, *Link to a device…*, *Active links (N)…* / *Messages (N)…* (while there are some; [Links and messages](windows.md#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check), *Theme* ▸ (Purikura, Showa, Manga, Yume, Night: the send window's look), *Connect to Claude Code…*, *Trusted devices…*, *About…* (dialog: "Hoppy", "Version X.Y.Z" (+ " · development" in dev builds), "by Marco Ricupero", https://github.com/Marketto/hoppy; buttons *Close* (default), *Check for updates* (not in dev builds), *GitHub page*, *Legal…* = the terms in the browser (linking to privacy and licences), *Diagnostics* = the log in the text editor), *Quit*; a bold *Update to X…* (installed from the .deb) or *Download Hoppy X…* (other copies) entry on top when an update exists. Left click opens it too. |
 
 Strings: Italian when the message locale is Italian (`LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG`),
-else English (`gui.rs` string table, shared with Windows).
+else English (`crates/hoppy-cli/src/gui/strings.rs` string table, shared with Windows).
 
 ## How it works
 
-`hoppyw` is one cross-platform GUI binary: `crates/hoppy-cli/src/gui.rs` holds the logic for
+`hoppyw` is one cross-platform GUI binary: `crates/hoppy-cli/src/gui/` holds the logic for
 both systems and calls `platform::ui`, which is `platform::win` on Windows and
 `crates/hoppy-cli/src/linux/ui.rs` here (same API; `ui::NATIVE_POPUPS = false` switches the
 two places where the UIs differ). Pure Rust except the send window, which links WebKitGTK
@@ -95,7 +95,7 @@ Only a copy installed from the .deb (`/usr/bin/hoppyw`, `hoppy` package register
 dpkg) updates itself; others (built from source) get *Download Hoppy X…*, which opens the
 portal.
 
-The tray checks 30 s after the tray starts, then every 3 hours of wall-clock time (sleep included), a minute after waking from sleep (seen as a jump of the wall clock between the checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated calls per hour per IP). Opening the menu re-publishes it when a release turns up
+The tray checks on the shared cadence of [docs/release.md](../release.md#when-the-desktop-trays-check-for-updates). Opening the menu re-publishes it when a release turns up
 (`Tray::set_menu`). *About… → Check for updates* checks at once and answers with a notification
 ("up to date", "X is available — click …", or the error).
 

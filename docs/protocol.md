@@ -30,12 +30,17 @@ encrypted, during the transition (§7.1).
 | Max Noise message (v1) | 65 535 bytes (`u16` length); handshake messages ≤ 2 048 bytes |
 | Max JSON frame | 1 MiB (1 048 576 bytes) |
 | Max files per offer | 10 000 |
+| Max file size and max offer total (§3) | 2^53 − 1 bytes (9 007 199 254 740 991) |
+| Max sanitized file name (§4) | 200 UTF-8 bytes; extension kept when ≤ 20 bytes |
 | Announce interval | 5 s |
 | Peer expiry | 15 s without any message |
+| Max peers listed (§2 rule 7) | 256 (least recently heard unprotected peer dropped first); 4 distinct ids per source IP (loopback exempt) |
 | Direct connect timeout before callback (§6) | 3 s |
 | Callback window / re-send / connect timeout (§6) | 20 s / 2 s / 3 s |
 | Callback hello: whole-read deadline / max JSON frame (§6) | 3 s / 1 KiB (1 024 bytes) |
 | Callbacks per receiver | ≤ 10 per minute per source IP, ≤ 30 per minute in total, 1 outstanding per source IP |
+| Receiver connections open at once (§3) | 32 / 8 per source IP (a connection over a cap is closed unread) |
+| Receiver deadline from the accepted connection (§3, §7.2) | 10 s for the hello and the first v0 Offer (v1: the handshake and the first encrypted frame) |
 
 ## 2. Discovery (UDP)
 
@@ -55,7 +60,7 @@ Every message is one UTF-8 JSON object in one datagram (≤ 1024 bytes).
 | `port` | int | TCP transfer port of the sender (`callback`: its callback listener) |
 | `token`, `to` | string | `callback` only, see §6 |
 | `crypto` | int | v1 nodes only: `1` = speaks encrypted sessions (§7.1). Absent on v0 nodes |
-| `links` | int | nodes implementing §8 only: `1` = links and messages. Absent otherwise |
+| `links` | int | nodes implementing §8 only: `1` = links and messages, `2` = also channels (§8.5). Absent otherwise |
 
 Rules:
 
@@ -75,6 +80,27 @@ Rules:
    binds an ephemeral UDP port so unicast replies reach it, is never listed as a
    peer, and does not answer queries. It need not send `bye` (the Rust core does not:
    a desktop sender shares its `id` with the tray receiver, which a `bye` would remove).
+7. A node lists at most **256 peers**, and at most **4 distinct ids per source IP**
+   (IPv4-mapped IPv6 `::ffff:a.b.c.d` is the same IP as `a.b.c.d`), so a flood of made-up
+   ids cannot grow memory and one host cannot fill the table:
+   - A datagram from an id that is not listed from that IP is ignored (not listed) while
+     4 other live (not expired) ids are listed from the same IP. Ids already listed from that
+     IP are refreshed as usual. Loopback sources (127/8, `::1`) are exempt: they are processes
+     on this machine (several nodes, tests), and hosts on the LAN cannot send from them.
+   - A node MAY mark ids as **protected**: the receivers mark devices in their trust store
+     (§7.5) or with a link (§8). Protected ids are exempt from the per-IP cap.
+   - When a datagram from a new id arrives with the table full, expired peers are dropped
+     first, then the **unprotected** peer heard least recently. A protected peer is never
+     evicted for an unprotected new id: if only protected peers are left, the new id is
+     ignored (a protected new id replaces the protected peer heard least recently).
+
+   What a flood can still do: a LAN attacker with more than 64 source addresses (or spoofed
+   ones) sending fresh ids continuously keeps the table full, so devices this node has
+   **never seen** (not trusted, no link) are hidden or pushed out again; protection is judged
+   by id, which is not authenticated (§7.7), so a forged datagram with a protected id is
+   listed like the real device (the session then fails, §7). Known devices stay listed. With a
+   spoofed source IP, 4 forged ids every 15 s from a new device's own address also keep that
+   one device unlisted until it is trusted or linked.
 
 ### 2.1 Unicast sweep (nodes without multicast)
 
@@ -130,10 +156,22 @@ receiver → sender   JSON frame: Result
  "files":[{"name":"foto.jpg","size":2048}]}
 ```
 
+`size` is a JSON integer (no fraction, no exponent) from 0 to 2^53 − 1, and the sum of all
+`size` values of an offer is at most 2^53 − 1 (9 007 199 254 740 991 bytes, the largest
+integer every JSON implementation reads exactly; 8 PiB). The receiver checks the sum without
+overflow (a 64-bit sum of two 2^63 sizes would wrap to 0 and be shown as "0 B"): a larger size
+or total is `invalid_offer`, checked after the file count (`too_many_files` wins), before
+anyone is asked. Test cases: `offer_sizes` in `docs/test-vectors.json`.
+
 **Decision**: `{"accept":true}` or `{"accept":false,"reason":"declined"}`.
 Reasons: `declined`, `busy`, `invalid_offer`, `too_many_files`.
 
 **Result**: `{"ok":true}` or `{"ok":false,"error":"hash mismatch: foto.jpg"}`.
+
+Timeouts: every read waits at most **30 s**. The receiver also gives the hello and the
+first Offer frame together one wall-clock deadline of **10 s** from the accepted
+connection (trickled bytes cannot extend it), then closes. A receiver that refuses plaintext
+(§7.1) answers `encryption_required` right after the v0 hello, without reading the Offer.
 
 The receiver closes the connection after the Result. Either side may close at any
 time; a partial file MUST then be deleted.
@@ -147,14 +185,38 @@ test cases in `docs/test-vectors.json`):
 2. Remove control characters (U+0000–U+001F, U+007F).
 3. Replace each of `< > : " | ? *` with `_`.
 4. Trim spaces and dots at both ends.
-5. If empty, `.` or `..` → the offer is invalid (`invalid_offer`).
-6. If the stem (before the first `.`) is a Windows reserved name
-   (`CON PRN AUX NUL COM1-9 LPT1-9`, case-insensitive) → prefix `_`.
-7. Truncate to 200 characters, keeping the extension (text after the last `.`) when
-   it is ≤ 20 characters.
+5. If empty (this covers `.` and `..`) → the offer is invalid (`invalid_offer`). A name that
+   is not valid Unicode (a lone UTF-16 surrogate from a `\uD800` escape) is invalid too.
+6. **Fit**: if the name is longer than **200 UTF-8 bytes**, truncate it: when it has an
+   extension (the text after the last `.`, that dot not first) of at most 20 UTF-8 bytes,
+   cut the stem before that dot to the longest prefix of whole code points that leaves
+   stem + `.` + extension ≤ 200 bytes; otherwise cut the whole name to the longest prefix of
+   whole code points ≤ 200 bytes. A code point is never split. Then trim spaces and dots at
+   both ends again (a cut can leave them at the end).
+7. If the stem (the text before the first `.`, trailing spaces ignored) is a Windows
+   reserved name — `CON PRN AUX NUL CONIN$ CONOUT$ COM0`–`COM9 COM¹ COM² COM³ LPT0`–`LPT9
+   LPT¹ LPT² LPT³` (`COM0`/`LPT0` are harmless on current Windows, reserved anyway for older
+   versions and tools), compared case-insensitively for ASCII letters only — prefix `_` and apply
+   step 6 again (the prefix may add the 201st byte; the stem then starts with `_`, so this
+   step never repeats). Checked after step 6 because a cut can expose a reserved stem
+   (`CON` + 300 spaces + `x` → `_CON`).
 
-Content is written to a temporary `.hoppy-part` file and renamed only after the hash
-matches. Name clashes become `name (1).ext`, `name (2).ext`, ….
+Why bytes: ext4 and APFS limit a name to 255 bytes and NTFS to 255 UTF-16 units; 200 UTF-8
+bytes are at most 200 UTF-16 units, and the longest name Hoppy ever creates — a clash
+candidate of the part file, `name (4294967295).hoppy-part` — stays ≤ 224 bytes / units.
+(Counting characters let 200 Japanese characters become 600 bytes: `ENAMETOOLONG`.)
+
+Content is written to a temporary `name.hoppy-part` file and renamed only after the hash
+matches. Name clashes become `name (1).ext`, `name (2).ext`, … (for the part file
+`name (1).hoppy-part`, …). Publishing never replaces an existing file, even when two
+transfers of the same name finish at once (each takes its name with an exclusive operation,
+e.g. a hard link, not "exists? then rename"). After a hard link the part name is removed,
+retried once (a scanner may hold the new file); if it stays, the receiver reports it and keeps
+the published file. Filesystems without hard links fall back to a rename that refuses to
+replace (Linux `renameat2(RENAME_NOREPLACE)`, Apple `renamex_np(RENAME_EXCL)`); where that is
+missing too (Windows FAT/exFAT; the Kotlin and Python fallbacks) a check + rename under a
+process-wide lock is used, which another program creating the same name in that instant
+could still defeat.
 
 ## 5. Byte-level example
 
@@ -289,7 +351,9 @@ oversized/empty/short frames).
   transition (the UI says "not encrypted") **unless** a key is remembered for
   `offer.sender.id` (that device speaks v1: plaintext would be a downgrade or an
   impersonation) — then it answers `{"accept":false,"reason":"declined"}` without asking and
-  warns its own user — or plaintext is disabled (`"reason":"encryption_required"`).
+  warns its own user — or plaintext is disabled (`"reason":"encryption_required"`, sent right
+  after the v0 hello, before the Offer is read; the receiver then discards up to one frame
+  so the sender is not reset before it reads the answer).
 - Transition switch: `ALLOW_PLAINTEXT_DEFAULT` (Rust `transfer.rs`, `CryptoPolicy`; Python
   `--require-encryption`). A later release turns it off: v1 nodes then refuse v0 peers in both
   directions (ADR 0010). UIs MUST show plaintext sessions as "non cifrato" / "not encrypted".
@@ -319,8 +383,8 @@ sender → receiver   u16 len + Noise message 3  (-> s, se)           payload: s
   apply inside).
 - Timeouts: 30 s per read as in §3. **Sender**: one wall-clock deadline of **130 s** from the
   hello to the Decision (handshake + the receiver's user deciding); trickled bytes cannot
-  extend it. **Receiver**: messages 1 and 3 and the first encrypted frame within **10 s** of
-  the hello.
+  extend it. **Receiver**: the hello, messages 1 and 3 and the first encrypted frame within
+  **10 s** of the accepted connection (the same deadline as the v0 Offer, §3).
 
 ### 7.3 Handshake
 
@@ -538,14 +602,17 @@ inside an **encrypted** session (§7); a v0 session never carries these fields.
 
 ### 8.1 Capability
 
-Nodes that implement §8 add `"links":1` to every discovery datagram and to the callback
-hello, next to `crypto`, parsed the same lenient way (§7.1: a non-negative integer counts,
-anything else is absent). A sender uses `link` or `message` only toward a peer that
-advertised `links ≥ 1` **and** `crypto ≥ 1`. Older v1 nodes never see these fields.
+Nodes that implement §8 add `"links":2` (`1` before channels, §8.5) to every discovery
+datagram and to the callback hello, next to `crypto`, parsed the same lenient way (§7.1: a
+non-negative integer counts, anything else is absent). A sender uses `link`, `message` or
+`channel` only toward a peer that advertised `links ≥ 1` **and** `crypto ≥ 1`. Older v1
+nodes never see these fields.
 
 ### 8.2 Offer fields
 
-The Offer (§3) gains two optional members. Example of an opening request:
+The Offer (§3) gains optional members, serialized in this order: `sender`, `files`, `link`,
+`channel` (§8.5), `message` (absent members are omitted). Inside `link` the order is `op`,
+`id`, `dir`, `ai`, `msg` (§8.6). Example of an opening request:
 
 ```json
 {"sender":{"id":"5f0c…","name":"Marco-PC","platform":"windows"},"files":[],
@@ -556,8 +623,9 @@ The Offer (§3) gains two optional members. Example of an opening request:
 | --- | --- | --- |
 | `link.op` | `open`, `close`, `use` | |
 | `link.id` | 32 lowercase hex chars | 128 bits from a CSPRNG, chosen by whoever opens the link |
-| `link.dir` | `send`, `recv`, `both` | `open` only. Seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only |
-| `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.4) on this link: refused / each one confirmed by the receiving user / delivered without asking |
+| `link.dir` | `send`, `recv`, `both`, `none` | `open` only. Direction of **files**, seen **from the opener**: `send` = opener → peer only, `recv` = peer → opener only; `none` (§8.6) only with `msg` |
+| `link.ai` | `off`, `ask`, `auto` | `open` only. Messages (§8.3) on this link: refused / each one confirmed by the receiving user / delivered without asking |
+| `link.msg` | `send`, `recv`, `both`, `none` | `open` only, optional (§8.6). Direction of **messages**, seen from the opener; absent = same as `dir` |
 | `message.kind` | `text`, `prompt` | an unknown kind is read as `text` |
 | `message.text` | UTF-8 string | 1 – 65 536 bytes once decoded |
 
@@ -567,10 +635,13 @@ an empty `files`; an offer with `files` empty and neither `message` nor `link`
 `open`/`close` is invalid as before; unknown `op`/`dir`/`ai` values, a malformed `id`, or
 `dir`/`ai` on `close`/`use` are invalid; a `link` or `message` that is not a JSON object, or
 a `text` that is not a string, is invalid. A member that is `null` counts as absent; unknown
-members inside `link`/`message` are ignored. Any `link` or `message` in a v0 session is
-invalid. Vectors: the `links` block of `docs/test-vectors.json` (`valid_offers`,
+members inside `link`/`message` are ignored. Any `link`, `message` or `channel` in a v0
+session is invalid. Vectors: the `links` block of `docs/test-vectors.json` (`valid_offers`,
 `lenient_offers`, `invalid_offers`, `invalid_in_v0`, `lenient_links`, `dir_views`,
-`announce_json`, `callback_json`, `callback_hello_json`, `receiver_cases`), generated by
+`announce_json`, `callback_json`, `callback_hello_json`, `receiver_cases`, and for §8.5
+`channel_valid_offers`, `channel_invalid_offers`, `channel_invalid_in_v0`,
+`channel_receiver_cases`; §8.6 cases are part of `valid_offers`, `lenient_offers`,
+`invalid_offers`, `dir_views` and `receiver_cases`), generated by
 `python3 tools/hoppy_ref.py vectors --links`. A `text` with a lone UTF-16 surrogate (e.g. the
 JSON escape `\ud800` alone) is not UTF-8 and therefore invalid.
 
@@ -628,7 +699,7 @@ memory only** and MUST NOT be written to disk.
 4. `open`: room (8 links, id not held by another device) → `busy`; else ask.
    `close`: accept (idempotent).
 5. `use`: link lookup (id, peer device id, peer static key) → `link_unknown`.
-6. `use`: direction → `link_direction`.
+6. `use`: direction (files: `dir`; messages: `msg`, §8.6) → `link_direction`.
 7. File names (§4), for files on a link and plain offers → `invalid_offer`.
 8. Messages: `ai` `off` → `declined`, `ask` → ask, `auto` → deliver; files on a link →
    accept; a message without a link and plain files → ask.
@@ -658,6 +729,68 @@ memory only** and MUST NOT be written to disk.
 | Link idle end (no sign of life from the peer) | 60 s |
 | Message text | 1 – 65 536 bytes |
 | Inbox | 256 messages, 4 MiB |
+
+### 8.5 Channels
+
+Several AI sessions can run on each device; each must talk only to its counterpart on the
+other device. The Offer gains an optional top-level `channel`:
+
+```json
+{"sender":{…},"files":[],"link":{"op":"use","id":"…"},"channel":"hoppy-website",
+ "message":{"kind":"prompt","text":"…"}}
+```
+
+- `channel`: 1–64 ASCII characters from `A–Z a–z 0–9 . _ -` (case-sensitive); absent or
+  `null` = the default channel. Field order: `sender`, `files`, `link`, `channel`,
+  `message`. Allowed on a `message` and on a files offer (with or without `link` `use`);
+  on `link` `open`/`close`, in a v0 session, or malformed (empty, too long, another
+  character, not a string), the offer is `invalid_offer`, as part of the shape check (§8.3
+  step 1, before KeyChanged). It is only a label for routing on the receiving device: it
+  grants nothing and changes no §8.3 decision (a node without a link table still asks for
+  plain files that carry one).
+- Nodes that implement channels advertise `"links":2`. A sender MAY include `channel` toward
+  any `links ≥ 1` peer (`links ≥ 1` still means "takes links and messages"); a `links:1`
+  receiver ignores the unknown member (the message lands in its single inbox). A files
+  offer with a `channel` but without a link is an ordinary §3 offer (the receiver's user is
+  asked) sent only in an encrypted session.
+- The receiver files a delivered message under its channel, and also records a files offer
+  that carries a `channel` and was received **completely** (every hash matched) as an inbox
+  entry of kind `files` (published file names after §4 and de-duplication, no contents),
+  after the Result frame, so the AI waiting on that channel learns the files arrived. These
+  entries count against the §8.3 inbox bounds. Readers take messages **per channel**: a
+  message read from a channel is not given to another reader of that channel (local rule,
+  ADR 0012); user interfaces may still list every channel without taking anything.
+- Vectors: `channel_valid_offers` (valid in v1, re-serialize to the same bytes),
+  `channel_invalid_offers` (`{json, reason}`), `channel_invalid_in_v0`,
+  `channel_receiver_cases` (format of `receiver_cases`), and the `channel: null` case of
+  `lenient_offers`.
+
+### 8.6 Separate directions for files and messages
+
+A link can carry files and messages in different directions (e.g. prompts both ways, files
+only opener → peer, or messages only). In `open`:
+
+- `dir` is the files direction and may be `none`; `msg` (optional) is the messages
+  direction, `send`/`recv`/`both`/`none`, seen from the opener like `dir` and flipped the
+  same way for the receiver's view. Absent `msg` = the same as `dir` (links opened by older
+  nodes keep their meaning).
+- Invalid (`invalid_offer`): `dir:"none"` without `msg`; `msg` on `close`/`use`; an unknown
+  `msg` value; a link that allows nothing (`dir:"none"` and `msg:"none"`, or `dir:"none"`
+  and `ai:"off"`).
+- `ai:"off"` still refuses every message, whatever `msg` says; `msg:"none"` with `ai` other
+  than `off` is valid (the `ai` mode is then unused).
+- Receiver (§8.3 step 6): a files `use` checks the files direction, a message `use` checks
+  the messages direction; outside them → `link_direction`.
+- Senders put `dir:"none"` or `msg` only toward peers advertising `links ≥ 2`, and send `msg`
+  only when it differs from `dir`; toward a `links:1` peer they open a link with a single
+  `dir` (files and messages together): messages off (`msg` `none`, or `ai` `off`) become `ai`
+  `off` with the files direction, and any other combination (e.g. messages only) is refused
+  locally before connecting.
+- Vectors: `valid_offers` (the `open`s with `msg`, re-serialized byte for byte),
+  `lenient_offers` (`msg: null` = absent), `invalid_offers` (`dir:"none"` without `msg`, links
+  that allow nothing, unknown `msg` values, `msg` on `close`/`use`), `dir_views` (`none` →
+  `none`; the same table flips `msg`), and `receiver_cases`, whose `link_table` entries may
+  carry `msg` (the messages direction from the receiver's view; absent = `dir`).
 
 ## 9. Planned (not in v1)
 

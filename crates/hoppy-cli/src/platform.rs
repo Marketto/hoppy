@@ -5,8 +5,8 @@
 //! on AppKit (`crate::macos`): menu-bar icon, Finder service, login item.
 //!
 //! All Win32 FFI lives in `win` below behind `#[cfg(windows)]`; only the windows-latest CI
-//! job compiles it. `ui` is what `gui.rs` uses: `win` on Windows, `crate::linux::ui` or
-//! `crate::macos::ui` (same safe API) elsewhere, so `gui.rs` is compiled, linted and partly
+//! job compiles it. `ui` is what `gui/` uses: `win` on Windows, `crate::linux::ui` or
+//! `crate::macos::ui` (same safe API) elsewhere, so `gui/` is compiled, linted and partly
 //! run on Linux too.
 
 use std::ffi::OsString;

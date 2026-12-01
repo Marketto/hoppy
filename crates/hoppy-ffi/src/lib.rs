@@ -29,6 +29,8 @@
 //! - `handshake_aborts`: `{"from":"<ip>","recent":n}` — repeated interrupted encrypted
 //!   handshakes: someone may be trying to guess codes (spec §7.3); warn, rate-limited.
 //! - `trust_not_saved`: `{"error"}` — the trust store could not be written.
+//! - `part_not_removed`: `{"path","error"}` — a received file was saved but its `.hoppy-part`
+//!   name stayed (clutter only; apps may ignore it).
 //! - `send_warning`: `{"transfer","kind":"trust_not_saved","error"}` (sender side).
 //! - `receive_progress`: `{"done","total"}` (throttled).
 //! - `received`: `{"ok":true,"from","files":[path…]}` or `{"ok":false,"from","error"}`.
@@ -60,6 +62,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use hoppy_core::guard::ConnectionLimit;
 use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::sanitize::{display_text, sanitize_file_name};
 use hoppy_core::transfer::receive_one;
@@ -367,6 +370,9 @@ impl ReceiveHandler for Handler {
                 "type": "handshake_aborts", "from": from.ip().to_string(), "recent": recent,
             }),
             Warning::TrustNotSaved(e) => json!({ "type": "trust_not_saved", "error": e }),
+            Warning::PartNotRemoved { path, error } => json!({
+                "type": "part_not_removed", "path": path.to_string_lossy(), "error": error,
+            }),
         });
     }
 
@@ -500,6 +506,7 @@ impl Node {
             }
             Err(e) => return Err(format!("discovery: {e}")),
         };
+        discovery.set_protected(local.known_peers());
         let shared = Arc::new(Shared {
             events: Emitter(Mutex::new(Some((callback, ctx)))),
             asking: Mutex::new(Asking::default()),
@@ -775,14 +782,20 @@ fn accept_loop(
     handler: Arc<Handler>,
     stop: &AtomicBool,
 ) {
+    // Same caps as `transfer::serve`: a flood of idle connections cannot pin threads.
+    let limit = ConnectionLimit::new();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, from)) => {
+                let Some(permit) = limit.try_acquire(from.ip()) else {
+                    continue; // over a cap: `stream` drops here, closed unread
+                };
                 let _ = stream.set_nonblocking(false);
                 let (dir, handler, local) = (dir.clone(), handler.clone(), local.clone());
                 let _ = thread::Builder::new()
                     .name("hoppy-ffi-receive".into())
                     .spawn(move || {
+                        let _permit = permit;
                         if let Some(result) =
                             receive_one(stream, from, &dir, &local, handler.as_ref())
                         {

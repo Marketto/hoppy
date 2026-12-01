@@ -37,6 +37,8 @@ object Protocol {
     /** Max JSON frame of the callback hello (spec §6); the real one is under 200 bytes. */
     const val MAX_CALLBACK_HELLO_FRAME = 1024
     const val MAX_FILES = 10_000
+    /** Largest file size and offer total in bytes (spec §3): 2^53 − 1. */
+    const val MAX_OFFER_BYTES = (1L shl 53) - 1
     const val HASH_LEN = 32
     const val CHUNK = 256 * 1024
 
@@ -80,7 +82,7 @@ object Protocol {
 
     /**
      * "HOPC" 0x00 + JSON frame {"id":receiverId,"token":token} (spec §6); v1 receivers
-     * append `"crypto":1` (spec §7.1), nodes implementing links then `"links":1` (spec §8.1).
+     * append `"crypto":1` (spec §7.1), nodes implementing links then `"links":2` (spec §8.1, §8.5).
      */
     fun writeCallbackHello(out: OutputStream, receiverId: String, token: String, crypto: Boolean = true, links: Boolean = false) {
         out.write(CALLBACK_MAGIC)
@@ -145,38 +147,57 @@ data class DeviceInfo(val id: String, val name: String, val platform: String) {
 data class FileEntry(val name: String, val size: Long)
 
 /**
- * Offer (spec §3) with the optional [link] and [message] of spec §8.2 (encrypted sessions
- * only; validity: [LinkRules.check]).
+ * Offer (spec §3) with the optional [link] and [message] of spec §8.2 and [channel] of §8.5
+ * (encrypted sessions only; validity: [LinkRules.check]). Serialized in the order sender,
+ * files, link, channel, message.
  */
 data class Offer(
     val sender: DeviceInfo,
     val files: List<FileEntry>,
     val link: LinkField? = null,
     val message: Message? = null,
+    val channel: String? = null,
 ) {
+    /** Sum of the sizes; at most [Protocol.MAX_OFFER_BYTES] once [LinkRules.check] passed. */
     val totalSize: Long get() = files.sumOf { it.size }
+
+    /** Spec §3: every size and the total are at most [Protocol.MAX_OFFER_BYTES] (no overflow). */
+    val sizesFit: Boolean
+        get() {
+            var total = 0L
+            for (f in files) {
+                if (f.size < 0 || f.size > Protocol.MAX_OFFER_BYTES - total) return false
+                total += f.size
+            }
+            return true
+        }
 
     fun toMap(): Map<String, Any?> = linkedMapOf<String, Any?>(
         "sender" to sender.toMap(),
         "files" to files.map { linkedMapOf("name" to it.name, "size" to it.size) },
     ).apply {
         if (link != null) put("link", link.toMap())
+        if (channel != null) put("channel", channel)
         if (message != null) put("message", message.toMap())
     }
 
     companion object {
-        /** [InvalidOfferException] for a malformed `link` / `message` (answer `invalid_offer`). */
+        /** [InvalidOfferException] for a malformed `link` / `message` / `channel` (answer `invalid_offer`). */
         @Suppress("UNCHECKED_CAST")
         fun from(m: Map<String, Any?>): Offer {
             val sender = m["sender"] as? Map<String, Any?> ?: throw ProtocolException("missing sender")
             val files = m["files"] as? List<*> ?: throw ProtocolException("missing files")
             val entries = files.map {
                 val f = it as? Map<String, Any?> ?: throw ProtocolException("bad file entry")
-                val size = f.long("size")
+                // Integers only: 1.5 or 1e3 (Double here) are refused like Rust and Python do.
+                val size = f["size"] as? Long ?: throw ProtocolException("size is not an integer")
                 if (size < 0) throw ProtocolException("negative size")
                 FileEntry(f.str("name"), size)
             }
-            return Offer(DeviceInfo.from(sender), entries, LinkRules.parseLink(m["link"]), LinkRules.parseMessage(m["message"]))
+            return Offer(
+                DeviceInfo.from(sender), entries, LinkRules.parseLink(m["link"]), LinkRules.parseMessage(m["message"]),
+                LinkRules.parseChannel(m["channel"]),
+            )
         }
     }
 }

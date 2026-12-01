@@ -1,5 +1,5 @@
 //! macOS backend of `hoppyw`: the same safe API as `platform::win`, exported as
-//! `platform::ui`, so `gui.rs` runs unchanged on a Mac (macOS 12 Monterey and later, Intel
+//! `platform::ui`, so `gui/` runs unchanged on a Mac (macOS 12 Monterey and later, Intel
 //! from 2015 and Apple silicon; one universal binary).
 //!
 //! - Menu-bar icon: `NSStatusItem` with a template image of the bunny; a click pops the
@@ -281,7 +281,7 @@ pub struct PickerLayout<'a> {
     pub footer: Vec<(u32, &'a str)>,
 }
 
-/// Splits `items` (the `gui.rs` device menu) into the panel's parts.
+/// Splits `items` (the `gui/send.rs` device menu) into the panel's parts.
 pub fn picker_layout<'a>(items: &[MenuItem<'a>]) -> PickerLayout<'a> {
     let mut layout = PickerLayout::default();
     // Without a separator every action is a row.

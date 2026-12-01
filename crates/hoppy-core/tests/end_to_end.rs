@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use hoppy_core::links::{InboxEntry, Link, LinkEnd, Links};
+use hoppy_core::links::{InboxEntry, InboxKind, Link, LinkEnd, Links};
 use hoppy_core::protocol::{
     self, CallbackHello, Decision, DiscoveryMessage, FileEntry, LinkAi, LinkDir, LinkField,
     Message, MessageKind, TextKind,
@@ -21,8 +21,9 @@ use hoppy_core::transfer::{receive_one, serve};
 use hoppy_core::{
     DeviceInfo, DeviceKey, Discovery, DiscoveryConfig, Error, LinkOpenOutcome, LinkSendOutcome,
     Local, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome, SessionInfo,
-    Sweep, TrustState, Warning, accept_callbacks, close_link, open_link, send_files,
-    send_files_on_link, send_message, send_to_peer,
+    Sweep, TrustState, Warning, accept_callbacks, close_link, link_open_field, open_link,
+    open_link_split, send_files, send_files_on_channel, send_files_on_link, send_message,
+    send_to_peer,
 };
 
 fn device(id: &str, name: &str) -> DeviceInfo {
@@ -192,6 +193,152 @@ fn name_clash_gets_counter() {
 }
 
 #[test]
+fn parallel_receives_of_the_same_name_never_overwrite() {
+    const SENDERS: usize = 6;
+    let (addr, out, rec) = start_receiver(true);
+    let barrier = Arc::new(std::sync::Barrier::new(SENDERS));
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|i| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let src = tempfile::tempdir().unwrap();
+                let path = src.path().join("same.txt");
+                fs::write(&path, format!("from sender {i}")).unwrap();
+                let me = local(&format!("s{i}"), &format!("S{i}"));
+                barrier.wait();
+                send_files(addr, &me, &[path], &mut |_| {}).unwrap()
+            })
+        })
+        .collect();
+    for s in senders {
+        assert_eq!(s.join().unwrap(), SendOutcome::Delivered);
+    }
+    for _ in 0..SENDERS {
+        wait_finished(&rec).unwrap();
+    }
+    let mut got: Vec<String> = fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = (0..SENDERS).map(|i| format!("from sender {i}")).collect();
+    want.sort();
+    assert_eq!(got, want, "every file kept, none overwritten, no part left");
+}
+
+#[test]
+fn idle_connection_flood_is_capped_per_ip() {
+    let (addr, _out, rec) = start_receiver(true);
+    // Idle connections that never send a hello each hold a slot (up to the 10 s deadline).
+    let idle: Vec<TcpStream> = (0..hoppy_core::guard::MAX_CONNECTIONS_PER_IP)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    let mut extra = TcpStream::connect(addr).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    match extra.read(&mut byte) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("over the per-IP cap the connection must be closed at once: {other:?}"),
+    }
+    // Closing the idle ones frees the slots: a real send goes through again.
+    drop(idle);
+    thread::sleep(Duration::from_millis(300));
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("x.txt"), "x").unwrap();
+    let outcome = send_files(
+        addr,
+        &local("a", "A"),
+        &[src.path().join("x.txt")],
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome, SendOutcome::Delivered);
+    wait_finished(&rec).unwrap();
+}
+
+/// Slow-loris on v0: a client trickling its hello/offer one byte at a time (each read well
+/// within the 30 s per-read timeout) is cut at the receiver's whole deadline (10 s), so it
+/// cannot keep the capped slots forever.
+#[test]
+fn trickling_v0_clients_are_cut_at_the_deadline() {
+    let (addr, _out, rec) = start_receiver(true);
+    let started = std::time::Instant::now();
+    let tricklers: Vec<_> = (0..hoppy_core::guard::MAX_CONNECTIONS_PER_IP)
+        .map(|_| {
+            thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.write_all(b"HOPY\x00").unwrap();
+                // A length prefix promising a frame, then one byte every 500 ms.
+                let _ = s.write_all(&[0, 0, 0, 200]);
+                for _ in 0..60 {
+                    thread::sleep(Duration::from_millis(500));
+                    if s.write_all(b" ").is_err() {
+                        return started.elapsed();
+                    }
+                }
+                panic!("the trickling client was never cut");
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(500));
+    // All per-IP slots are held now: an extra connection is closed unread.
+    let mut extra = TcpStream::connect(addr).unwrap();
+    extra
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    assert!(matches!(extra.read(&mut byte), Ok(0) | Err(_)));
+    for t in tricklers {
+        let cut = t.join().unwrap();
+        assert!(
+            cut >= Duration::from_secs(9) && cut < Duration::from_secs(20),
+            "{cut:?}"
+        );
+    }
+    // The slots are free again: a real send goes through.
+    let (_src, path) = small_file("after.txt", b"ok");
+    let outcome = send_files(addr, &local("a", "A"), &[path], &mut |_| {}).unwrap();
+    assert_eq!(outcome, SendOutcome::Delivered);
+    wait_finished(&rec).unwrap();
+}
+
+/// With plaintext disabled a v0 hello is refused at once, before the offer is read, and the
+/// sender still reads the Decision.
+#[test]
+fn v0_refused_right_after_the_hello_when_plaintext_is_off() {
+    let mut me = local("rx", "Receiver");
+    me.policy.allow_plaintext = false;
+    let (addr, _out, rec, _) = start_receiver_as(true, me);
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    // The Decision comes without any offer being sent.
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("encryption_required"));
+    // A sender that writes its offer anyway is not reset before it reads the answer.
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let offer = Offer {
+        sender: device("tx", "S"),
+        files: vec![FileEntry {
+            name: "x.txt".into(),
+            size: 1,
+        }],
+        link: None,
+        channel: None,
+        message: None,
+    };
+    protocol::write_json(&mut s, &offer).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("encryption_required"));
+    assert!(rec.sessions.lock().unwrap().is_empty(), "nobody was asked");
+}
+
+#[test]
 fn declined_offer_reports_reason() {
     let (addr, out, _rec) = start_receiver(false);
     let src = tempfile::tempdir().unwrap();
@@ -248,6 +395,7 @@ fn receiver_sanitizes_names_and_drops_corrupt_files() {
             },
         ],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -294,12 +442,41 @@ fn invalid_names_reject_the_offer() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
     let d: Decision = protocol::read_json(&mut s).unwrap();
     assert_eq!(d, Decision::reject("invalid_offer"));
     assert!(server.join().unwrap());
+}
+
+/// Spec §3: sizes that wrap a 64-bit total (two files of 2^63 bytes "add up" to 0) are
+/// refused before anyone is asked.
+#[test]
+fn oversized_offer_is_invalid() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().to_path_buf();
+    let rec = Arc::new(Recorder::new(true));
+    let rec2 = rec.clone();
+    let server = thread::spawn(move || {
+        let (stream, from) = listener.accept().unwrap();
+        receive_one(stream, from, &dir, &local("rx", "R"), rec2.as_ref()).is_none()
+    });
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    protocol::write_hello(&mut s).unwrap();
+    let file = |name: &str| FileEntry {
+        name: name.into(),
+        size: 1 << 63,
+    };
+    let offer = Offer::files(device("e", "E"), vec![file("a.bin"), file("b.bin")]);
+    protocol::write_json(&mut s, &offer).unwrap();
+    let d: Decision = protocol::read_json(&mut s).unwrap();
+    assert_eq!(d, Decision::reject("invalid_offer"));
+    assert!(server.join().unwrap());
+    assert!(rec.sessions.lock().unwrap().is_empty(), "nobody was asked");
 }
 
 #[test]
@@ -325,6 +502,127 @@ fn discovery_finds_peer_over_unicast_seed() {
     drop(b); // sends bye
     thread::sleep(Duration::from_millis(300));
     assert!(a.peers().is_empty());
+}
+
+fn announce(id: &str) -> Vec<u8> {
+    DiscoveryMessage::new(MessageKind::Announce, &device(id, "F"), 9).encode()
+}
+
+fn wait_listed(d: &Discovery, id: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if d.peers().iter().any(|p| p.device.id == id) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Spec §2 rule 7: a flood of made-up ids lists at most `MAX_PEERS` devices, the most
+/// recently heard ones. From loopback (exempt from the per-IP cap, which the unit tests of
+/// `discovery.rs` cover): several nodes on one machine all get listed.
+#[test]
+fn discovery_peer_flood_is_capped() {
+    use hoppy_core::discovery::{MAX_PEERS, MAX_PEERS_PER_IP};
+    let a = loopback_discovery(device("node-a", "Alpha"), 1111, None);
+    let flood = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to = SocketAddr::from(([127, 0, 0, 1], a.local_port()));
+    let total = MAX_PEERS + 44;
+    for i in 0..total {
+        flood.send_to(&announce(&format!("fake-{i}")), to).unwrap();
+        if i % 32 == 31 {
+            thread::sleep(Duration::from_millis(5)); // stay under the socket buffer
+        }
+    }
+    assert!(
+        wait_listed(&a, &format!("fake-{}", total - 1)),
+        "newest listed"
+    );
+    let peers = a.peers();
+    assert!(peers.len() <= MAX_PEERS, "{}", peers.len());
+    assert!(peers.len() > MAX_PEERS_PER_IP, "loopback is exempt");
+    assert!(
+        !peers.iter().any(|p| p.device.id == "fake-0"),
+        "oldest dropped"
+    );
+}
+
+/// Spec §2 rule 7: a 300-id flood from many IPs fills the table but never evicts a protected
+/// peer (`Discovery::set_protected`); an unprotected real peer is pushed out. Needs the
+/// whole 127/8 on loopback (Linux, Windows); skipped where 127.0.1.x cannot be bound (macOS).
+#[test]
+fn discovery_flood_from_many_ips_keeps_protected_peers() {
+    use hoppy_core::discovery::MAX_PEERS;
+    let Ok(probe) = std::net::UdpSocket::bind("127.0.1.1:0") else {
+        eprintln!("skipped: 127.0.1.1 is not a loopback address here");
+        return;
+    };
+    drop(probe);
+    let a = loopback_discovery(device("node-a", "Alpha"), 1111, None);
+    a.set_protected(Arc::new(|id: &str| id == "friend"));
+    let to = SocketAddr::from(([127, 0, 0, 1], a.local_port()));
+    let friend = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    friend.send_to(&announce("friend"), to).unwrap();
+    friend.send_to(&announce("stranger"), to).unwrap();
+    assert!(wait_listed(&a, "friend") && wait_listed(&a, "stranger"));
+    let sockets: Vec<std::net::UdpSocket> = (1..=75)
+        .map(|i| std::net::UdpSocket::bind(format!("127.0.1.{i}:0")).unwrap())
+        .collect();
+    let mut n = 0;
+    for round in 0..4 {
+        for s in &sockets {
+            s.send_to(&announce(&format!("fake-{round}-{n}")), to)
+                .unwrap();
+            n += 1;
+            if n % 32 == 0 {
+                thread::sleep(Duration::from_millis(5)); // stay under the socket buffer
+            }
+        }
+    }
+    assert_eq!(n, 300);
+    let last = format!("fake-3-{}", n - 1);
+    assert!(wait_listed(&a, &last), "newest listed");
+    let peers = a.peers();
+    assert_eq!(peers.len(), MAX_PEERS);
+    assert!(
+        peers.iter().any(|p| p.device.id == "friend"),
+        "protected peer kept"
+    );
+    assert!(
+        !peers.iter().any(|p| p.device.id == "stranger"),
+        "unprotected peer evicted"
+    );
+}
+
+/// The receivers' protection hook: ids in the trust store or with a link.
+#[test]
+fn known_peers_are_trusted_or_linked() {
+    let me = local("me", "Me").with_links(Links::new());
+    let known = me.known_peers();
+    assert!(!known("pinned") && !known("linked") && !known("other"));
+    me.trust
+        .pin(&PeerKey {
+            id: "pinned".into(),
+            name: "P".into(),
+            platform: "linux".into(),
+            fingerprint: "A".repeat(52),
+        })
+        .unwrap();
+    let link = Link::new(
+        "l1",
+        "linked",
+        "L",
+        [7; 32],
+        LinkDir::Both,
+        LinkAi::Ask,
+        true,
+    );
+    me.links().unwrap().table.insert(link).unwrap();
+    assert!(known("linked"), "links are checked every time");
+    // The trust ids are cached for KNOWN_IDS_REFRESH.
+    let fresh = me.known_peers();
+    assert!(fresh("pinned") && fresh("linked") && !fresh("other"));
 }
 
 /// Spec §2.1: a node that cannot use multicast (iOS without the entitlement) finds a
@@ -741,6 +1039,7 @@ fn callback_receiver_filters_and_dedupes() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -1083,6 +1382,7 @@ fn plaintext_from_a_known_device_is_refused() {
             size: 1,
         }],
         link: None,
+        channel: None,
         message: None,
     };
     protocol::write_json(&mut s, &offer).unwrap();
@@ -1381,7 +1681,8 @@ struct LinkRx {
     /// Accepted messages also tick "don't ask again until Hoppy closes".
     until_exit: bool,
     decide_calls: Mutex<usize>,
-    link_requests: Mutex<Vec<(LinkDir, LinkAi)>>,
+    /// (files, messages, ai) from the receiver's view.
+    link_requests: Mutex<Vec<(LinkDir, LinkDir, LinkAi)>>,
     message_requests: Mutex<Vec<String>>,
     received: Mutex<Vec<InboxEntry>>,
     finished: Mutex<Vec<Result<Vec<PathBuf>, String>>>,
@@ -1417,10 +1718,11 @@ impl ReceiveHandler for LinkRx {
         offer: &Offer,
         session: &SessionInfo,
         dir: LinkDir,
+        msg: LinkDir,
         ai: LinkAi,
     ) -> bool {
         assert!(session.encrypted && offer.files.is_empty());
-        self.link_requests.lock().unwrap().push((dir, ai));
+        self.link_requests.lock().unwrap().push((dir, msg, ai));
         self.accept_link
     }
     fn message_request(
@@ -1484,6 +1786,194 @@ fn open(peer: &Peer, me: &Local, dir: LinkDir, ai: LinkAi) -> Link {
     }
 }
 
+/// The peer as discovery lists a node with separate link directions (spec §8.6: `links ≥ 2`).
+fn link_peer2(me: &Local, addr: SocketAddr) -> Peer {
+    Peer {
+        links: Some(2),
+        ..peer_at(me, addr)
+    }
+}
+
+fn open_split(peer: &Peer, me: &Local, files: LinkDir, msg: LinkDir, ai: LinkAi) -> Link {
+    match open_link_split(peer, me, None, files, msg, ai, &mut |_| {}).unwrap() {
+        LinkOpenOutcome::Opened(link) => link,
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+/// Spec §8.6: a messages-only link (files `none`): messages delivered, files refused (locally
+/// first; the receiver answers `link_direction` when the sender's copy is wrong).
+#[test]
+fn messages_only_link() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer2(&r_local, addr);
+    let link = open_split(&peer, &me, LinkDir::None, LinkDir::Both, LinkAi::Auto);
+    assert_eq!(
+        (link.dir, link.msg, link.ai),
+        (LinkDir::None, LinkDir::Both, LinkAi::Auto)
+    );
+    assert_eq!(
+        rx.link_requests.lock().unwrap().as_slice(),
+        &[(LinkDir::None, LinkDir::Both, LinkAi::Auto)]
+    );
+    let theirs = links_of(&r_local).table.get(&link.id).unwrap();
+    assert_eq!((theirs.dir, theirs.msg), (LinkDir::None, LinkDir::Both));
+
+    let sent = send_message(
+        &peer,
+        &me,
+        None,
+        Some(&link.id),
+        None,
+        TextKind::Prompt,
+        "only words",
+        &mut |_| {},
+    );
+    assert_eq!(sent.unwrap(), LinkSendOutcome::Delivered);
+    assert!(rx.message_requests.lock().unwrap().is_empty(), "ai auto");
+
+    let (_src, file) = small_file("no.txt", b"x");
+    let files = std::slice::from_ref(&file);
+    let err = send_files_on_link(&link.id, &peer, &me, None, None, files, &mut |_| {});
+    assert!(
+        matches!(err, Err(Error::Input(_))),
+        "checked locally: {err:?}"
+    );
+    // A sender whose copy of the link says otherwise: the receiver refuses.
+    links_of(&me)
+        .table
+        .insert(Link {
+            dir: LinkDir::Both,
+            ..link.clone()
+        })
+        .unwrap();
+    let refused = send_files_on_link(&link.id, &peer, &me, None, None, files, &mut |_| {});
+    assert_eq!(
+        refused.unwrap(),
+        LinkSendOutcome::Declined(Some("link_direction".into()))
+    );
+    assert_eq!(*rx.decide_calls.lock().unwrap(), 0);
+    assert!(!out.path().join("no.txt").exists());
+    assert!(
+        links_of(&r_local).table.get(&link.id).is_some(),
+        "link stays"
+    );
+}
+
+/// Spec §8.6: files only opener → peer, messages both ways: the peer answers with messages
+/// on the link but cannot send files back.
+#[test]
+fn files_one_way_messages_both() {
+    let (rx_addr, rx_out, _rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let tx_me = local("tx", "Sender").with_links(Links::new());
+    let (tx_addr, _tx_out, tx_rx, t_local) =
+        start_link_receiver_as(LinkRx::new(true, false), tx_me);
+    let to_rx = link_peer2(&r_local, rx_addr);
+    let to_tx = link_peer2(&t_local, tx_addr);
+    let link = open_split(
+        &to_rx,
+        &t_local,
+        LinkDir::SendOnly,
+        LinkDir::Both,
+        LinkAi::Auto,
+    );
+    let theirs = links_of(&r_local).table.get(&link.id).unwrap();
+    assert_eq!((theirs.dir, theirs.msg), (LinkDir::RecvOnly, LinkDir::Both));
+
+    // The peer answers on the link: delivered to the opener without a question.
+    let reply = send_message(
+        &to_tx,
+        &r_local,
+        None,
+        Some(&link.id),
+        Some("work"),
+        TextKind::Prompt,
+        "done",
+        &mut |_| {},
+    );
+    assert_eq!(reply.unwrap(), LinkSendOutcome::Delivered);
+    let got = tx_rx.received.lock().unwrap().clone();
+    assert_eq!(
+        (got.len(), got[0].text.as_str(), got[0].channel.as_str()),
+        (1, "done", "work")
+    );
+    // Files only opener → peer.
+    let (_src, file) = small_file("one way.txt", b"files");
+    let files = std::slice::from_ref(&file);
+    let back = send_files_on_link(&link.id, &to_tx, &r_local, None, None, files, &mut |_| {});
+    assert!(matches!(back, Err(Error::Input(_))), "{back:?}");
+    let sent = send_files_on_link(&link.id, &to_rx, &t_local, None, None, files, &mut |_| {});
+    assert_eq!(sent.unwrap(), LinkSendOutcome::Delivered);
+    assert_eq!(
+        fs::read(rx_out.path().join("one way.txt")).unwrap(),
+        b"files"
+    );
+}
+
+/// Spec §8.6: `msg` only toward `links ≥ 2`; a `links:1` peer gets a single `dir` (messages
+/// off become `ai` `off`), and combinations it cannot express are refused before connecting.
+#[test]
+fn split_directions_toward_older_peers() {
+    use LinkDir::{Both, None as NoDir, RecvOnly, SendOnly};
+    let id = "0".repeat(32);
+    let field = |links, f, m, ai| link_open_field(&id, "Old", links, f, m, ai);
+    // links ≥ 2: `msg` only when it differs from `dir`.
+    let (f, terms) = field(Some(2), SendOnly, Both, LinkAi::Auto).unwrap();
+    assert_eq!(
+        (f.dir, f.msg, terms),
+        (Some(SendOnly), Some(Both), (SendOnly, Both, LinkAi::Auto))
+    );
+    let (f, _) = field(Some(2), Both, Both, LinkAi::Ask).unwrap();
+    assert_eq!(
+        serde_json::to_string(&f).unwrap(),
+        format!(r#"{{"op":"open","id":"{id}","dir":"both","ai":"ask"}}"#)
+    );
+    let (f, _) = field(Some(2), NoDir, RecvOnly, LinkAi::Ask).unwrap();
+    assert_eq!(
+        serde_json::to_string(&f).unwrap(),
+        format!(r#"{{"op":"open","id":"{id}","dir":"none","ai":"ask","msg":"recv"}}"#)
+    );
+    // links:1.
+    let (f, terms) = field(Some(1), Both, Both, LinkAi::Ask).unwrap();
+    assert_eq!((f.dir, f.msg, f.ai), (Some(Both), None, Some(LinkAi::Ask)));
+    assert_eq!(terms, (Both, Both, LinkAi::Ask));
+    let (f, terms) = field(Some(1), SendOnly, NoDir, LinkAi::Ask).unwrap();
+    assert_eq!(
+        (f.dir, f.msg, f.ai),
+        (Some(SendOnly), None, Some(LinkAi::Off))
+    );
+    assert_eq!(terms, (SendOnly, NoDir, LinkAi::Off));
+    for (f, m, ai) in [(NoDir, Both, LinkAi::Ask), (SendOnly, Both, LinkAi::Auto)] {
+        match field(Some(1), f, m, ai) {
+            Err(Error::Input(e)) => assert!(e.contains("older Hoppy"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Nothing allowed: refused for every peer.
+    for links in [Some(1), Some(2)] {
+        assert!(field(links, NoDir, NoDir, LinkAi::Ask).is_err());
+        assert!(field(links, NoDir, Both, LinkAi::Off).is_err());
+    }
+
+    // On the wire to a links:1 peer: files-only becomes ai off; messages-only never leaves.
+    let (addr, _out, rx, r_local) = start_link_receiver(LinkRx::new(true, false));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let old = link_peer(&r_local, addr);
+    let link = open_split(&old, &me, SendOnly, NoDir, LinkAi::Ask);
+    assert_eq!(
+        (link.dir, link.msg, link.ai),
+        (SendOnly, NoDir, LinkAi::Off)
+    );
+    assert_eq!(
+        rx.link_requests.lock().unwrap().as_slice(),
+        &[(RecvOnly, RecvOnly, LinkAi::Off)]
+    );
+    let r = open_link_split(&old, &me, None, NoDir, Both, LinkAi::Auto, &mut |_| {});
+    assert!(matches!(r, Err(Error::Input(_))), "{r:?}");
+    assert_eq!(rx.link_requests.lock().unwrap().len(), 1, "nothing sent");
+}
+
 /// Spec §8.3–8.4: open (asked once, directions flipped for the receiver), files on the
 /// link without a question, a message per `ai`, close on both sides, then `link_unknown`.
 #[test]
@@ -1499,6 +1989,7 @@ fn link_open_use_message_close() {
         &peer,
         &me,
         None,
+        None,
         std::slice::from_ref(&file),
         &mut |_| {},
     );
@@ -1510,7 +2001,7 @@ fn link_open_use_message_close() {
     assert_eq!(link.peer_key, r_local.key.public());
     assert_eq!(
         rx.link_requests.lock().unwrap().as_slice(),
-        &[(LinkDir::RecvOnly, LinkAi::Ask)],
+        &[(LinkDir::RecvOnly, LinkDir::RecvOnly, LinkAi::Ask)],
         "the receiver sees the directions from its side"
     );
     let theirs = links_of(&r_local).table.get(&link.id).unwrap();
@@ -1531,6 +2022,7 @@ fn link_open_use_message_close() {
         &link.id,
         &peer,
         &me,
+        None,
         None,
         std::slice::from_ref(&file),
         &mut |_| {},
@@ -1557,6 +2049,7 @@ fn link_open_use_message_close() {
         &me,
         None,
         Some(&link.id),
+        None,
         TextKind::Prompt,
         "run the tests",
         &mut |_| {},
@@ -1569,14 +2062,14 @@ fn link_open_use_message_close() {
             got[0].seq,
             got[0].from_id.as_str(),
             got[0].link_id.as_deref(),
-            got[0].kind,
+            got[0].kind.clone(),
             got[0].text.as_str()
         ),
         (
             1,
             "tx",
             Some(link.id.as_str()),
-            TextKind::Prompt,
+            InboxKind::Message(TextKind::Prompt),
             "run the tests"
         )
     );
@@ -1590,6 +2083,7 @@ fn link_open_use_message_close() {
         &r_local,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "x",
         &mut |_| {},
@@ -1606,10 +2100,125 @@ fn link_open_use_message_close() {
 
     // A stale copy (e.g. the receiver restarted): link_unknown, and our copy goes too.
     links_of(&me).table.insert(link.clone()).unwrap();
-    let outcome = send_files_on_link(&link.id, &peer, &me, None, &[file], &mut |_| {});
+    let outcome = send_files_on_link(&link.id, &peer, &me, None, None, &[file], &mut |_| {});
     assert_eq!(outcome.unwrap(), LinkSendOutcome::LinkUnknown);
     assert!(links_of(&me).table.get(&link.id).is_none());
     assert_eq!(*rx.decide_calls.lock().unwrap(), 0, "never asked");
+}
+
+/// Spec §8.5: messages and files on two channels land in their own channel of the
+/// receiver's inbox; each reader takes only its channel, once; invalid labels never leave.
+#[test]
+fn channels_keep_sessions_apart() {
+    let (addr, out, rx, r_local) = start_link_receiver(LinkRx::new(true, true));
+    let me = local("tx", "Sender").with_links(Links::new());
+    let peer = link_peer(&r_local, addr);
+    let link = open(&peer, &me, LinkDir::Both, LinkAi::Auto);
+    let send = |channel: Option<&str>, text: &str| {
+        send_message(
+            &peer,
+            &me,
+            None,
+            Some(&link.id),
+            channel,
+            TextKind::Prompt,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
+    };
+    assert_eq!(send(Some("site"), "for site"), LinkSendOutcome::Delivered);
+    assert_eq!(send(Some("app"), "for app"), LinkSendOutcome::Delivered);
+    assert_eq!(send(None, "default"), LinkSendOutcome::Delivered);
+    assert_eq!(send(Some(""), "default too"), LinkSendOutcome::Delivered);
+    // Without a link (the receiver's user is asked; this one accepts).
+    let out_msg = send_message(
+        &peer,
+        &me,
+        None,
+        None,
+        Some("app"),
+        TextKind::Text,
+        "app, no link",
+        &mut |_| {},
+    );
+    assert_eq!(out_msg.unwrap(), LinkSendOutcome::Delivered);
+
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("report.txt");
+    fs::write(&file, b"data").unwrap();
+    let r = send_files_on_link(
+        &link.id,
+        &peer,
+        &me,
+        None,
+        Some("site"),
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert_eq!(r.unwrap(), LinkSendOutcome::Delivered);
+    // Files without a channel leave no inbox entry.
+    let r = send_files_on_link(
+        &link.id,
+        &peer,
+        &me,
+        None,
+        None,
+        std::slice::from_ref(&file),
+        &mut |_| {},
+    );
+    assert_eq!(r.unwrap(), LinkSendOutcome::Delivered);
+    // Invalid labels are refused before anything is sent.
+    for bad in ["a b", "é", &"x".repeat(65)] {
+        let err = send_message(
+            &peer,
+            &me,
+            None,
+            None,
+            Some(bad),
+            TextKind::Text,
+            "x",
+            &mut |_| {},
+        );
+        assert!(matches!(err, Err(Error::Input(_))), "{bad:?}");
+    }
+    let err = send_files_on_channel("a/b", &peer, &me, None, &[file], &mut |_| {});
+    assert!(matches!(err, Err(Error::Input(_))));
+
+    let inbox = &links_of(&r_local).inbox;
+    // The files note is written after the Result: wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while inbox.len() < 6 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let site = inbox.take("site", Duration::ZERO);
+    assert_eq!(site.len(), 2, "{site:?}");
+    assert_eq!(site[0].text, "for site");
+    assert_eq!(
+        site[1].kind,
+        InboxKind::Files {
+            names: vec!["report.txt".into()],
+            dir: out.path().to_path_buf()
+        }
+    );
+    assert_eq!(site[1].link_id.as_deref(), Some(link.id.as_str()));
+    assert!(inbox.take("site", Duration::ZERO).is_empty(), "taken once");
+    let app: Vec<String> = inbox
+        .take("app", Duration::ZERO)
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(app, ["for app", "app, no link"]);
+    let default: Vec<String> = inbox
+        .take("", Duration::ZERO)
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(default, ["default", "default too"]);
+    // The UI still sees everything; message_received is called for messages only.
+    assert_eq!(inbox.since(0).len(), 6);
+    assert_eq!(rx.received.lock().unwrap().len(), 5);
+    assert!(out.path().join("report (1).txt").exists());
 }
 
 fn closed_addr() -> SocketAddr {
@@ -1624,7 +2233,17 @@ fn link_rules_on_the_receiver() {
     let me = local("tx", "Sender").with_links(Links::new());
     let peer = link_peer(&r_local, addr);
     let send_msg = |link: Option<&str>, text: &str| {
-        send_message(&peer, &me, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+        send_message(
+            &peer,
+            &me,
+            None,
+            link,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
     };
 
     // Opened as "only the peer sends to me": we lie about it locally, the receiver refuses.
@@ -1634,6 +2253,7 @@ fn link_rules_on_the_receiver() {
         &me,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "x",
         &mut |_| {},
@@ -1643,6 +2263,7 @@ fn link_rules_on_the_receiver() {
         .table
         .insert(Link {
             dir: LinkDir::Both,
+            msg: LinkDir::Both,
             ..link.clone()
         })
         .unwrap();
@@ -1681,7 +2302,16 @@ fn link_rules_on_the_receiver() {
     // Text bounds are checked before connecting.
     let long = "é".repeat(32_769);
     for text in ["", long.as_str()] {
-        let err = send_message(&peer, &me, None, None, TextKind::Text, text, &mut |_| {});
+        let err = send_message(
+            &peer,
+            &me,
+            None,
+            None,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        );
         assert!(matches!(err, Err(Error::Input(_))));
     }
 
@@ -1816,7 +2446,17 @@ fn stop_asking_for_messages_until_exit() {
     let me = local("tx", "Sender").with_links(Links::new());
     let peer = link_peer(&r_local, addr);
     let send_msg = |from: &Local, link: Option<&str>, text: &str| {
-        send_message(&peer, from, None, link, TextKind::Text, text, &mut |_| {}).unwrap()
+        send_message(
+            &peer,
+            from,
+            None,
+            link,
+            None,
+            TextKind::Text,
+            text,
+            &mut |_| {},
+        )
+        .unwrap()
     };
     let asked = || rx.message_requests.lock().unwrap().len();
 
@@ -1880,7 +2520,16 @@ fn stop_asking_for_messages_until_exit() {
         local("rx-again", "R2").with_links(Links::new()),
     );
     let peer2 = link_peer(&r2, addr2);
-    let out = send_message(&peer2, &me, None, None, TextKind::Text, "x", &mut |_| {});
+    let out = send_message(
+        &peer2,
+        &me,
+        None,
+        None,
+        None,
+        TextKind::Text,
+        "x",
+        &mut |_| {},
+    );
     assert_eq!(out.unwrap(), LinkSendOutcome::Delivered);
     assert_eq!(rx2.message_requests.lock().unwrap().len(), 1);
 }
@@ -1903,6 +2552,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &impostor,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -1949,6 +2599,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &me2,
         None,
         Some(&link.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -1970,6 +2621,7 @@ fn key_mismatch_is_refused_and_the_link_stays() {
         &me,
         None,
         Some(&link3.id),
+        None,
         TextKind::Text,
         "hi",
         &mut |_| {},
@@ -2003,7 +2655,10 @@ fn links_follow_discovery_and_callbacks() {
     };
     links_of(&me).table.watch(&s_disc);
     let mut peer = s_disc.wait_for_peers(1, Duration::from_secs(3)).remove(0);
-    assert_eq!((peer.links, peer.crypto), (Some(1), Some(1)));
+    assert_eq!(
+        (peer.links, peer.crypto),
+        (Some(protocol::LINKS_VERSION), Some(1))
+    );
     assert!(peer.supports_links());
     peer.addr.set_port(closed_port()); // direct fails: the receiver connects back
 
@@ -2025,6 +2680,7 @@ fn links_follow_discovery_and_callbacks() {
         &me,
         Some(&s_disc),
         Some(&link.id),
+        None,
         TextKind::Text,
         "via callback",
         &mut |_| {},

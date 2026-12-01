@@ -10,7 +10,7 @@ veloce (Wi-Fi locale, Wi-Fi diretto, Bluetooth, internet), in locale o in remoto
 
 > **Stato: proof of concept.** Funziona tra Windows/Linux/Mac, Android e iPhone/iPad sulla stessa rete Wi-Fi.
 > Dal protocollo v1 i trasferimenti tra dispositivi aggiornati sono **cifrati** (vedi `docs/decisions/0010-v1-encryption.md`);
-> con le app vecchie (v0, oggi anche Android) restano **non cifrati**: usali solo su reti fidate.
+> con le app vecchie (v0) restano **non cifrati**: usali solo su reti fidate.
 
 ## Cosa c'è oggi
 

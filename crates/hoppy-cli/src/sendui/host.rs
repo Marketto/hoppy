@@ -12,15 +12,15 @@
 //! dialog with whatever time is left. Closing through a [`DialogLive`] or a timeout kills
 //! the child = the default answer. `HOPPY_NATIVE_DIALOGS=1` skips the webview (debugging).
 //!
-//! **Link pages** (spec §8, ADR 0012; wired into the tray by `gui.rs`: `GuiReceiver` link and
+//! **Link pages** (spec §8, ADR 0012; wired into the tray by `gui/links_ui.rs`: `GuiReceiver` link and
 //! message hooks, `GuiControlUi`, the tray's link items). One call each:
 //!
 //! ```ignore
 //! // Another device asks to open a link (always asked; Decline is the default):
-//! let req = LinkRequest::new(&offer.sender, LinkWay::from_peer_open(dir)?, AiMode::from_wire(ai)?, session);
+//! let req = LinkRequest::new(&offer.sender, LinkWay::from_peer_open(dir)?, LinkWay::from_peer_open(msg)?, AiMode::from_wire(ai)?, session);
 //! match host::ask_link_request(&req, &DialogLive::new()) { LinkAnswer::Decline => …, LinkAnswer::Accept => …, LinkAnswer::AcceptVerified => … }
-//! // Opening a link from the tray (defaults: both ways, AI asks):
-//! if let Some(LinkOptions { way, ai }) = host::choose_link_options(&LinkOpen::new(&peer.device, trust)) { /* way.wire(), ai.wire() */ }
+//! // Opening a link from the tray (defaults: files and AI messages both ways, AI asks):
+//! if let Some(LinkOptions { way, msg, ai }) = host::choose_link_options(&LinkOpen::new(&peer.device, trust)) { /* way.wire(), msg.wire(), ai.wire() */ }
 //! // A message: ask first (link `ai: ask`, or no link; optional "don't ask again until Hoppy
 //! // closes" box), or just show it with Copy:
 //! let answer: MessageAnswer = host::ask_message(&MessagePage::new(&name, kind, &text, true).remembering(s, on_link), &DialogLive::new());
@@ -75,8 +75,10 @@ pub enum LinkAnswer {
 /// What the user chose when opening a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkOptions {
-    /// Seen from this device ([`LinkWay::wire`] for the `open`).
+    /// Files, seen from this device ([`LinkWay::wire`] for the `open`).
     pub way: LinkWay,
+    /// AI messages, seen from this device (spec §8.6).
+    pub msg: LinkWay,
     pub ai: AiMode,
 }
 
@@ -253,13 +255,14 @@ pub fn ask_link_request(req: &LinkRequest, live: &DialogLive) -> LinkAnswer {
 /// webview the native question offers only `target`'s preselected options.
 pub fn choose_link_options(target: &LinkOpen) -> Option<LinkOptions> {
     match present(&Page::LinkOpen(target.clone()), &DialogLive::new(), |_| {}) {
-        Ran::Answered(Some(Reply::Link { way, ai })) => Some(LinkOptions { way, ai }),
+        Ran::Answered(Some(Reply::Link { way, msg, ai })) => Some(LinkOptions { way, msg, ai }),
         Ran::Answered(_) => None,
         Ran::Unavailable { .. } => {
             let native = dialog::link_open_fallback(gui::strings(), target);
             (ui::show_dialog(&native, &DialogLive::new()) == Some(LINK_OPEN)).then_some(
                 LinkOptions {
                     way: target.way,
+                    msg: target.msg,
                     ai: target.ai,
                 },
             )

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hoppy::control::{self, Client, Consent, ControlGuard, ControlState, ControlUi};
+use hoppy::control::{self, Client, Consent, ControlGuard, ControlState, ControlUi, LinkTerms};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
     DeviceInfo, Discovery, DiscoveryConfig, Link, LinkAi, LinkDir, Links, Local, Message,
@@ -27,6 +27,7 @@ impl ReceiveHandler for Yes {
         _: SocketAddr,
         _: &Offer,
         _: &SessionInfo,
+        _: LinkDir,
         _: LinkDir,
         _: LinkAi,
     ) -> bool {
@@ -54,17 +55,17 @@ impl ControlUi for LocalUser {
     fn confirm_ai_link(
         &self,
         d: &Peer,
-        dir: LinkDir,
-        ai: LinkAi,
+        terms: LinkTerms,
         by: &str,
         trust: Option<TrustState>,
         _: &str,
     ) -> Consent {
         self.asked.lock().unwrap().push(format!(
-            "{}/{}/{}/{by}/{trust:?}",
+            "{}/{}/{}/{}/{by}/{trust:?}",
             d.device.name,
-            dir.as_str(),
-            ai.as_str()
+            terms.files.as_str(),
+            terms.messages.as_str(),
+            terms.ai.as_str()
         ));
         (*self.answer.lock().unwrap()).into()
     }
@@ -187,14 +188,19 @@ fn control_channel_end_to_end() {
     assert_eq!(opened["link"]["dir"], "both");
     assert_eq!(
         a.user.asked.lock().unwrap().last().unwrap(),
-        "PC-B/both/off/ai/None",
+        "PC-B/both/both/off/ai/None",
         "the local user saw who asked"
     );
     let b_links = b.client.request(json!({"cmd": "links"})).unwrap();
     assert_eq!(b_links["links"][0]["id"], link_id.as_str());
     assert_eq!(b_links["links"][0]["opened_by_me"], false);
 
-    let src = tempfile::tempdir().unwrap();
+    // Not `tempdir()`: its `.tmp…` name is hidden, which never counts as a project folder;
+    // nor the system temp on Windows, which is under `AppData` (never a project either).
+    let src = tempfile::Builder::new()
+        .prefix("hoppy-proj")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
     let file = src.path().join("note.txt");
     std::fs::write(&file, b"over the link").unwrap();
     let send_files = json!({"cmd": "send_files", "to": "PC-B", "paths": [file.to_str().unwrap()]});
@@ -218,7 +224,8 @@ fn control_channel_end_to_end() {
     let opened = a
         .client
         .request(ai(
-            json!({"cmd": "link_open", "device": "id-b", "dir": "send", "ai": "auto"}),
+            json!({"cmd": "link_open", "device": "id-b", "dir": "send", "messages": "send",
+                   "ai": "auto"}),
         ))
         .unwrap();
     let link_id = opened["link"]["id"].as_str().unwrap().to_string();
@@ -235,20 +242,112 @@ fn control_channel_end_to_end() {
         (Some("link"), Some(link_id.as_str()))
     );
     let inbox = waiter.join().unwrap().unwrap();
-    // ai: auto: files asked by the AI go without a local question (LocalUser has none).
+    // ai: auto: files of the AI's project folder go without a local question (LocalUser has
+    // none: it answers no to `confirm_ai_files`).
     let auto_file = src.path().join("auto.txt");
     std::fs::write(&auto_file, b"auto").unwrap();
+    let project = src.path().to_str().unwrap();
     let sent = a
         .client
-        .request(ai(
-            json!({"cmd": "send_files", "to": "PC-B", "paths": [auto_file.to_str().unwrap()]}),
-        ))
+        .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                           "paths": [auto_file.to_str().unwrap()], "project_root": project})))
         .unwrap();
     assert_eq!(sent["via"], "link");
     assert_eq!(
         std::fs::read(b.files.path().join("auto.txt")).unwrap(),
         b"auto"
     );
+    // Outside the project folder (or without one), even an `auto` link asks the local user
+    // first; LocalUser says no, so nothing is sent.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret = elsewhere.path().join("secret.txt");
+    std::fs::write(&secret, b"secret").unwrap();
+    for project in [Some(project), None] {
+        let e = a
+            .client
+            .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                               "paths": [secret.to_str().unwrap()], "project_root": project})))
+            .unwrap_err();
+        assert!(e.to_string().contains("said no"), "{e}");
+    }
+    assert!(!b.files.path().join("secret.txt").exists());
+    // Channels (spec §8.5): two AI sessions on each PC, each reading only its own channel.
+    let site_reader = {
+        let c = b.client.clone();
+        thread::spawn(move || {
+            c.request(ai(
+                json!({"cmd": "inbox", "channel": "site", "consume": true,
+                                 "wait_ms": 10_000}),
+            ))
+        })
+    };
+    for (channel, text) in [("app", "for app"), ("site", "for site")] {
+        let sent = a
+            .client
+            .request(ai(
+                json!({"cmd": "send_message", "to": "PC-B", "text": text,
+                                "kind": "prompt", "channel": channel}),
+            ))
+            .unwrap();
+        assert_eq!(sent["via"], "link");
+    }
+    let site = site_reader.join().unwrap().unwrap();
+    assert_eq!(site["messages"].as_array().unwrap().len(), 1, "{site}");
+    assert_eq!(site["messages"][0]["text"], "for site");
+    assert_eq!(site["messages"][0]["channel"], "site");
+    let chan_file = src.path().join("chan.txt");
+    std::fs::write(&chan_file, b"chan").unwrap();
+    a.client
+        .request(ai(json!({"cmd": "send_files", "to": "PC-B",
+                           "paths": [chan_file.to_str().unwrap()], "channel": "app",
+                           "project_root": project})))
+        .unwrap();
+    let take = |channel: &str| {
+        b.client
+            .request(ai(
+                json!({"cmd": "inbox", "channel": channel, "consume": true,
+                                "wait_ms": 5_000}),
+            ))
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let app = take("app");
+    assert_eq!(app[0]["text"], "for app");
+    let app = if app.len() == 1 {
+        take("app")
+    } else {
+        app[1..].to_vec()
+    };
+    assert_eq!(app[0]["kind"], "files", "{app:?}");
+    assert_eq!(app[0]["names"], json!(["chan.txt"]));
+    let path = app[0]["paths"][0].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"chan");
+    let none = b
+        .client
+        .request(ai(
+            json!({"cmd": "inbox", "channel": "site", "consume": true}),
+        ))
+        .unwrap();
+    assert!(
+        none["messages"].as_array().unwrap().is_empty(),
+        "taken once"
+    );
+    let e = b
+        .client
+        .request(json!({"cmd": "inbox", "channel": "a b", "consume": true}))
+        .unwrap_err();
+    assert!(e.to_string().contains("channel"), "{e}");
+    let e = a
+        .client
+        .request(json!({"cmd": "send_message", "to": "PC-B", "text": "x", "channel": "a/b"}))
+        .unwrap_err();
+    assert!(e.to_string().contains("channel"), "{e}");
+    // The default channel still holds the first prompt (not taken by the channel readers).
+    let default = take("");
+    assert_eq!(default[0]["text"], "run the tests\nplease");
+
     let m = &inbox["messages"][0];
     assert_eq!(m["text"], "run the tests\nplease");
     assert_eq!(
@@ -257,7 +356,7 @@ fn control_channel_end_to_end() {
     );
     assert_eq!(m["link_id"], link_id.as_str());
 
-    // dir send (from A): B may not send on it, so B's message goes as a normal offer
+    // Messages send (from A): B may not send on it, so B's message goes as a normal offer
     // (asked on A — A's handler says yes to messages).
     let back = b
         .client
@@ -277,7 +376,83 @@ fn control_channel_end_to_end() {
         .client
         .request(json!({"cmd": "send_message", "link": link_id, "text": "x"}))
         .unwrap_err();
-    assert!(e.to_string().contains("only lets"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("does not let this device send messages"),
+        "{e}"
+    );
+
+    // Spec §8.6: files only A → B, messages both ways. B's reply goes on the link; B's files
+    // cannot (a normal offer, which A's user declines here).
+    let opened = a
+        .client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "send",
+                        "messages": "both", "ai": "auto"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&opened["link"]["files"], &opened["link"]["messages"]),
+        (&json!("send"), &json!("both"))
+    );
+    assert_eq!(
+        a.user.asked.lock().unwrap().last().unwrap(),
+        "PC-B/send/both/auto/cli/Some(Known)"
+    );
+    let theirs = &b.client.request(json!({"cmd": "links"})).unwrap()["links"][0];
+    assert_eq!(
+        (&theirs["files"], &theirs["messages"], &theirs["dir"]),
+        (&json!("recv"), &json!("both"), &json!("recv"))
+    );
+    assert_eq!(
+        (&theirs["can_send"], &theirs["can_send_messages"]),
+        (&json!(false), &json!(true))
+    );
+    let back = b
+        .client
+        .request(ai(
+            json!({"cmd": "send_message", "to": "PC-A", "text": "on the link"}),
+        ))
+        .unwrap();
+    assert_eq!(back["via"], "link");
+    let reply_file = src.path().join("reply.txt");
+    std::fs::write(&reply_file, b"reply").unwrap();
+    let e = b
+        .client
+        .request(json!({"cmd": "send_files", "to": "PC-A",
+                        "paths": [reply_file.to_str().unwrap()]}))
+        .unwrap_err();
+    assert!(e.to_string().contains("declined"), "a normal offer: {e}");
+
+    // Messages only: files never go on the link.
+    a.client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "none",
+                        "messages": "both", "ai": "auto"}),
+        )
+        .unwrap();
+    let only = b.client.request(json!({"cmd": "links"})).unwrap()["links"][0].clone();
+    assert_eq!(
+        (&only["files"], &only["messages"]),
+        (&json!("none"), &json!("both"))
+    );
+    let e = a
+        .client
+        .request(json!({"cmd": "send_files", "link": only["id"], "paths": [reply_file.to_str().unwrap()]}))
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("does not let this device send files"),
+        "{e}"
+    );
+    let e = a
+        .client
+        .request(
+            json!({"cmd": "link_open", "device": "id-b", "files": "none",
+                        "messages": "none"}),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("files or messages"), "{e}");
 
     // Close by device name: gone on both sides.
     let closed = a

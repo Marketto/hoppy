@@ -1,6 +1,7 @@
 //! Links and messages (spec §8, ADR 0012): the in-memory link table and message inbox.
 //!
-//! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*. Links
+//! A [`Link`] is the tuple *(id, peer device id, peer static key, directions, ai)*; the
+//! directions of files ([`Link::dir`]) and of messages ([`Link::msg`]) may differ (spec §8.6). Links
 //! are **never persisted**: a restart ends them. They end on `close`, on the peer's `bye`,
 //! after [`LINK_IDLE`] without a sign of life from the peer (a datagram, or a session on the
 //! link), and on `link_unknown`. A session that claims a linked peer's id with another key is
@@ -14,10 +15,13 @@
 //!
 //! The [`Inbox`] keeps delivered messages (≤ [`INBOX_MAX_MESSAGES`], ≤ [`INBOX_MAX_BYTES`],
 //! oldest dropped first) for UIs, the CLI and the MCP server; it is never written to disk.
+//! Each entry carries its channel (spec §8.5); [`Inbox::take`] gives a channel's entries to
+//! one reader, and delivered files offers with a `channel` become [`InboxKind::Files`] notes.
 //! Message text is untrusted data from another device: show it through
 //! [`crate::sanitize::display_text`], never execute it.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -49,8 +53,11 @@ pub struct Link {
     /// The peer's static public key from the session that opened the link: every `use`
     /// and `close` must come from a session with this key.
     pub peer_key: [u8; 32],
-    /// Directions seen from **this** device.
+    /// Direction of **files**, seen from **this** device.
     pub dir: LinkDir,
+    /// Direction of **messages**, seen from this device (spec §8.6; the same as `dir` when the
+    /// `open` had no `msg`). `ai` `off` still refuses every message.
+    pub msg: LinkDir,
     pub ai: LinkAi,
     /// This device sent the `open`.
     pub opened_by_me: bool,
@@ -63,7 +70,8 @@ pub struct Link {
 }
 
 impl Link {
-    /// A link record for a session with `peer_key` (fresh `created`/`last_seen`).
+    /// A link record for a session with `peer_key` (fresh `created`/`last_seen`); messages go
+    /// the same way as files (see [`Link::with_msg`]).
     pub fn new(
         id: &str,
         peer_id: &str,
@@ -80,12 +88,24 @@ impl Link {
             peer_name: peer_name.to_string(),
             peer_key,
             dir,
+            msg: dir,
             ai,
             opened_by_me,
             created: now,
             created_unix: crate::trust::unix_now(),
             last_seen: now,
         }
+    }
+
+    /// Sets the messages direction (spec §8.6), seen from this device.
+    pub fn with_msg(mut self, msg: LinkDir) -> Self {
+        self.msg = msg;
+        self
+    }
+
+    /// May this device send messages on the link (direction and `ai`)?
+    pub fn can_send_messages(&self) -> bool {
+        self.msg.can_send() && self.ai != LinkAi::Off
     }
 
     /// The peer's key fingerprint (spec §7.5), for UIs.
@@ -403,8 +423,13 @@ pub enum Verdict {
     Blocked,
     /// Plain files: ask the user. Carries the sanitized names (spec §4).
     AskFiles(Vec<String>),
-    /// `open`: ask the user; `dir` is seen from this device.
-    AskLink { dir: LinkDir, ai: LinkAi },
+    /// `open`: ask the user; `dir` (files) and `msg` (messages, spec §8.6) are seen from this
+    /// device.
+    AskLink {
+        dir: LinkDir,
+        msg: LinkDir,
+        ai: LinkAi,
+    },
     /// A message without a link, or on a link with `ai: ask`: ask the user.
     AskMessage(Option<Link>),
     /// `close`: accept and answer Result ok, no question (the caller removes the link if the
@@ -467,7 +492,7 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
     };
     match field.op {
         LinkOp::Open => {
-            let (Some(dir), Some(ai)) = (field.dir, field.ai) else {
+            let Some((dir, msg, ai)) = field.open_terms() else {
                 return Verdict::Reject("invalid_offer"); // `validate` already refused it
             };
             if table.room_for(Some(&field.id), s.id).is_err() {
@@ -475,6 +500,7 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
             }
             Verdict::AskLink {
                 dir: dir.flipped(),
+                msg: msg.flipped(),
                 ai,
             }
         }
@@ -486,7 +512,13 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
             let Some(link) = found else {
                 return Verdict::Reject("link_unknown");
             };
-            if !link.dir.can_receive() {
+            // Spec §8.6: files and messages each have their own direction.
+            let way = if offer.message.is_some() {
+                link.msg
+            } else {
+                link.dir
+            };
+            if !way.can_receive() {
                 return Verdict::Reject("link_direction");
             }
             if offer.message.is_some() {
@@ -504,20 +536,72 @@ pub fn judge(offer: &Offer, session: Option<RemoteEnd<'_>>, links: Option<&LinkT
     }
 }
 
-/// One delivered message.
+/// What an [`InboxEntry`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxKind {
+    /// A delivered message (spec §8.2); its text is [`InboxEntry::text`].
+    Message(TextKind),
+    /// Local note (spec §8.5, no wire counterpart): a files offer that carried a `channel`
+    /// was delivered. `names`: the published file names (after §4 and de-duplication) in
+    /// `dir`; never the contents. [`InboxEntry::text`] is empty.
+    Files { names: Vec<String>, dir: PathBuf },
+}
+
+impl InboxKind {
+    /// `"text"`, `"prompt"` or `"files"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Message(kind) => kind.as_str(),
+            Self::Files { .. } => "files",
+        }
+    }
+
+    /// The message kind, `None` for a files entry.
+    pub fn text_kind(&self) -> Option<TextKind> {
+        match self {
+            Self::Message(kind) => Some(*kind),
+            Self::Files { .. } => None,
+        }
+    }
+}
+
+/// One delivered message (or files note, [`InboxKind::Files`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxEntry {
-    /// Increases by one per message, from 1; never reused while the process runs.
+    /// Increases by one per entry, from 1; never reused while the process runs.
     pub seq: u64,
     pub from_id: String,
     /// Display only (from the handshake); pass through `display_text` before showing.
     pub from_name: String,
     /// The link it came on, if any.
     pub link_id: Option<String>,
-    pub kind: TextKind,
-    /// Untrusted data from another device.
+    /// Spec §8.5: the channel it was sent on; `""` = the default channel. Valid by
+    /// construction ([`protocol::is_valid_channel`] checked it on the wire).
+    pub channel: String,
+    pub kind: InboxKind,
+    /// Untrusted data from another device (empty for a files entry).
     pub text: String,
     pub received: SystemTime,
+    /// Already given to a channel reader by [`Inbox::take`] (UIs that list everything with
+    /// [`Inbox::since`] still see it).
+    pub taken: bool,
+}
+
+impl InboxEntry {
+    /// A message (not a files note).
+    pub fn is_message(&self) -> bool {
+        matches!(self.kind, InboxKind::Message(_))
+    }
+
+    /// Bytes counted against [`INBOX_MAX_BYTES`].
+    fn weight(&self) -> usize {
+        match &self.kind {
+            InboxKind::Message(_) => self.text.len(),
+            InboxKind::Files { names, dir } => {
+                names.iter().map(String::len).sum::<usize>() + dir.as_os_str().len()
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -528,6 +612,11 @@ struct InboxState {
 }
 
 /// Bounded in-memory message inbox with a blocking wait. Cheap to clone (shared state).
+///
+/// Two ways to read it: UIs list everything with [`Self::since`] / [`Self::wait_since`]
+/// (reading changes nothing); channel readers (the MCP server, `hoppy msg recv --channel`)
+/// use [`Self::take`], which hands each entry of a channel to **one** reader only (spec
+/// §8.5).
 #[derive(Clone, Default)]
 pub struct Inbox(Arc<(Mutex<InboxState>, Condvar)>);
 
@@ -548,14 +637,34 @@ impl Inbox {
         self.0.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Adds a message (dropping the oldest ones beyond the bounds), wakes the waiters and
-    /// returns the stored entry.
+    /// Adds a message on the default channel; see [`Self::push_entry`].
     pub fn push(
         &self,
         from_id: &str,
         from_name: &str,
         link_id: Option<&str>,
         kind: TextKind,
+        text: &str,
+    ) -> InboxEntry {
+        self.push_entry(
+            from_id,
+            from_name,
+            link_id,
+            "",
+            InboxKind::Message(kind),
+            text,
+        )
+    }
+
+    /// Adds an entry on `channel` (`""` = default), dropping the oldest ones beyond the
+    /// bounds, wakes the waiters and returns the stored entry.
+    pub fn push_entry(
+        &self,
+        from_id: &str,
+        from_name: &str,
+        link_id: Option<&str>,
+        channel: &str,
+        kind: InboxKind,
         text: &str,
     ) -> InboxEntry {
         let entry = {
@@ -566,17 +675,19 @@ impl Inbox {
                 from_id: from_id.to_string(),
                 from_name: from_name.to_string(),
                 link_id: link_id.map(str::to_string),
+                channel: channel.to_string(),
                 kind,
                 text: text.to_string(),
                 received: SystemTime::now(),
+                taken: false,
             };
-            st.bytes += entry.text.len();
+            st.bytes += entry.weight();
             st.entries.push_back(entry.clone());
             while st.entries.len() > INBOX_MAX_MESSAGES
                 || (st.bytes > INBOX_MAX_BYTES && st.entries.len() > 1)
             {
                 if let Some(old) = st.entries.pop_front() {
-                    st.bytes -= old.text.len();
+                    st.bytes -= old.weight();
                 }
             }
             entry
@@ -585,7 +696,7 @@ impl Inbox {
         entry
     }
 
-    /// Messages with `seq > after`, oldest first.
+    /// Entries with `seq > after`, oldest first, every channel, taken or not.
     pub fn since(&self, after: u64) -> Vec<InboxEntry> {
         Self::collect(&self.lock(), after)
     }
@@ -598,16 +709,41 @@ impl Inbox {
             .collect()
     }
 
-    /// Like [`Self::since`], but waits up to `timeout` for at least one such message.
+    /// Like [`Self::since`], but waits up to `timeout` for at least one such entry.
     pub fn wait_since(&self, after: u64, timeout: Duration) -> Vec<InboxEntry> {
+        self.wait_for(timeout, |st| {
+            let found = Self::collect(st, after);
+            (!found.is_empty()).then_some(found)
+        })
+    }
+
+    /// Spec §8.5: the entries of `channel` (`""` = default) not taken yet, oldest first,
+    /// marked taken so no other reader of the channel gets them; waits up to `timeout` for
+    /// at least one. They stay listed by [`Self::since`] for UIs.
+    pub fn take(&self, channel: &str, timeout: Duration) -> Vec<InboxEntry> {
+        self.wait_for(timeout, |st| {
+            let mut found = Vec::new();
+            for e in st.entries.iter_mut() {
+                if !e.taken && e.channel == channel {
+                    e.taken = true;
+                    found.push(e.clone());
+                }
+            }
+            (!found.is_empty()).then_some(found)
+        })
+    }
+
+    /// Runs `check` now and after every push until it returns `Some` or `timeout` passes.
+    fn wait_for<T>(
+        &self,
+        timeout: Duration,
+        mut check: impl FnMut(&mut InboxState) -> Option<Vec<T>>,
+    ) -> Vec<T> {
         let deadline = Instant::now() + timeout;
         let mut st = self.lock();
         loop {
-            if st.last_seq > after {
-                let found = Self::collect(&st, after);
-                if !found.is_empty() {
-                    return found;
-                }
+            if let Some(found) = check(&mut st) {
+                return found;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -622,12 +758,12 @@ impl Inbox {
         }
     }
 
-    /// Seq of the newest message ever stored (0 = none yet).
+    /// Seq of the newest entry ever stored (0 = none yet).
     pub fn last_seq(&self) -> u64 {
         self.lock().last_seq
     }
 
-    /// Messages held now.
+    /// Entries held now (messages and files notes).
     pub fn len(&self) -> usize {
         self.lock().entries.len()
     }
@@ -636,12 +772,12 @@ impl Inbox {
         self.len() == 0
     }
 
-    /// Text bytes held now.
+    /// Bytes held now (message text, file names).
     pub fn bytes(&self) -> usize {
         self.lock().bytes
     }
 
-    /// Forgets every message (seq keeps increasing).
+    /// Forgets every entry (seq keeps increasing).
     pub fn clear(&self) {
         let mut st = self.lock();
         st.entries.clear();
@@ -802,6 +938,10 @@ mod tests {
             serde_json::from_str(include_str!("../../../docs/test-vectors.json")).unwrap();
         let cases = v["links"]["receiver_cases"].as_array().unwrap();
         assert!(cases.len() >= 30);
+        // Spec §8.5: a channel changes no decision (same format).
+        let channel_cases = v["links"]["channel_receiver_cases"].as_array().unwrap();
+        assert!(channel_cases.len() >= 10);
+        let cases = cases.iter().chain(channel_cases);
         let key = |hex: &str| -> [u8; 32] {
             let mut k = [0u8; 32];
             for (i, b) in k.iter_mut().enumerate() {
@@ -815,15 +955,21 @@ mod tests {
                 let t = LinkTable::new();
                 for e in entries {
                     let s = |k: &str| e[k].as_str().unwrap();
+                    let dir = LinkDir::parse(s("dir")).unwrap();
+                    // Spec §8.6: `msg` (messages, this device's view) absent = `dir`.
+                    let msg = e["msg"]
+                        .as_str()
+                        .map_or(dir, |m| LinkDir::parse(m).unwrap());
                     let link = Link::new(
                         s("id"),
                         s("peer_id"),
                         "P",
                         key(s("peer_key")),
-                        LinkDir::parse(s("dir")).unwrap(),
+                        dir,
                         LinkAi::parse(s("ai")).unwrap(),
                         false,
-                    );
+                    )
+                    .with_msg(msg);
                     t.insert(link).unwrap();
                 }
                 t
@@ -962,5 +1108,60 @@ mod tests {
         let got = waiter.join().unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].seq, got[0].text.as_str()), (371, "hello"));
+    }
+
+    /// Spec §8.5: a reader takes only its channel, each entry once; UIs still list all.
+    #[test]
+    fn inbox_take_per_channel() {
+        let inbox = Inbox::new();
+        let msg = |channel: &str, text: &str| {
+            inbox.push_entry(
+                "p",
+                "P",
+                None,
+                channel,
+                InboxKind::Message(TextKind::Prompt),
+                text,
+            )
+        };
+        msg("a", "a1");
+        msg("b", "b1");
+        inbox.push_entry(
+            "p",
+            "P",
+            Some("l"),
+            "a",
+            InboxKind::Files {
+                names: vec!["x.txt".into()],
+                dir: PathBuf::from("/in"),
+            },
+            "",
+        );
+        inbox.push("p", "P", None, TextKind::Text, "d1");
+        let a = inbox.take("a", Duration::ZERO);
+        assert_eq!(a.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(a[1].kind.as_str(), "files");
+        assert!(!a[1].is_message());
+        assert!(
+            inbox.take("a", Duration::from_millis(20)).is_empty(),
+            "taken once"
+        );
+        assert_eq!(inbox.take("b", Duration::ZERO)[0].text, "b1");
+        assert_eq!(inbox.take("", Duration::ZERO)[0].text, "d1");
+        let all = inbox.since(0);
+        assert_eq!(all.len(), 4, "UIs still see every entry");
+        assert!(all.iter().all(|e| e.taken));
+        // A waiting reader of one channel is not woken by another channel's message.
+        let waiter = {
+            let inbox = inbox.clone();
+            std::thread::spawn(move || inbox.take("a", Duration::from_secs(5)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        msg("b", "b2");
+        msg("a", "a2");
+        let got = waiter.join().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].channel.as_str(), got[0].text.as_str()), ("a", "a2"));
+        assert!(!inbox.take("b", Duration::ZERO).is_empty());
     }
 }

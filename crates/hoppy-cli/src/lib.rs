@@ -4,10 +4,10 @@
 //!   (Windows, Linux and macOS).
 //!
 //! Win32 FFI lives only in `platform.rs`; the Linux desktop backend in `linux/`, the macOS
-//! one in `macos/` (AppKit FFI only in its `#[cfg(target_os = "macos")]` modules); `gui.rs`
+//! one in `macos/` (AppKit FFI only in its `#[cfg(target_os = "macos")]` modules); `gui/`
 //! is safe, platform-neutral Rust on top of `platform::ui`. `verify.rs` describes the
 //! verification dialogs every backend draws; `unix/selfupdate.rs` installs a downloaded update
-//! on macOS and Linux (Windows runs the installer). `control.rs` is the running receiver's
+//! on macOS and Linux (Windows runs the installer). `control/` is the running receiver's
 //! local control channel (links, messages; ADR 0012), used by the `hoppy link|msg` CLI and by
 //! `mcp.rs` (`hoppy mcp`, the MCP server for AI clients); `claude_setup.rs` registers it with
 //! Claude Code.
@@ -95,7 +95,7 @@ pub fn start_discovery_on(
     start_discovery_links(me, transfer_port, seeds, udp_port, false)
 }
 
-/// Like [`start_discovery_on`]; `links` announces `"links":1` (spec §8.1): only for a
+/// Like [`start_discovery_on`]; `links` announces `"links":2` (spec §8.1, §8.5): only for a
 /// receiver whose `Local` has links and whose handler answers link/message questions.
 pub fn start_discovery_links(
     me: &DeviceInfo,

@@ -3,12 +3,46 @@
 
 use std::path::{Path, PathBuf};
 
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// Windows device names (spec §4 step 7), compared ASCII case-insensitively with the stem.
+const RESERVED: [&str; 32] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{B9}",
+    "COM\u{B2}",
+    "COM\u{B3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{B9}",
+    "LPT\u{B2}",
+    "LPT\u{B3}",
 ];
-const MAX_CHARS: usize = 200;
-const MAX_EXT_CHARS: usize = 20;
+/// Longest sanitized name in UTF-8 bytes (spec §4). With `.hoppy-part` and a clash counter
+/// ` (n)` it stays far below the 255-byte (ext4, APFS) and 255-UTF-16-unit (NTFS) limits.
+pub const MAX_NAME_BYTES: usize = 200;
+/// Longest extension (after the last `.`) in UTF-8 bytes that truncation keeps.
+pub const MAX_EXT_BYTES: usize = 20;
 
 /// Returns a safe file name, or `None` if nothing usable is left (offer is invalid).
 pub fn sanitize_file_name(raw: &str) -> Option<String> {
@@ -25,49 +59,69 @@ pub fn sanitize_file_name(raw: &str) -> Option<String> {
             }
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == ' ' || c == '.');
-    if trimmed.is_empty() {
+    if trim(&cleaned).is_empty() {
         return None;
     }
-    let mut name = trimmed.to_string();
-    let stem = name.split('.').next().unwrap_or("");
-    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
-        name.insert(0, '_');
+    let name = fit(&cleaned);
+    if is_reserved(&name) {
+        // The prefix may push the name one byte over: fit again (the stem keeps its `_`).
+        return Some(fit(&format!("_{name}")));
     }
-    Some(truncate(&name))
+    Some(name)
+}
+
+fn trim(name: &str) -> &str {
+    name.trim_matches(|c| c == ' ' || c == '.')
+}
+
+/// Spec §4 steps 4 and 6: trim, truncate to [`MAX_NAME_BYTES`], trim again (a cut can leave
+/// a trailing space or dot).
+fn fit(name: &str) -> String {
+    trim(&truncate(trim(name))).to_string()
+}
+
+/// Stem = text before the first `.`, trailing spaces ignored (`CON .txt` opens the device).
+fn is_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem))
+}
+
+/// Longest prefix of `s` of at most `max` UTF-8 bytes that does not split a code point.
+fn prefix_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn truncate(name: &str) -> String {
-    let count = name.chars().count();
-    if count <= MAX_CHARS {
+    if name.len() <= MAX_NAME_BYTES {
         return name.to_string();
     }
     if let Some(dot) = name.rfind('.') {
         let ext = &name[dot..]; // includes the dot
-        let ext_chars = ext.chars().count() - 1;
-        if ext_chars <= MAX_EXT_CHARS && dot > 0 {
-            let keep = MAX_CHARS - ext.chars().count();
-            let stem: String = name[..dot].chars().take(keep).collect();
+        if dot > 0 && ext.len() - 1 <= MAX_EXT_BYTES {
+            let stem = prefix_bytes(&name[..dot], MAX_NAME_BYTES - ext.len());
             return format!("{stem}{ext}");
         }
     }
-    name.chars().take(MAX_CHARS).collect()
+    prefix_bytes(name, MAX_NAME_BYTES).to_string()
 }
 
-/// First path in `dir` named `name`, `name (1).ext`, `name (2).ext`, … that does not exist.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
+/// `dir/name`, `dir/name (1).ext`, `dir/name (2).ext`, … (spec §4 clash rule), endless.
+/// Code that creates or publishes a file walks it with an exclusive operation (never
+/// "exists? then use", which races with a parallel transfer).
+pub fn candidate_paths<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    (1u32..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|p| !p.exists())
-        .expect("an unused name always exists")
+    std::iter::once(dir.join(name))
+        .chain((1u32..).map(move |n| dir.join(format!("{stem} ({n}){ext}"))))
 }
 
 /// Characters that must never reach a dialog: controls (Cc), line/paragraph separators,
@@ -150,19 +204,51 @@ mod tests {
     fn long_names_keep_extension() {
         let long = format!("{}.jpeg", "a".repeat(300));
         let out = sanitize_file_name(&long).unwrap();
-        assert_eq!(out.chars().count(), 200);
+        assert_eq!(out.len(), 200);
         assert!(out.ends_with(".jpeg"));
     }
 
+    /// Spec §4: the name, its `.hoppy-part` and any clash candidate fit 255 bytes and 255
+    /// UTF-16 units, whatever the script.
     #[test]
-    fn unique_path_adds_counter() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
-        std::fs::write(dir.path().join("a (1).txt"), b"x").unwrap();
+    fn names_fit_every_filesystem() {
+        for unit in ["a", "è", "日", "🐰", "👩\u{200d}💻", "a\u{301}"] {
+            for ext in ["", ".txt", ".日本語", ".🐰🐰🐰🐰🐰"] {
+                let out = sanitize_file_name(&format!("{}{ext}", unit.repeat(400))).unwrap();
+                assert!(out.len() <= MAX_NAME_BYTES, "{out}");
+                let worst = format!("{out} (4294967295).hoppy-part");
+                assert!(worst.len() <= 255, "{worst}");
+                assert!(worst.encode_utf16().count() <= 255, "{worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_after_truncation() {
+        // A cut that leaves "CON" + spaces is trimmed to "CON", which is then prefixed.
+        let raw = format!("CON{}x", " ".repeat(300));
+        assert_eq!(sanitize_file_name(&raw).as_deref(), Some("_CON"));
+        // A 200-byte reserved name: the prefix makes it 201 bytes, fit again.
+        let raw = format!("CON.{}", "a".repeat(196));
+        let out = sanitize_file_name(&raw).unwrap();
+        assert_eq!(out.len(), 200);
+        assert!(out.starts_with("_CON.a"));
+        // Dotless i must not become I (only ASCII letters are folded).
         assert_eq!(
-            unique_path(dir.path(), "a.txt"),
-            dir.path().join("a (2).txt")
+            sanitize_file_name("con\u{131}n$").as_deref(),
+            Some("con\u{131}n$")
         );
-        assert_eq!(unique_path(dir.path(), "b"), dir.path().join("b"));
+    }
+
+    #[test]
+    fn candidate_paths_add_a_counter() {
+        let dir = Path::new("/d");
+        let got: Vec<PathBuf> = candidate_paths(dir, "a.txt").take(3).collect();
+        assert_eq!(
+            got,
+            ["a.txt", "a (1).txt", "a (2).txt"].map(|n| dir.join(n))
+        );
+        let got: Vec<PathBuf> = candidate_paths(dir, ".env").take(2).collect();
+        assert_eq!(got, [".env", ".env (1)"].map(|n| dir.join(n)));
     }
 }

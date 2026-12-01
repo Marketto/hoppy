@@ -39,7 +39,9 @@ records them, so no wire change was needed.
 
 TCP 47471: hello → offer → human decision → (bytes + SHA-256) per file → result.
 Receivers write to a pending location (`.hoppy-part` / MediaStore `IS_PENDING`) and
-publish only verified files.
+publish only verified files, never over an existing one. A receiver serves at most 32
+connections at once (8 per source IP); more are closed unread (`guard::ConnectionLimit`,
+Kotlin `ConnectionLimit`).
 
 If the direct connect fails (receiver behind an inbound-blocking firewall), the sender
 asks the receiver over UDP to connect back to an ephemeral port and runs the same session

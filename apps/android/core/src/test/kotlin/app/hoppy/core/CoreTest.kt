@@ -39,8 +39,130 @@ class CoreTest {
     @Test
     fun longNamesKeepExtension() {
         val out = FileNames.sanitize("🐰".repeat(300) + ".jpeg")!!
-        assertEquals(200, out.codePointCount(0, out.length))
+        assertEquals(197, out.toByteArray(Charsets.UTF_8).size) // 48 rabbits (4 bytes each) + ".jpeg"
         assertTrue(out.endsWith(".jpeg"))
+    }
+
+    /** Spec §4: the name, `.hoppy-part` and a clash counter fit 255 bytes and 255 UTF-16 units. */
+    @Test
+    fun namesFitEveryFilesystem() {
+        for (unit in listOf("a", "è", "日", "🐰", "👩\u200D💻")) {
+            for (ext in listOf("", ".txt", ".日本語", ".🐰🐰🐰🐰🐰")) {
+                val out = FileNames.sanitize(unit.repeat(400) + ext)!!
+                assertTrue(out.toByteArray(Charsets.UTF_8).size <= FileNames.MAX_NAME_BYTES, out)
+                val worst = "$out (4294967295).hoppy-part"
+                assertTrue(worst.toByteArray(Charsets.UTF_8).size <= 255 && worst.length <= 255, worst)
+            }
+        }
+        assertNull(FileNames.sanitize("a\uD800.txt"), "lone surrogate")
+        assertEquals("a🐰.txt", FileNames.sanitize("a🐰.txt"))
+    }
+
+    /** Spec §3: sizes over 2^53 − 1 (each or in total) are invalid_offer, in v0 and v1 alike. */
+    @Test
+    fun offerSizesMatchSharedVectors() {
+        @Suppress("UNCHECKED_CAST")
+        val v = vectors()["offer_sizes"] as Map<String, Any?>
+        assertEquals(Protocol.MAX_OFFER_BYTES, v["max_bytes"])
+        @Suppress("UNCHECKED_CAST")
+        val cases = v["cases"] as List<Map<String, Any?>>
+        assertTrue(cases.size >= 10)
+        for (c in cases) {
+            for (encrypted in listOf(false, true)) {
+                val m = Json.decodeObject(c["json"] as String)
+                assertEquals(c["reason"] as String?, LinkRules.checkJson(m, encrypted), "${c["json"]} encrypted=$encrypted")
+            }
+        }
+        val huge = FileEntry("a", Long.MAX_VALUE)
+        assertEquals("too_many_files", LinkRules.check(Offer(me, List(Protocol.MAX_FILES + 1) { huge }), encrypted = false))
+        assertEquals("invalid_offer", LinkRules.check(Offer(me, listOf(huge, huge)), encrypted = false))
+    }
+
+    /** Table values are the source IPs here. */
+    private fun remember(map: HashMap<String, Pair<String, Long>>, id: String, ip: String, now: Long, protected: Set<String> = emptySet()) =
+        DiscoveryNode.remember(map, id, ip, now, { it }, { it in protected })
+
+    private fun nthIp(i: Int) = "10.0.${i / 250}.${1 + i % 250}"
+
+    /** Spec §2 rule 7: at most MAX_PEERS; a new id evicts the least recently heard peer. */
+    @Test
+    fun peerTableIsCapped() {
+        val map = HashMap<String, Pair<String, Long>>()
+        for (i in 0 until DiscoveryNode.MAX_PEERS) assertNull(remember(map, "p$i", nthIp(i), i.toLong()))
+        assertEquals(nthIp(0) to 0L, remember(map, "p0", nthIp(0), 1000)) // refreshed: p1 is now the oldest
+        assertNull(remember(map, "new", "10.9.9.9", 1001))
+        assertEquals(DiscoveryNode.MAX_PEERS, map.size)
+        assertTrue("p0" in map && "new" in map && "p1" !in map)
+        remember(map, "late", "10.9.9.8", 500 + DiscoveryNode.PEER_TTL_MS + 1) // all but p0 and new expired
+        assertEquals(setOf("p0", "new", "late"), map.keys)
+    }
+
+    /** Spec §2 rule 7: at most MAX_PEERS_PER_IP live ids per source IP; refresh still works. */
+    @Test
+    fun peerTableCapsIdsPerIp() {
+        val map = HashMap<String, Pair<String, Long>>()
+        for (i in 0 until DiscoveryNode.MAX_PEERS_PER_IP) remember(map, "a$i", "192.168.1.5", 0)
+        remember(map, "a-extra", "192.168.1.5", 0)
+        assertFalse("a-extra" in map)
+        remember(map, "a0", "192.168.1.5", 1000)
+        assertEquals(1000L, map["a0"]!!.second, "refresh of a listed id")
+        remember(map, "b0", "192.168.1.6", 0)
+        remember(map, "known", "192.168.1.5", 0, protected = setOf("known"))
+        assertTrue("b0" in map && "known" in map)
+        for (i in 0 until 2 * DiscoveryNode.MAX_PEERS_PER_IP) remember(map, "lo$i", "127.0.0.1", 0)
+        remember(map, "lo-v6", DiscoveryNode.ipKey(InetAddress.getByName("::1")), 0)
+        assertTrue((0 until 2 * DiscoveryNode.MAX_PEERS_PER_IP).all { "lo$it" in map } && "lo-v6" in map, "loopback is exempt")
+        map.keys.removeIf { it.startsWith("lo") }
+        remember(map, "a-late", "192.168.1.5", DiscoveryNode.PEER_TTL_MS + 1)
+        assertTrue("a-late" in map, "expired ids free their slot")
+    }
+
+    /** IPv4-mapped IPv6 counts as the IPv4 address for the per-IP cap. */
+    @Test
+    fun ipKeyFoldsIpv4Mapped() {
+        val mapped = ByteArray(16).also { it[10] = 0xff.toByte(); it[11] = 0xff.toByte(); it[12] = 192.toByte(); it[13] = 168.toByte(); it[14] = 1; it[15] = 5 }
+        val v6 = java.net.Inet6Address.getByAddress(null, mapped, -1)
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(v6))
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(InetAddress.getByName("::ffff:192.168.1.5")))
+        assertEquals("192.168.1.5", DiscoveryNode.ipKey(InetAddress.getByName("192.168.1.5")))
+        assertEquals("fd00:0:0:0:0:0:0:1", DiscoveryNode.ipKey(InetAddress.getByName("fd00::1")))
+    }
+
+    /** Spec §2 rule 7: a 300-id flood from many IPs never evicts a protected peer. */
+    @Test
+    fun peerTableKeepsProtectedPeers() {
+        val map = HashMap<String, Pair<String, Long>>()
+        val known = setOf("trusted")
+        remember(map, "trusted", "192.168.1.2", 0, known)
+        remember(map, "stranger", "192.168.1.3", 0, known)
+        for (i in 0 until 300) remember(map, "fake-$i", nthIp(i), 1L + i, known)
+        assertEquals(DiscoveryNode.MAX_PEERS, map.size)
+        assertTrue("trusted" in map && "stranger" !in map && "fake-299" in map)
+        // All protected: an unprotected newcomer is ignored, a protected one replaces the oldest.
+        val full = HashMap<String, Pair<String, Long>>()
+        val all = (0 until DiscoveryNode.MAX_PEERS).map { "k$it" }.toSet() + "k-new"
+        for (i in 0 until DiscoveryNode.MAX_PEERS) remember(full, "k$i", nthIp(i), i.toLong(), all)
+        remember(full, "fake", "10.9.9.9", 999, all)
+        assertFalse("fake" in full)
+        remember(full, "k-new", "10.9.9.9", 999, all)
+        assertTrue("k-new" in full && "k0" !in full)
+    }
+
+    /** The receiver's protection predicate: trusted or linked ids; trust ids cached 5 s. */
+    @Test
+    fun knownPeersAreTrustedOrLinked() {
+        val trust = Trust.inMemory()
+        val links = Links()
+        var now = 0L
+        val known = KnownPeers({ trust }, links) { now }
+        assertFalse(known("pinned"))
+        trust.pin(PeerKey("pinned", "P", "linux", "A".repeat(52)))
+        assertFalse(known("pinned"), "cached")
+        now += KnownPeers.REFRESH_MS
+        assertTrue(known("pinned"))
+        assertFalse(known("other"))
+        assertTrue(links.add(Link("l1", "linked", "L", "B".repeat(52), LinkDir.BOTH, LinkAi.ASK, true, 0)))
+        assertTrue(known("linked"), "links are checked every time")
     }
 
     @Test
@@ -443,5 +565,88 @@ class CoreTest {
         Thread.sleep(300)
         assertTrue(a.peers().isEmpty())
         a.stop()
+    }
+
+    /** Many receives of the same name publishing at once: none overwrites another (Rust: same test). */
+    private fun concurrentPublish(publish: (File, File, String) -> File) {
+        val n = 12
+        val dir = Files.createTempDirectory("pub").toFile()
+        File(dir, "a.txt").writeText("already here")
+        val barrier = java.util.concurrent.CyclicBarrier(n)
+        val results = java.util.concurrent.ConcurrentLinkedQueue<File>()
+        val threads = (0 until n).map { i ->
+            thread {
+                val part = File(dir, "part$i").apply { writeText("content $i") }
+                barrier.await()
+                results += publish(part, dir, "a.txt")
+            }
+        }
+        threads.forEach { it.join() }
+        assertEquals(n, results.map { it.path }.toSet().size, "every publish got its own name")
+        assertEquals((0 until n).map { "content $it" }.sorted(), results.map { it.readText() }.sorted())
+        assertEquals("already here", File(dir, "a.txt").readText())
+        assertEquals(n + 1, dir.listFiles()!!.size, "part files are gone")
+    }
+
+    @Test
+    fun concurrentPublishNeverOverwrites() = concurrentPublish(DirectorySink::publish)
+
+    @Test
+    fun concurrentPublishWithoutHardLinksNeverOverwrites() = concurrentPublish { part, dir, name ->
+        FileNames.candidates(dir, name).first { DirectorySink.publishLocked(part, it) }
+    }
+
+    @Test
+    fun parallelReceivesOfTheSameNameNeverOverwrite() {
+        val n = 6
+        val dst = Files.createTempDirectory("dst").toFile()
+        val (port, t) = serveParallel(dst, Recorder(accept = true), rxLocal, n)
+        val barrier = java.util.concurrent.CyclicBarrier(n)
+        val senders = (0 until n).map { i ->
+            thread {
+                val src = Files.createTempDirectory("src").toFile()
+                val f = File(src, "same.txt").apply { writeText("from sender $i") }
+                val sender = Local.ephemeral(DeviceInfo("s$i", "S$i", "linux"))
+                barrier.await()
+                TransferClient.send(InetAddress.getLoopbackAddress(), port, sender, listOf(FileSource(f)))
+            }
+        }
+        senders.forEach { it.join() }
+        t.join(10_000)
+        val got = dst.listFiles()!!.map { it.readText() }.sorted()
+        assertEquals((0 until n).map { "from sender $it" }.sorted(), got)
+    }
+
+    /** Serves [n] connections at the same time, one thread each (like the Android service). */
+    private fun serveParallel(dir: File, handler: ReceiveHandler, rx: Local, n: Int): Pair<Int, Thread> {
+        val server = ServerSocket(0, 50, InetAddress.getLoopbackAddress())
+        val t = thread {
+            server.use { ss ->
+                (0 until n).map { _ -> ss.accept().let { c -> thread { TransferServer.handle(c, DirectorySink(dir), handler, rx) } } }
+                    .forEach { it.join() }
+            }
+        }
+        return server.localPort to t
+    }
+
+    @Test
+    fun connectionLimitCapsPerIpAndTotal() {
+        val limit = ConnectionLimit()
+        val a = InetAddress.getByName("192.168.1.9")
+        val held = (0 until ConnectionLimit.MAX_CONNECTIONS_PER_IP).map { limit.tryAcquire(a)!! }.toMutableList()
+        assertNull(limit.tryAcquire(a), "per-IP cap")
+        assertNull(limit.tryAcquire(InetAddress.getByName("::ffff:192.168.1.9")), "mapped IPv6 is the same source")
+        held.removeAt(0).close()
+        held += limit.tryAcquire(a)!!
+        while (held.size < ConnectionLimit.MAX_CONNECTIONS) {
+            val i = held.size
+            held += limit.tryAcquire(InetAddress.getByAddress(byteArrayOf(10, 0, (i / 4).toByte(), i.toByte())))!!
+        }
+        assertNull(limit.tryAcquire(InetAddress.getByName("10.9.9.9")), "global cap")
+        held.first().close()
+        held.first().close() // closing twice frees one slot only
+        assertEquals(ConnectionLimit.MAX_CONNECTIONS - 1, limit.open())
+        held.forEach { it.close() }
+        assertEquals(0, limit.open())
     }
 }

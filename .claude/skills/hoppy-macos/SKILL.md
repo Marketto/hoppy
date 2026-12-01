@@ -6,7 +6,7 @@ description: Use for the Mac desktop experience - hoppyw on macOS (menu-bar icon
 # macOS desktop
 
 UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
-`docs/decisions/0008-macos-desktop.md`. Shared logic: `crates/hoppy-cli/src/gui.rs`.
+`docs/decisions/0008-macos-desktop.md`. Shared logic: `crates/hoppy-cli/src/gui/`.
 
 ## Where things are
 
@@ -16,8 +16,8 @@ UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
 | Open at login (SMAppService 13+, LaunchAgent fallback), `hoppy install/uninstall`, first run | `crates/hoppy-cli/src/macos/login.rs` |
 | Pure helpers + Info.plist consistency test (run on Linux) | `crates/hoppy-cli/src/macos/mod.rs` |
 | curl update transport (shared with Linux) | `crates/hoppy-cli/src/unix/http.rs` |
-| Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`: 30 s, every 3 h, after wake-up, on menu open with a 10-min throttle) + `gui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
-| Links, messages, control channel, *Connect to Claude Code…* in the tray (shared, all desktops; ADR 0012) | `crates/hoppy-cli/src/gui.rs` (`LinkCtx`, `GuiControlUi`, `GuiReceiver` link hooks), `control.rs`, `claude_setup.rs`; how-to `docs/platforms/windows.md` "Links and messages" |
+| Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui/update_ui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
+| Links, messages, control channel, MCP, *Connect to Claude Code…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
 | Self-update (download .dmg, hdiutil/ditto/codesign/PlistBuddy, swap, relaunch) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Verification dialogs: themed `hoppyw dialog` child processes first (`sendui::host`, WKWebView, ADR 0011 amendment; one tao/AppKit setup per process, so never in the tray process); fallback `show_dialog`: NSAlert + accessory view with the 4 emoji and their names only; the smoke test checks its 8 labels | `crates/hoppy-cli/src/sendui/host.rs`, `crates/hoppy-cli/src/macos/ui.rs`, model in `crates/hoppy-cli/src/verify.rs` |
 | Bundle metadata, Finder service, privacy texts | `apps/macos/Info.plist`, `apps/macos/it.lproj/`, `apps/macos/en.lproj/` |
@@ -39,7 +39,7 @@ UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
   shows; keep the `activation:` / `picker:` log lines (real-Mac reports depend on them).
   The status-item menu (`above = true`) stays an `NSMenu`.
 - AppKit only in `macos/ui.rs` and `macos/login.rs` (`#[cfg(target_os = "macos")]`); logic
-  that can be pure goes in `macos/mod.rs` with a test. `gui.rs` gets no `cfg`; a new `ui`
+  that can be pure goes in `macos/mod.rs` with a test. `gui/` gets no `cfg`; a new `ui`
   function needs twins in `platform::win` and `crate::linux::ui`.
 - AppKit objects only on the main thread (`MainThreadMarker`). Workers: `post`/`Waker` to
   reach the event loop, `dispatch2::run_on_main` for a dialog. Every call that runs its own
@@ -47,7 +47,7 @@ UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
 - Never auto-accept: Decline is the alert's first (default) button; timeout = decline.
 - Dialogs nest (a warning over an accept question): per-dialog state is keyed by sequence
   number (`OPEN_ASKS`, `ASK_WINDOWS`); `abort_ask` only aborts its own alert when
-  it is the modal window on top. While a modal alert runs, `gui.rs`'s loop is blocked: work
+  it is the modal window on top. While a modal alert runs, `gui/tray.rs`'s loop is blocked: work
   that must happen meanwhile (closing the sender's code window) is done by workers.
 - Self-update replaces only `/Applications/Hoppy.app` or `~/Applications/Hoppy.app` in a
   writable folder; the .dmg must keep `Hoppy.app` at its root with `CFBundleIdentifier` and
@@ -66,8 +66,10 @@ UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
 
 ## Verify
 
-`python3 tools/dev.py check` on Linux (pure macOS tests included). Linux cannot compile the
-AppKit code: push and read the `macOS · tests + universal Hoppy.app` job's annotations (CI
+`python3 tools/dev.py check` on Linux (pure macOS tests included). Linux can type-check the
+AppKit code (`cargo clippy -p hoppy --all-targets --target x86_64-apple-darwin` with a stand-in
+C compiler; see the Verify section of `.claude/skills/hoppy-windows/SKILL.md`) but not link or
+run it: push and read the `macOS · tests + universal Hoppy.app` job's annotations (CI
 logs are not readable; failures are re-emitted by `tools/ci-annotate.sh`). The smoke test
 runs in a debug build so objc2 verifies message signatures. A person on a real Mac runs the
 manual test plan in `docs/platforms/macos-ios.md` (Intel 2015 on macOS 12 + Apple silicon).

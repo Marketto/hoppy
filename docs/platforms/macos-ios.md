@@ -42,7 +42,7 @@ in Applications.
 
 | Piece | Where | Notes |
 | --- | --- | --- |
-| Shared tray/send logic, IT/EN strings | `crates/hoppy-cli/src/gui.rs` | Same as Windows/Linux. `NATIVE_POPUPS = true`: the menu is built at each click. Extra menu entry **Open at login** (`platform::login_item`). |
+| Shared tray/send logic, IT/EN strings | `crates/hoppy-cli/src/gui/` (strings: `gui/strings.rs`) | Same as Windows/Linux. `NATIVE_POPUPS = true`: the menu is built at each click. Extra menu entry **Open at login** (`platform::login_item`). |
 | AppKit backend (`platform::ui`) | `crates/hoppy-cli/src/macos/ui.rs` | objc2 bindings, no Swift/Xcode project. Main thread runs the event loop (`Tray::next_event` pumps `NSApplication` events); workers wake it with an application-defined `NSEvent` posted from the main dispatch queue; dialogs from workers run on the main thread through `dispatch2::run_on_main`. |
 | Pure helpers (tested on Linux) | `crates/hoppy-cli/src/macos/mod.rs` | Bundle path, App-Translocation check, LaunchAgent plist, osascript argv, language, status title; a test keeps `apps/macos/Info.plist` in sync with the code. |
 | Login item | `crates/hoppy-cli/src/macos/login.rs` | macOS 13+: `SMAppService.mainApp` (Login Items lists Hoppy); if the system refuses it, or on macOS 12: `~/Library/LaunchAgents/app.hoppy.desktop.login.plist` (`open -a Hoppy.app`, carries a marker, never touches a file without it). |
@@ -98,7 +98,7 @@ in Applications.
 - **Single instance**: an exclusive lock on `tray.lock` next to `device.json`. A second
   launch asks the running one to show itself through Launch Services (`open -b
   app.hoppy.desktop` → `applicationShouldHandleReopen:` → "Hoppy is already running").
-- **Updates** (`crates/hoppy-cli/src/unix/selfupdate.rs`): the tray checks 30 s after the tray starts, then every 3 hours of wall-clock time (sleep included), a minute after waking from sleep (seen as a jump of the wall clock between the checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated calls per hour per IP);
+- **Updates** (`crates/hoppy-cli/src/unix/selfupdate.rs`): the tray checks on the shared cadence of [docs/release.md](../release.md#when-the-desktop-trays-check-for-updates);
   a release found while the menu is open shows at the next click. *Informazioni… →
   Controlla aggiornamenti* (release builds) checks at once and always answers
   with a notification. A release counts only once

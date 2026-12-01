@@ -276,13 +276,19 @@ class SendActivity : ThemedActivity() {
             b.status.isVisible = true
             return
         }
-        LinkUi.askOptions(this, peer, verified = adapter.trusted[peer.device.id] == true) { dir, ai -> openLink(peer, dir, ai) }
+        LinkUi.askOptions(this, peer, verified = adapter.trusted[peer.device.id] == true) { dir, ai, msg -> openLink(peer, dir, ai, msg) }
     }
 
-    private fun openLink(peer: Peer, dir: LinkDir, ai: LinkAi) {
+    private fun openLink(peer: Peer, dir: LinkDir, ai: LinkAi, msg: LinkDir) {
         if (sending || gated) return
+        // A peer without protocol §8.6 (links:1) takes one direction for files and messages.
+        if (runCatching { TransferClient.openField(peer, LinkRules.newId(), dir, ai, msg) }.isFailure) {
+            b.status.text = getString(R.string.link_split_unsupported, SafeText.label(peer.device.name))
+            b.status.isVisible = true
+            return
+        }
         startSession(peer, Kind.LINK, getString(R.string.link_asking, SafeText.label(peer.device.name))) { local, node, listener ->
-            TransferClient.openLink(peer, local, dir, ai, node, listener)
+            TransferClient.openLink(peer, local, dir, ai, node, listener, msg)
         }
     }
 

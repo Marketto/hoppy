@@ -1,6 +1,6 @@
 //! The panel icon: a StatusNotifierItem (KDE/freedesktop spec, `ksni`), shown by KDE,
 //! Ubuntu's AppIndicator GNOME extension, Cinnamon, XFCE (with the plugin)… The menu is
-//! persistent (the host draws it): `gui.rs` keeps it current with `Tray::set_menu`, and a
+//! persistent (the host draws it): `gui/tray.rs` keeps it current with `Tray::set_menu`, and a
 //! pick arrives as `TrayEvent::Menu(id)`. When the host appears later (GNOME loads its
 //! extension after autostart apps) ksni registers then; without a host the icon simply
 //! does not show and Hoppy keeps receiving.

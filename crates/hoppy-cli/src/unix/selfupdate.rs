@@ -1,7 +1,7 @@
 //! Installs an update on macOS and Linux after `update::download_asset_fresh` fetched it
 //! and checked its SHA-256 against the same release's `SHA256SUMS.txt`; the tray then exits
 //! and a small helper starts the new version once this process is gone ([`relaunch_args`]).
-//! Windows runs the Inno Setup installer instead (`gui.rs`).
+//! Windows runs the Inno Setup installer instead (`gui/update_ui.rs`).
 //!
 //! - **macOS** ([`install_mac`]): only for `/Applications/Hoppy.app` or
 //!   `~/Applications/Hoppy.app` in a folder this user can write ([`mac_target`]); else the

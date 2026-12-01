@@ -69,6 +69,15 @@ security of the repository and its CI. Consequences:
   losing them means no installed app can ever update again (users would have to uninstall).
   Keep an offline backup outside GitHub.
 
+### When the desktop trays check for updates
+
+The desktop trays (Windows, Linux, Mac; `crates/hoppy-cli/src/update.rs`, `Cadence` /
+`check_due`) check 30 s after the tray starts, then every 3 hours of wall-clock time (sleep
+included), a minute after waking from sleep (seen as a jump of the wall clock between the
+checker's one-minute ticks) and whenever the tray menu opens; wake-ups and menu opens check at
+most once every 10 minutes (any check counts, failed ones too: GitHub allows 60 unauthenticated
+calls per hour per IP).
+
 ## Cutting a release
 
 ```

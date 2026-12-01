@@ -45,7 +45,7 @@ class LinksTest {
         val text = lv()["announce_json"] as String
         val msg = DiscoveryMessage.decode(text.toByteArray())
         assertNotNull(msg)
-        assertEquals(1, msg.links)
+        assertTrue((msg.links ?: 0) >= LinkRules.LINKS_MIN)
         assertEquals(1, msg.crypto)
         assertEquals(text, String(msg.encode()))
     }
@@ -57,9 +57,11 @@ class LinksTest {
         val out = ByteArrayOutputStream()
         Protocol.writeCallbackHello(out, m["id"] as String, m["token"] as String, crypto = true, links = true)
         val bytes = out.toByteArray()
-        assertEquals(text, String(bytes, 9, bytes.size - 9, Charsets.UTF_8))
+        // This node advertises links:2 (§8.5); vectors generated before channels still say 1.
+        val want = text.replace(""""links":${m["links"]}""", """"links":${LinkRules.LINKS_VERSION}""")
+        assertEquals(want, String(bytes, 9, bytes.size - 9, Charsets.UTF_8))
         val hello = Protocol.readCallbackHello(ByteArrayInputStream(bytes))
-        assertEquals(1, hello.links)
+        assertEquals(LinkRules.LINKS_VERSION, hello.links)
         assertEquals(1, hello.crypto)
     }
 
@@ -76,6 +78,35 @@ class LinksTest {
             assertEquals(text, Json.encode(offer.toMap()), text)
             // Never valid in a plaintext (v0) session.
             if (offer.link != null || offer.message != null) assertEquals("invalid_offer", LinkRules.checkJson(m, encrypted = false), text)
+        }
+    }
+
+    /** Spec §8.5: `channel_valid_offers` parse, check and re-serialize byte-exact. */
+    @Test
+    fun channelValidOffersVector() {
+        val list = lv()["channel_valid_offers"] as? List<Any?>
+        assumeTrue("docs/test-vectors.json has no `links.channel_valid_offers` yet", list != null)
+        assertTrue(list!!.isNotEmpty())
+        for (item in list) {
+            val text = item as? String ?: Json.encode(item)
+            val m = Json.decodeObject(text)
+            assertNull(LinkRules.checkJson(m), text)
+            val offer = Offer.from(m)
+            assertEquals(text, Json.encode(offer.toMap()), text)
+            if (m["channel"] != null) assertEquals(m["channel"], offer.channel, text)
+        }
+    }
+
+    @Test
+    fun channelInvalidOffersVector() {
+        val list = lv()["channel_invalid_offers"] as? List<Map<String, Any?>>
+        assumeTrue("docs/test-vectors.json has no `links.channel_invalid_offers` yet", list != null)
+        assertTrue(list!!.isNotEmpty())
+        for (case in list) {
+            val raw = case["json"]
+            val text = raw as? String ?: Json.encode(raw)
+            val m = Json.decodeObject(text)
+            assertEquals(case["reason"] as? String ?: "invalid_offer", LinkRules.checkJson(m), text)
         }
     }
 
@@ -125,7 +156,7 @@ class LinksTest {
         val msg = DiscoveryMessage.decode(text.toByteArray())
         assertNotNull(msg)
         assertEquals(DiscoveryMessage.CALLBACK, msg.type)
-        assertEquals(1, msg.links)
+        assertEquals(LinkRules.LINKS_VERSION, msg.links)
         assertEquals(1, msg.crypto)
         assertEquals(text, String(msg.encode()))
     }
@@ -141,9 +172,12 @@ class LinksTest {
             val table = (case["link_table"] as List<Map<String, Any?>>?)?.let { entries ->
                 Links().also { t ->
                     for (e in entries) {
+                        // `dir` (files) and the optional `msg` (§8.6, absent = `dir`), this receiver's view.
+                        val files = LinkDir.fromWire((e["files"] ?: e["dir"]) as String)!!
+                        val msg = (e["msg"] as String?)?.let { LinkDir.fromWire(it)!! } ?: files
                         val link = Link(
                             e["id"] as String, e["peer_id"] as String, "P", Crypto.fingerprint(hex(e["peer_key"] as String)),
-                            LinkDir.fromWire(e["dir"] as String)!!, LinkAi.fromWire(e["ai"] as String)!!, false, HandshakeGuard.nowMs(),
+                            files, LinkAi.fromWire(e["ai"] as String)!!, false, HandshakeGuard.nowMs(), msg,
                         )
                         assertTrue(t.add(link), name)
                     }
@@ -212,7 +246,7 @@ class LinksTest {
             }
             else -> error("bad dir_views")
         }
-        assertEquals(3, pairs.size)
+        assertTrue(pairs.size >= 3)
         for ((opener, view) in pairs) assertEquals(viewOf(view), LinkDir.fromWire(opener)!!.flipped(), "$opener → $view")
     }
 
@@ -280,7 +314,45 @@ class LinksTest {
         }
         val out = ByteArrayOutputStream()
         Protocol.writeCallbackHello(out, "id", "00112233445566778899aabbccddeeff", crypto = true, links = true)
-        assertEquals(1, Protocol.readCallbackHello(ByteArrayInputStream(out.toByteArray())).links)
+        assertEquals(2, Protocol.readCallbackHello(ByteArrayInputStream(out.toByteArray())).links)
+        // A links:1 peer (no channels) still takes links, messages and channels (spec §8.5).
+        assertTrue(LinkRules.supported(peerAt(1, links = 1)))
+        assertFalse(LinkRules.supported(peerAt(1, links = 0)))
+    }
+
+    @Test
+    fun channelFieldShapeAndOrder() {
+        val s = """"sender":{"id":"a","name":"A","platform":"linux"}"""
+        val f = """"files":[{"name":"x.txt","size":1}]"""
+        val id = LinkRules.newId()
+        fun reason(json: String) = LinkRules.checkJson(Json.decodeObject(json))
+        val msg = Offer(DeviceInfo("a", "A", "linux"), emptyList(), LinkField(LinkOp.USE, id), Message(Message.PROMPT, "hi"), "hoppy-website")
+        assertEquals(
+            """{$s,"files":[],"link":{"op":"use","id":"$id"},"channel":"hoppy-website","message":{"kind":"prompt","text":"hi"}}""",
+            Json.encode(msg.toMap()),
+        )
+        assertEquals(msg, Offer.from(Json.decodeObject(Json.encode(msg.toMap()))))
+        for (ok in listOf(
+            """{$s,"files":[],"channel":"a","message":{"kind":"text","text":"hi"}}""",
+            """{$s,$f,"channel":"A.b_c-9"}""",
+            """{$s,$f,"link":{"op":"use","id":"$id"},"channel":"${"x".repeat(64)}"}""",
+            """{$s,$f,"channel":null}""",
+        )) assertNull(reason(ok), ok)
+        assertNull(Offer.from(Json.decodeObject("""{$s,$f,"channel":null}""")).channel, "null = absent")
+        for (bad in listOf(
+            """{$s,$f,"channel":""}""",
+            """{$s,$f,"channel":"${"x".repeat(65)}"}""",
+            """{$s,$f,"channel":"a b"}""",
+            """{$s,$f,"channel":"a/b"}""",
+            """{$s,$f,"channel":"è"}""",
+            """{$s,$f,"channel":1}""",
+            """{$s,$f,"channel":["a"]}""",
+            """{$s,"files":[],"channel":"a"}""",
+            """{$s,"files":[],"link":{"op":"open","id":"$id","dir":"both","ai":"ask"},"channel":"a"}""",
+            """{$s,"files":[],"link":{"op":"close","id":"$id"},"channel":"a"}""",
+        )) assertEquals("invalid_offer", reason(bad), bad)
+        // Never in a plaintext (v0) session.
+        assertEquals("invalid_offer", LinkRules.checkJson(Json.decodeObject("""{$s,$f,"channel":"a"}"""), encrypted = false))
     }
 
     // ------------------------------------------------------------------ table and inbox
@@ -355,6 +427,37 @@ class LinksTest {
         assertEquals((LinkRules.INBOX_MAX_BYTES / LinkRules.MAX_TEXT_BYTES).toInt(), inbox.messages().size)
     }
 
+    @Test
+    fun inboxTakeIsPerChannelAndConsumes() {
+        val inbox = Inbox()
+        val dev = DeviceInfo("p", "P", "linux")
+        var changes = 0
+        inbox.addListener { changes++ }
+        inbox.add(dev, Message(Message.TEXT, "default 1"), null)
+        inbox.add(dev, Message(Message.PROMPT, "web 1"), "id", "web")
+        inbox.add(dev, Message(Message.TEXT, "app 1"), null, "app")
+        inbox.addFiles("p", "P", listOf("a.txt", "b.png"), "id", "web")
+        inbox.add(dev, Message(Message.TEXT, "default 2"), null, null)
+        assertEquals(5, inbox.messages().size, "the app's list sees everything")
+        val before = inbox.totalBytes()
+
+        val web = inbox.take("web")
+        assertEquals(listOf("web 1", "a.txt\nb.png"), web.map { it.text })
+        assertEquals(listOf(Message.PROMPT, InboxMessage.FILES), web.map { it.kind })
+        assertEquals(listOf("a.txt", "b.png"), web[1].files)
+        assertTrue(web[1].isFiles)
+        assertTrue(inbox.take("web").isEmpty(), "a message read from a channel is not given again")
+        assertEquals(before - web.sumOf { it.bytes.toLong() }, inbox.totalBytes())
+
+        assertEquals(listOf("default 1", "default 2"), inbox.take().map { it.text })
+        assertEquals(listOf("app 1"), inbox.messages().map { it.text })
+        assertEquals("app", inbox.messages().single().channel)
+        assertTrue(inbox.take("").isEmpty())
+        assertEquals(listOf("app 1"), inbox.take("app").map { it.text })
+        assertEquals(0L, inbox.totalBytes())
+        assertEquals(5 + 3, changes, "one change per add and per non-empty take")
+    }
+
     // ------------------------------------------------------------------ sessions over TCP
 
     private val me = DeviceInfo("tx-id", "Phone", "android")
@@ -368,14 +471,16 @@ class LinksTest {
         val asked = java.util.concurrent.CopyOnWriteArrayList<String>()
         val messages = java.util.concurrent.CopyOnWriteArrayList<InboxMessage>()
         @Volatile var linkDir: LinkDir? = null
+        @Volatile var linkMsg: LinkDir? = null
         @Volatile var finished = 0
         override fun decide(offer: Offer, from: InetAddress, session: SessionInfo): Boolean {
             asked += "files"
             return acceptFiles
         }
-        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, ai: LinkAi): Boolean {
+        override fun decideLink(offer: Offer, from: InetAddress, session: SessionInfo, dir: LinkDir, msg: LinkDir, ai: LinkAi): Boolean {
             asked += "link"
             linkDir = dir
+            linkMsg = msg
             return acceptLinks
         }
         override fun decideMessage(offer: Offer, from: InetAddress, session: SessionInfo, message: Message, link: Link?): Boolean {
@@ -406,6 +511,50 @@ class LinksTest {
         return FileSource(f)
     }
 
+    /** Spec §8.5 end to end: messages and files filed per channel; channels never mix. */
+    @Test
+    fun channelsOverSessions() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec(acceptFiles = true)
+        val dir = Files.createTempDirectory("dst").toFile()
+        val peer = peerAt(server(rx, rec, dir))
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.AUTO, null))
+        val link = tx.links!!.forPeer(rxDev.id)!!
+
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "to a"), null, link = link, channel = "a"))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "to b"), null, link = link, channel = "b"))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "plain"), null))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file("x")), null, link = link, channel = "b"))
+        // A files offer without a channel adds no inbox entry.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file("y")), null, link = link))
+        // With a channel but without a link: asked like plain files, then filed under the channel.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file("z")), null, channel = "a"))
+
+        val inbox = rx.links!!.inbox
+        // Files entries are filed after the Result frame (spec §8.5): the sender may return first.
+        val until = System.currentTimeMillis() + 5_000
+        while (inbox.messages().size < 5 && System.currentTimeMillis() < until) Thread.sleep(10)
+        assertEquals(5, inbox.messages().size)
+        val b = inbox.take("b")
+        assertEquals(listOf("to b", InboxMessage.FILES), b.map { if (it.isFiles) it.kind else it.text })
+        assertEquals(listOf("a.txt"), b[1].files, "the published name")
+        assertEquals(link.id, b[1].linkId)
+        val a = inbox.take("a")
+        assertEquals(listOf("to a", InboxMessage.FILES), a.map { if (it.isFiles) it.kind else it.text })
+        assertEquals(listOf("a (2).txt"), a[1].files, "the published name, not the offered one")
+        assertEquals("z", File(dir, "a (2).txt").readText())
+        assertNull(a[1].linkId)
+        assertEquals(listOf("plain"), inbox.take().map { it.text })
+        assertTrue(inbox.messages().isEmpty())
+
+        assertFailsWith<IllegalArgumentException> {
+            TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "x"), null, link = link, channel = "bad channel")
+        }
+        // A channel needs a peer that takes links.
+        assertFailsWith<LinksUnsupportedException> { TransferClient.sendToPeer(peerAt(peer.port, links = null), tx, listOf(file()), null, channel = "a") }
+    }
+
     @Test
     fun openUseMessageClose() {
         val tx = Local.ephemeral(me, Links())
@@ -422,8 +571,10 @@ class LinksTest {
         val mine = tx.links!!.forPeer(rxDev.id)!!
         val theirs = rx.links!!.forPeer(me.id)!!
         assertEquals(mine.id, theirs.id)
-        assertEquals(LinkDir.SEND, mine.dir)
-        assertEquals(LinkDir.RECV, theirs.dir)
+        assertEquals(LinkDir.SEND, mine.filesDir)
+        assertEquals(LinkDir.RECV, theirs.filesDir)
+        assertEquals(LinkDir.SEND, mine.msgDir, "absent msg = dir")
+        assertEquals(LinkDir.RECV, theirs.msgDir)
         assertTrue(mine.openedHere)
         assertFalse(theirs.openedHere)
         assertEquals(rx.fingerprint, mine.peerFingerprint)
@@ -552,6 +703,104 @@ class LinksTest {
         TransferClient.closeLink(peer, other, link, null)
         assertNotNull(rx.links!!.forPeer(me.id))
         assertTrue(rec.asked == listOf("link"))
+    }
+
+    /** Spec §8.6 end to end: files only opener → peer, messages both ways; then messages only. */
+    @Test
+    fun separateDirectionsOverSessions() {
+        val tx = Local.ephemeral(me, Links())
+        val rx = Local.ephemeral(rxDev, Links())
+        val rec = Rec()
+        val peer = peerAt(server(rx, rec), links = 2)
+        // Receiver's own sends are refused by the opener's side: open the other way round too.
+        val back = Rec()
+        val txPort = server(tx, back)
+        val toTx = Peer(DeviceInfo(me.id, me.name, me.platform), InetAddress.getLoopbackAddress(), txPort, 1, 2)
+
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.SEND, LinkAi.AUTO, null, msg = LinkDir.BOTH))
+        assertEquals(LinkDir.RECV, rec.linkDir)
+        assertEquals(LinkDir.BOTH, rec.linkMsg)
+        val mine = tx.links!!.forPeer(rxDev.id)!!
+        val theirs = rx.links!!.forPeer(me.id)!!
+        assertEquals(LinkDir.SEND to LinkDir.BOTH, mine.filesDir to mine.msgDir)
+        assertEquals(LinkDir.RECV to LinkDir.BOTH, theirs.filesDir to theirs.msgDir)
+        assertEquals(mine, tx.links!!.outgoing(rxDev.id))
+        assertEquals(mine, tx.links!!.outgoingMessages(rxDev.id))
+        assertNull(rx.links!!.outgoing(me.id), "the receiver may not send files")
+        assertEquals(theirs, rx.links!!.outgoingMessages(me.id))
+
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = mine))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.PROMPT, "hi"), null, link = mine))
+        // The other way: messages pass, files are outside the files direction.
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(toTx, rx, Message(Message.PROMPT, "back"), null, link = theirs))
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendToPeer(toTx, rx, listOf(file()), null, link = theirs))
+        assertEquals(listOf("back"), tx.links!!.inbox.messages().map { it.text })
+
+        // Messages only (dir none): files on it are refused.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.AUTO, null, msg = LinkDir.SEND))
+        val msgOnly = tx.links!!.forPeer(rxDev.id)!!
+        assertEquals(LinkDir.NONE to LinkDir.SEND, msgOnly.filesDir to msgOnly.msgDir)
+        assertEquals(LinkDir.NONE to LinkDir.RECV, rec.linkDir to rec.linkMsg)
+        assertNull(tx.links!!.outgoing(rxDev.id))
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = msgOnly))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "only"), null, link = msgOnly))
+
+        // Files only (msg none): messages are refused.
+        assertEquals(SendOutcome.Delivered, TransferClient.openLink(peer, tx, LinkDir.BOTH, LinkAi.ASK, null, msg = LinkDir.NONE))
+        val filesOnly = tx.links!!.forPeer(rxDev.id)!!
+        assertEquals(SendOutcome.Declined("link_direction"), TransferClient.sendMessage(peer, tx, Message(Message.TEXT, "no"), null, link = filesOnly))
+        assertEquals(SendOutcome.Delivered, TransferClient.sendToPeer(peer, tx, listOf(file()), null, link = filesOnly))
+
+        // A link allowing nothing is never sent.
+        assertFailsWith<IllegalArgumentException> { TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.ASK, null, msg = LinkDir.NONE) }
+        assertFailsWith<IllegalArgumentException> { TransferClient.openLink(peer, tx, LinkDir.NONE, LinkAi.OFF, null, msg = LinkDir.BOTH) }
+    }
+
+    /** Spec §8.6: toward a `links:1` peer only one `dir` goes on the wire. */
+    @Test
+    fun openFieldForOlderPeers() {
+        val id = LinkRules.newId()
+        val v1 = peerAt(1, links = 1)
+        val v2 = peerAt(1, links = 2)
+        fun wire(p: Peer, dir: LinkDir, ai: LinkAi, msg: LinkDir?) = Json.encode(TransferClient.openField(p, id, dir, ai, msg).toMap())
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, null))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.SEND))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask"}""", wire(v2, LinkDir.SEND, LinkAi.ASK, LinkDir.SEND), "msg = dir is omitted")
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"ask","msg":"both"}""", wire(v2, LinkDir.SEND, LinkAi.ASK, LinkDir.BOTH))
+        assertEquals("""{"op":"open","id":"$id","dir":"none","ai":"auto","msg":"recv"}""", wire(v2, LinkDir.NONE, LinkAi.AUTO, LinkDir.RECV))
+        // ai off: no messages either way, so a links:1 peer gets the files direction alone.
+        assertEquals("""{"op":"open","id":"$id","dir":"both","ai":"off"}""", wire(v1, LinkDir.BOTH, LinkAi.OFF, LinkDir.NONE))
+        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.BOTH) }
+        // Messages none with ai on: still "messages off", so ai off with the files direction (as Rust).
+        assertEquals("""{"op":"open","id":"$id","dir":"both","ai":"off"}""", wire(v1, LinkDir.BOTH, LinkAi.AUTO, LinkDir.NONE))
+        assertEquals("""{"op":"open","id":"$id","dir":"send","ai":"off"}""", wire(v1, LinkDir.SEND, LinkAi.ASK, LinkDir.NONE))
+        assertFailsWith<IllegalArgumentException> { wire(v1, LinkDir.NONE, LinkAi.OFF, LinkDir.NONE) }
+        assertFailsWith<LinksUnsupportedException> { wire(v1, LinkDir.NONE, LinkAi.ASK, LinkDir.BOTH) }
+        assertFailsWith<IllegalArgumentException> { wire(v2, LinkDir.NONE, LinkAi.ASK, null) }
+    }
+
+    /** Spec §8.6 shape rules, independent of the vectors. */
+    @Test
+    fun separateDirectionsValidity() {
+        val s = """"sender":{"id":"a","name":"A","platform":"linux"},"files":[]"""
+        val id = "00112233445566778899aabbccddeeff"
+        fun check(link: String) = LinkRules.checkJson(Json.decodeObject("""{$s,"link":{$link}}"""))
+        assertNull(check(""""op":"open","id":"$id","dir":"none","ai":"ask","msg":"both""""))
+        assertNull(check(""""op":"open","id":"$id","dir":"send","ai":"off","msg":"none""""))
+        assertNull(check(""""op":"open","id":"$id","dir":"both","ai":"ask","msg":"none""""), "msg none with ai on: valid")
+        assertNull(check(""""op":"open","id":"$id","dir":"both","ai":"ask","msg":null"""), "null = absent")
+        for (bad in listOf(
+            """"op":"open","id":"$id","dir":"none","ai":"ask"""",
+            """"op":"open","id":"$id","dir":"none","ai":"ask","msg":"none"""",
+            """"op":"open","id":"$id","dir":"none","ai":"off","msg":"both"""",
+            """"op":"open","id":"$id","dir":"both","ai":"ask","msg":"sideways"""",
+            """"op":"open","id":"$id","dir":"both","ai":"ask","msg":1""",
+            """"op":"close","id":"$id","msg":"both"""",
+        )) assertEquals("invalid_offer", check(bad), bad)
+        val use = Json.decodeObject("""{$s,"link":{"op":"use","id":"$id","msg":"send"},"message":{"kind":"text","text":"x"}}""")
+        assertEquals("invalid_offer", LinkRules.checkJson(use))
+        assertEquals(LinkDir.NONE, LinkDir.NONE.flipped())
+        assertFalse(LinkDir.NONE.allowsIn || LinkDir.NONE.allowsOut)
     }
 
     @Test
