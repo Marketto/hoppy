@@ -259,6 +259,11 @@ h2 { font-family: "Mochiy Pop One", sans-serif; font-weight: 400; font-size: 26p
   border-radius: 22px; background: var(--accent); color: var(--btn-text); text-decoration: none; font-weight: 900;
 }
 .card-btn:hover { color: var(--btn-text); filter: brightness(1.05); }
+.card-btns { display: flex; flex-direction: column; gap: 8px; }
+/* Second package of the same platform (Linux arm64 vs amd64): outlined, same size. */
+.card-btn.is-alt { background: transparent; color: var(--text); box-shadow: inset 0 0 0 3px var(--accent); }
+.card-btn.is-alt:hover { color: var(--text); }
+.card-works { margin: 0; font-size: 13px; line-height: 1.45; color: var(--muted); }
 .card-more { font-size: 13.5px; color: var(--muted); }
 .card-more summary { padding: 12px 0; cursor: pointer; font-weight: 700; color: var(--text); }
 .card-more p { margin: 0 0 4px; line-height: 1.45; }

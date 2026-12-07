@@ -33,7 +33,7 @@ _spec.loader.exec_module(hoppy_site)
 
 FAKE_RELEASE = {"tag_name": "v0.1.0", "published_at": "2026-10-14T18:00:00Z",
                 "assets": [{"name": n} for n in ("Hoppy-Setup-x64.exe", "Hoppy-android.apk",
-                                                  "Hoppy-macos-universal.dmg", "Hoppy-linux-amd64.deb",
+                                                  "Hoppy-macos-universal.dmg", "Hoppy-linux-amd64.deb", "Hoppy-linux-arm64.deb",
                                                   "Hoppy-ios-unsigned.ipa")]}
 VIEWS = [
     ("desktop-light", {"width": 1280, "height": 900}, "light", False),

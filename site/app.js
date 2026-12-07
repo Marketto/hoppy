@@ -9,7 +9,9 @@
     { id: "windows", asset: "Hoppy-Setup-x64.exe", icon: "laptop" },
     { id: "android", asset: "Hoppy-android.apk", icon: "phone" },
     { id: "macos", asset: "Hoppy-macos-universal.dmg", icon: "laptop" },
-    { id: "linux", asset: "Hoppy-linux-amd64.deb", icon: "desktop" },
+    // One .deb per CPU: `asset` is the default (Intel/AMD), `archs` every published one.
+    { id: "linux", asset: "Hoppy-linux-amd64.deb", icon: "desktop",
+      archs: { amd64: "Hoppy-linux-amd64.deb", arm64: "Hoppy-linux-arm64.deb" } },
     // Unsigned: installed from a PC/Mac with Sideloadly and a free Apple ID (ADR 0009).
     { id: "ios", asset: "Hoppy-ios-unsigned.ipa", icon: "tablet" },
   ];
@@ -46,11 +48,15 @@
         windows: "Windows 10 e 11, 64 bit. Aggiunge «Invia a → Hoppy».",
         android: "Android 10 o successivo, telefoni e tablet.",
         macos: "macOS 12 o successivo: Mac Intel dal 2015 e Mac con chip Apple.",
-        linux: "Ubuntu 22.04 o successivo, 64 bit.",
+        linux: "Ubuntu 22.04 o successivo, 64 bit: PC Intel/AMD (amd64) o ARM (arm64).",
         ios: "iPhone e iPad con iOS/iPadOS 15 o successivo. Si installa dal PC con Sideloadly.",
       },
       apkHint: "Apri il file scaricato e consenti l'installazione da questa fonte se il telefono lo chiede.",
       exeHint: "Se Windows mostra un avviso: «Ulteriori informazioni» → «Esegui comunque».",
+      debHint: "Apri il file scaricato con App Center (o Installa software) e premi Installa.",
+      debArch: "Pacchetto per {arch}.",
+      worksOn: "Funziona su Ubuntu, Kubuntu, Xubuntu, Ubuntu MATE, Lubuntu, Ubuntu Budgie, Linux Mint, elementary OS e Pop!_OS.",
+      archNames: { amd64: "PC Intel/AMD a 64 bit", arm64: "PC ARM a 64 bit" },
       dmgHint: "Trascina Hoppy in Applicazioni. Al primo avvio: Impostazioni di Sistema → Privacy e sicurezza → «Apri comunque».",
       ipaTitle: "Installazione con Sideloadly",
       sideHint: "Aggiornamenti automatici con SideStore (rinnova anche la firma di 7 giorni): aggiungi la sorgente",
@@ -91,11 +97,15 @@
         windows: "Windows 10 and 11, 64-bit. Adds “Send to → Hoppy”.",
         android: "Android 10 or later, phones and tablets.",
         macos: "macOS 12 or later: Intel Macs from 2015 and Apple silicon Macs.",
-        linux: "Ubuntu 22.04 or later, 64-bit.",
+        linux: "Ubuntu 22.04 or later, 64-bit: Intel/AMD (amd64) or ARM (arm64) PCs.",
         ios: "iPhone and iPad with iOS/iPadOS 15 or later. Installed from a computer with Sideloadly.",
       },
       apkHint: "Open the downloaded file and allow installs from this source if your phone asks.",
       exeHint: "If Windows shows a warning: “More info” → “Run anyway”.",
+      debHint: "Open the downloaded file with App Center (or Software Install) and press Install.",
+      debArch: "Package for {arch}.",
+      worksOn: "Works on Ubuntu, Kubuntu, Xubuntu, Ubuntu MATE, Lubuntu, Ubuntu Budgie, Linux Mint, elementary OS and Pop!_OS.",
+      archNames: { amd64: "64-bit Intel/AMD PCs", arm64: "64-bit ARM PCs" },
       dmgHint: "Drag Hoppy to Applications. On first launch: System Settings → Privacy & Security → “Open Anyway”.",
       ipaTitle: "Installing with Sideloadly",
       sideHint: "Automatic updates with SideStore (it also renews the 7-day signature): add the source",
@@ -137,7 +147,23 @@
       else if (p.includes("linux") && os === "unknown") os = "linux";
     }
     const mobile = os === "android" || os === "ios" || !!(ch && ch.mobile) || /Mobi/i.test(ua);
-    return { os, mobile };
+    // CPU from the UA ("X11; Linux aarch64" / "x86_64"); refined by client hints in detectArch().
+    let arch = "";
+    if (/aarch64|arm64|armv8/i.test(ua)) arch = "arm64";
+    else if (/x86_64|x86-64|amd64|Win64|x64/i.test(ua)) arch = "amd64";
+    return { os, mobile, arch };
+  }
+  // Chromium: the high-entropy hint says "arm"/"x86" + bitness; other browsers keep the UA guess.
+  async function detectArch() {
+    const ch = navigator.userAgentData;
+    if (!ch || !ch.getHighEntropyValues) return "";
+    try {
+      const h = await ch.getHighEntropyValues(["architecture", "bitness"]);
+      if (h.bitness && h.bitness !== "64") return "";
+      if (h.architecture === "arm") return "arm64";
+      if (h.architecture === "x86") return "amd64";
+    } catch (e) { /* hints refused */ }
+    return "";
   }
 
   // ---------- language
@@ -272,13 +298,21 @@
   // ---------- render
   const state = { lang: pickLang(), env: detect(), release: undefined };
 
-  function available(p) {
-    if (!p.asset) return false;
+  // Published assets of a platform: [{ arch, asset }] (arch "" when there is one package).
+  function packages(p) {
+    if (!p.asset) return [];
     const r = state.release;
-    if (r && r.none) return false;
-    if (r && r.assets) return r.assets.includes(p.asset);
-    return DEFAULT_AVAILABLE.includes(p.id);
+    if (r && r.none) return [];
+    const all = p.archs ? Object.entries(p.archs).map(([arch, asset]) => ({ arch, asset })) : [{ arch: "", asset: p.asset }];
+    if (r && r.assets) return all.filter((x) => r.assets.includes(x.asset));
+    return DEFAULT_AVAILABLE.includes(p.id) ? all.slice(0, 1) : [];
   }
+  const available = (p) => packages(p).length > 0;
+  // The package for the visitor's CPU when it is published, else the first one.
+  const bestPackage = (p) => {
+    const list = packages(p);
+    return list.find((x) => x.arch && x.arch === state.env.arch) || list[0];
+  };
 
   function render() {
     const t = T[state.lang];
@@ -302,9 +336,11 @@
     btn.classList.remove("is-soon");
     btn.removeAttribute("aria-disabled");
     if (p && available(p)) {
+      const pkg = bestPackage(p);
       label.textContent = fmt(t.download, { name: t.names[p.id] });
-      btn.href = downloadUrl(p.asset);
-      const hint = { android: t.apkHint, windows: t.exeHint, macos: t.dmgHint, ios: t.ipaHint }[p.id] || "";
+      btn.href = downloadUrl(pkg.asset);
+      const debHint = (pkg.arch ? fmt(t.debArch, { arch: t.archNames[pkg.arch] }) + " " : "") + t.debHint;
+      const hint = { android: t.apkHint, windows: t.exeHint, macos: t.dmgHint, ios: t.ipaHint, linux: debHint }[p.id] || "";
       note.textContent = (state.env.os === "chromeos" ? t.chromeos + " " : "") + fmt(t.detected, { name: t.names[p.id], req: t.reqs[p.id] }) + (hint ? " " + hint : "");
     } else if (p) {
       label.textContent = t.soon + " · " + t.names[p.id];
@@ -329,16 +365,28 @@
         (x.id === os ? `<span class="tag"></span>` : "") +
         `<svg class="card-icon" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[x.icon]}</svg>` +
         `<p class="card-name"></p><p class="card-req"></p>` +
+        (x.id === "linux" ? `<p class="card-works"></p>` : "") +
         (ok && x.id === "ios" ? `<details class="card-more"><summary></summary><p></p><p class="card-source"><span></span> <code></code> <a></a></p></details>` : "") +
-        (ok ? `<a class="card-btn"></a>` : `<span class="badge"></span>`);
+        (ok ? `<span class="card-btns"></span>` : `<span class="badge"></span>`);
       if (x.id === os) li.querySelector(".tag").textContent = t.suggested;
       li.querySelector(".card-name").textContent = t.names[x.id];
       li.querySelector(".card-req").textContent = t.reqs[x.id];
+      if (x.id === "linux") li.querySelector(".card-works").textContent = t.worksOn;
       if (ok) {
-        const a = li.querySelector(".card-btn");
-        a.textContent = t.get;
-        a.href = downloadUrl(x.asset);
-        a.setAttribute("aria-label", `${t.get} · ${t.names[x.id]}`);
+        // One button per published package; with several (Linux amd64/arm64) the visitor's
+        // CPU comes first and the others are outlined.
+        const best = bestPackage(x);
+        const list = packages(x);
+        const ordered = [best, ...list.filter((y) => y.asset !== best.asset)];
+        const btns = li.querySelector(".card-btns");
+        for (const pkg of ordered) {
+          const a = document.createElement("a");
+          a.className = "card-btn" + (pkg.asset !== best.asset ? " is-alt" : "");
+          a.textContent = list.length > 1 ? `${t.get} ${pkg.arch}` : t.get;
+          a.href = downloadUrl(pkg.asset);
+          a.setAttribute("aria-label", list.length > 1 ? `${t.get} ${pkg.arch} · ${t.names[x.id]}, ${t.archNames[pkg.arch]}` : `${t.get} · ${t.names[x.id]}`);
+          btns.appendChild(a);
+        }
         const more = li.querySelector(".card-more");
         if (more) {
           more.querySelector("summary").textContent = t.ipaTitle;
@@ -384,4 +432,5 @@
 
   render();
   latestRelease().then((r) => { state.release = r; render(); });
+  detectArch().then((arch) => { if (arch && arch !== state.env.arch) { state.env.arch = arch; render(); } });
 })();

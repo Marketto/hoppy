@@ -47,6 +47,9 @@ jobs:
       - run: python3 tools/site.py build --out _site --base-url "${{ steps.pages.outputs.base_url }}" --repo "${{ github.repository }}" --require-release
         env:
           GH_TOKEN: ${{ github.token }}
+      # screenshots/linux-{send,receive}.png: linked by the .deb's AppStream metainfo
+      # (apps/linux/app.hoppy.Hoppy.metainfo.xml), shown by App Center / GNOME Software / Discover.
+      - run: python3 tools/site.py screenshots --out _site
       - name: Delete previous copies of github-pages
         shell: bash
         env:

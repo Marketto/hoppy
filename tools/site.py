@@ -3,6 +3,7 @@
 
     python3 tools/site.py build --out _site --base-url https://<owner>.github.io/<repo> --repo <owner>/<repo>
     python3 tools/site.py serve            # build to a temp dir and serve on http://localhost:8000
+    python3 tools/site.py screenshots --out _site   # after build: screenshots/*.png (Playwright)
 
 Steps: copy site/, fill __BASE_URL__/__REPO__, generate qr.svg pointing at the base URL,
 convert the bundled app fonts (already subsetted by tools/fonts.py) to WOFF2, copy the
@@ -13,6 +14,11 @@ Deployed by .github/workflows/pages.yml on pushes to main that touch the site, o
 published release and when release.yml asks for it after publishing (so the source always
 lists the newest .ipa). `--require-release` (CI) fails instead of writing a source without
 versions when the GitHub API cannot be reached; GH_TOKEN/GITHUB_TOKEN raise the rate limit.
+
+`screenshots` renders the Ubuntu "How it works" mockups of a built site to
+`screenshots/linux-{send,receive}.png` (English, light). The AppStream metainfo of the .deb
+(`apps/linux/app.hoppy.Hoppy.metainfo.xml`) links them, so App Center / GNOME Software /
+Discover show them: keep these file names. Needs Playwright + Chromium (pages.yml has both).
 """
 from __future__ import annotations
 
@@ -190,6 +196,52 @@ def build(out: Path, base_url: str, repo: str, require_release: bool = False) ->
     print(f"✓ site built in {out} for {base_url}")
 
 
+# AppStream metainfo <screenshot> URLs depend on these names (apps/linux/app.hoppy.Hoppy.metainfo.xml).
+SCREENSHOTS = {"linux-send.png": 0, "linux-receive.png": 1}
+
+
+def screenshots(out: Path, port: int = 8798) -> None:
+    """Render the Ubuntu send/receive flows of the built site in `out` to out/screenshots/."""
+    import threading
+
+    from playwright.sync_api import sync_playwright
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Quiet, directory=str(out)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    linux_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+    fake = {"tag_name": "v1.0.0", "published_at": "2026-01-01T00:00:00Z",
+            "assets": [{"name": "Hoppy-linux-amd64.deb"}]}
+    (out / "screenshots").mkdir(exist_ok=True)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 1100, "height": 900}, device_scale_factor=2,
+                                    color_scheme="light", reduced_motion="reduce", user_agent=linux_ua,
+                                    locale="en-GB")
+            page.route("https://api.github.com/**", lambda r: r.fulfill(
+                status=200, content_type="application/json", body=json.dumps(fake)))
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.click("#tab-linux")
+            # One column per step (the portal's grid has 4) and no floating music button.
+            page.add_style_tag(content="#music { display: none !important; } "
+                               ".shots { grid-template-columns: repeat(var(--n), minmax(0, 1fr)) !important; } "
+                               ".flow { padding: 16px; }")
+            page.wait_for_timeout(400)
+            flows = page.query_selector_all("#howto-panel .flow")
+            if len(flows) < len(SCREENSHOTS):
+                raise SystemExit("✗ screenshots: the Ubuntu flows were not rendered")
+            for name, i in SCREENSHOTS.items():
+                flows[i].screenshot(path=str(out / "screenshots" / name))
+                print(f"✓ screenshots/{name}")
+            browser.close()
+    finally:
+        server.shutdown()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -202,10 +254,15 @@ def main() -> int:
     s = sub.add_parser("serve")
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--repo", default=DEFAULT_REPO)
+    sc = sub.add_parser("screenshots", help="render screenshots/*.png of a built site (Playwright)")
+    sc.add_argument("--out", type=Path, default=ROOT / "_site")
     a = ap.parse_args()
 
     if a.cmd == "build":
         build(a.out, a.base_url, a.repo, a.require_release)
+        return 0
+    if a.cmd == "screenshots":
+        screenshots(a.out)
         return 0
     out = Path(tempfile.mkdtemp(prefix="hoppy-site-"))
     build(out, f"http://localhost:{a.port}", a.repo)
