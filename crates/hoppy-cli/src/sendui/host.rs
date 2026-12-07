@@ -319,6 +319,18 @@ pub fn show_message(msg: &MessagePage) {
     }
 }
 
+/// The home window (`dialog::HomePage`): `on_pick(id)` runs (on this thread) for each
+/// button or theme picked (`dialog::HOME_*`); returns when it closes. `false` = no webview
+/// (nothing was shown: the caller says "already running" instead).
+pub fn show_home(page: &dialog::HomePage, live: &DialogLive, mut on_pick: impl FnMut(u32)) -> bool {
+    let ran = present(&Page::Home(page.clone()), live, |r| {
+        if let Reply::Choice { id } = r {
+            on_pick(id);
+        }
+    });
+    !matches!(ran, Ran::Unavailable { .. })
+}
+
 /// The active links, each with "Unlink": `on_unlink(i)` runs (on this thread) as soon as
 /// row `i` is pressed; the window stays open until "Done" / closed.
 pub fn show_links(links: &[ActiveLink], mut on_unlink: impl FnMut(usize)) {
@@ -529,22 +541,25 @@ pub fn child_main(s: &'static Strings) -> i32 {
     let theme = gui::current_theme();
     let mut flow = DialogFlow::new(page);
     let (width, height) = flow.page().size();
+    let home = matches!(flow.page(), Page::Home(_));
     let options = Options {
         width,
         height,
         take_focus: !flow.page().unrequested(),
         clipboard: flow.page().copies(),
+        on_top: !home,
     };
     let title = flow.title(s);
     let mut init = Init::new(s, theme);
     init.title = title.clone();
     let timeout = flow.page().timeout();
-    let emit = |reply: Reply| {
-        if let Ok(line) = serde_json::to_string(&reply) {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        }
+    // false: the parent is gone (the tray quit while the home window was open).
+    let emit = |reply: Reply| -> bool {
+        let Ok(line) = serde_json::to_string(&reply) else {
+            return true;
+        };
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     };
     let result = window::run_with(&options, &title, theme, &init, |ctl, input| {
         match input {
@@ -566,12 +581,21 @@ pub fn child_main(s: &'static Strings) -> i32 {
             Input::Action(action) => {
                 for step in flow.action(action, s) {
                     match step {
-                        Step::Emit(reply) => emit(reply),
+                        Step::Emit(reply) => {
+                            if !emit(reply) {
+                                ctl.exit();
+                            }
+                        }
                         Step::Finish(reply) => {
                             if let Some(reply) = reply {
                                 emit(reply);
                             }
                             ctl.exit();
+                        }
+                        Step::Retheme(theme) => {
+                            let mut again = Init::new(s, theme);
+                            again.title.clone_from(&title);
+                            ctl.reinit(&again);
                         }
                     }
                 }

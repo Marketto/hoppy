@@ -7,9 +7,13 @@
 //! - Balloons, the accept question and send progress: freedesktop notifications
 //!   (`notify.rs`, zbus, pure Rust, no libdbus).
 //! - Device list, file picker, error boxes and the fallback accept question: `zenity`
-//!   (GNOME, preinstalled on Ubuntu) or `kdialog` (KDE) (`dialog.rs`).
-//! - Right-click "Send with Hoppy" (Nautilus/Nemo/Dolphin), launcher and autostart:
-//!   per-user files written by `integration.rs`.
+//!   (GNOME, preinstalled on Ubuntu) or `kdialog` (KDE); `qarma`/`yad` for lists and pickers
+//!   only (`dialog.rs`).
+//! - Right-click "Send with Hoppy" (Nautilus, Nemo, Dolphin, Thunar, Caja, PCManFM-Qt…),
+//!   launcher and autostart: per-user files written by `integration.rs`; the .deb adds the
+//!   Nautilus extension (`apps/linux/hoppy-nautilus.py`) and the elementary Files contract.
+//! - Dark mode / high contrast: XDG Settings portal, gsettings, kdeglobals, xfconf
+//!   (`look.rs`).
 //! - Done jingle: `pw-play`/`paplay`/`aplay` (`sound.rs`); update check: `curl`/`wget`
 //!   (`http.rs`).
 //!
@@ -17,6 +21,7 @@
 
 pub mod dialog;
 pub mod integration;
+pub mod look;
 pub mod notify;
 mod sni;
 pub mod sound;
@@ -54,29 +59,32 @@ pub fn first_run_integration() -> Result<crate::config::Identity> {
     integration::first_run()
 }
 
-/// Dark mode and high contrast for the theme suggestion (`theme::suggest`), from the GNOME
-/// settings (also used by Ubuntu, Cinnamon, MATE, Budgie); unknown = light, normal contrast.
-/// Runs `gsettings`: call it from a worker or before an event loop.
+/// Dark mode and high contrast for the theme suggestion (`theme::suggest`): the XDG
+/// Settings portal, else GNOME settings, else KDE's kdeglobals / XFCE's xfconf (`look.rs`).
+/// Blocking: call it from a worker or before an event loop.
 pub fn system_look() -> crate::theme::SystemLook {
-    use crate::theme;
-    let get = |schema: &str, key: &str| -> String {
-        std::process::Command::new("gsettings")
-            .args(["get", schema, key])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default()
-    };
-    let gtk = get("org.gnome.desktop.interface", "gtk-theme");
-    let scheme = get("org.gnome.desktop.interface", "color-scheme");
-    let a11y = get("org.gnome.desktop.a11y.interface", "high-contrast");
-    theme::SystemLook {
-        // GNOME 42+ "Style: Dark", or a dark GTK theme (older GNOME, Cinnamon, MATE).
-        dark: theme::gsettings_color_scheme_dark(&scheme).unwrap_or(false)
-            || theme::gtk_theme_dark(&gtk),
-        high_contrast: theme::gsettings_high_contrast(&a11y, &gtk),
+    look::system_look()
+}
+
+/// No panel icon can show (`Some`: which hint fits this desktop): no StatusNotifierItem
+/// host is registered (vanilla GNOME without the AppIndicator extension, some COSMIC or
+/// Pantheon setups, a panel without a tray applet). Blocking D-Bus call: workers only.
+pub fn panel_missing() -> Option<crate::platform::PanelHint> {
+    if sni::host_present() {
+        return None;
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    Some(panel_hint(&desktop))
+}
+
+/// The hint for a desktop (`XDG_CURRENT_DESKTOP`).
+pub fn panel_hint(desktop: &str) -> crate::platform::PanelHint {
+    use crate::platform::PanelHint;
+    let is = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
+    if is("GNOME") && !is("Budgie") && !is("Unity") {
+        PanelHint::Gnome
+    } else {
+        PanelHint::Other
     }
 }
 
@@ -115,6 +123,16 @@ mod tests {
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| v.to_string())
         }
+    }
+
+    #[test]
+    fn panel_hints() {
+        use crate::platform::PanelHint;
+        assert_eq!(panel_hint("ubuntu:GNOME"), PanelHint::Gnome);
+        assert_eq!(panel_hint("GNOME"), PanelHint::Gnome);
+        assert_eq!(panel_hint("Budgie:GNOME"), PanelHint::Other);
+        assert_eq!(panel_hint("COSMIC"), PanelHint::Other);
+        assert_eq!(panel_hint("Pantheon"), PanelHint::Other);
     }
 
     #[test]

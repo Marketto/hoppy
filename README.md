@@ -18,7 +18,7 @@ veloce (Wi-Fi locale, Wi-Fi diretto, Bluetooth, internet), in locale o in remoto
 | --- | --- | --- |
 | **Windows** | tasto destro su uno o più file → *Invia con Hoppy*, file trascinati sull'icona Hoppy del desktop, *Invia a → Hoppy*, o clic sull'icona → *Invia file…* | icona vicino all'orologio, con conferma Sì/No |
 | **Android** | *Condividi → Hoppy* o pulsante *Invia file* | interruttore *Pronto a ricevere*, conferma da notifica |
-| **Ubuntu / Linux** | tasto destro su uno o più file → *Script → Invia con Hoppy* (File/Nautilus), *Invia con Hoppy* (Dolphin, Nemo), *Apri con → Hoppy*, o clic sull'icona → *Invia file…* | icona nella barra in alto, conferma con *Accetta/Rifiuta* nella notifica |
+| **Ubuntu / Linux** | tasto destro su uno o più file → *Invia con Hoppy* (File/Nautilus, Dolphin, Nemo, PCManFM-Qt, File di elementary; Thunar: *Invia a → Hoppy*; Caja: *Script → Invia con Hoppy*), *Apri con → Hoppy*, o apri Hoppy dalle applicazioni → *Invia file…* | icona nella barra in alto, conferma con *Accetta/Rifiuta* nella notifica |
 | **macOS** (12 o successivo, Mac Intel dal 2015 e chip Apple) | Finder: tasto destro sui file → *Servizi → Invia con Hoppy*, file trascinati sull'icona di Hoppy, *Apri con → Hoppy*, o clic sul coniglietto → *Invia file…* | coniglietto nella barra dei menu, conferma *Rifiuta/Accetta* |
 | **iPhone / iPad** (iOS/iPadOS 15 o successivo, installazione con Sideloadly) | *Condividi → Hoppy* da Foto, File e altre app, o pulsante *Invia file* nell'app | con Hoppy aperto e *Pronto a ricevere* attivo, conferma *Rifiuta/Accetta*; i file finiscono in *File → Sul mio iPad → Hoppy* |
 

@@ -21,6 +21,8 @@ pub(super) const ID_CLAUDE: u32 = 14;
 pub(super) const ID_THEME_FIRST: u32 = 20;
 /// Entries of the trusted-devices menu: `ID_TRUSTED_FIRST + index`.
 pub(super) const ID_TRUSTED_FIRST: u32 = 1000;
+/// At login, how long the panel icon host may take to appear before the hint.
+const PANEL_WAIT: Duration = Duration::from_secs(20);
 
 /// What clicking the last balloon does.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,39 @@ pub(super) enum BalloonAction {
     Firewall,
     /// Open Windows network settings (Public → Private).
     Network,
+    /// Open the home window (Linux, no panel icon).
+    Home,
+}
+
+/// The home window (Linux): the one open now, and the buttons pressed in it, waiting for
+/// the UI thread (they run as the tray menu entries they stand for).
+#[derive(Default)]
+pub(super) struct HomeState {
+    /// Closes the window on screen (a new launch replaces it, so it comes to the front).
+    live: Option<(u64, DialogLive)>,
+    next: u64,
+    picks: VecDeque<u32>,
+}
+
+/// A home-window button → the tray menu id it stands for.
+pub(super) fn home_to_menu(id: u32) -> Option<u32> {
+    use crate::sendui::dialog::{
+        HOME_ABOUT, HOME_LINK, HOME_LINKS, HOME_MESSAGES, HOME_OPEN, HOME_QUIT, HOME_SEND,
+        HOME_THEME_FIRST,
+    };
+    Some(match id {
+        HOME_SEND => ID_SEND,
+        HOME_LINK => ID_LINK,
+        HOME_LINKS => ID_LINKS,
+        HOME_MESSAGES => ID_MESSAGES,
+        HOME_OPEN => ID_OPEN,
+        HOME_ABOUT => ID_ABOUT,
+        HOME_QUIT => ID_QUIT,
+        id if id >= HOME_THEME_FIRST && ((id - HOME_THEME_FIRST) as usize) < Theme::ALL.len() => {
+            ID_THEME_FIRST + (id - HOME_THEME_FIRST)
+        }
+        _ => return None,
+    })
 }
 
 /// Settings as last read by a worker. The UI thread only ever reads this copy: device.json
@@ -71,6 +106,7 @@ pub(super) struct Ctx {
     trusted: Arc<Mutex<Option<Vec<TrustedDevice>>>>,
     /// Links and messages (spec §8).
     link: Arc<LinkCtx>,
+    home: Arc<Mutex<HomeState>>,
 }
 
 impl Ctx {
@@ -204,6 +240,88 @@ impl Ctx {
     fn notify(&self, notice: Notice) {
         lock(&self.notices).push_back(notice);
         self.waker.wake();
+    }
+
+    /// The home window (Linux; worker): device name, "Ready to receive", the menu's main
+    /// entries as buttons, the theme, and how to get the panel icon when there is none. A
+    /// window already open is replaced (so it comes to the front). Without the webview: the
+    /// "already running" notification.
+    pub(super) fn show_home(&self) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            let panel = platform::panel_missing();
+            let page = {
+                let p = lock(&ctx.prefs);
+                pages::HomePage {
+                    name: display_name(&p.identity.name),
+                    theme: theme::effective(&p.identity.theme, p.look).id().to_owned(),
+                    links: (ctx.link.links.load(Ordering::SeqCst)
+                        + ctx.link.auto_devices.load(Ordering::SeqCst))
+                        as u32,
+                    messages: ctx.link.messages.load(Ordering::SeqCst) as u32,
+                    unread: ctx.link.unread.load(Ordering::SeqCst) as u32,
+                    panel,
+                }
+            };
+            let live = DialogLive::new();
+            let me = {
+                let mut h = lock(&ctx.home);
+                if let Some((_, old)) = h.live.take() {
+                    old.close();
+                }
+                h.next += 1;
+                h.live = Some((h.next, live.clone()));
+                h.next
+            };
+            diag::log(format!("home: window (panel icon: {})", panel.is_none()));
+            let shown = host::show_home(&page, &live, |id| {
+                lock(&ctx.home).picks.push_back(id);
+                ctx.waker.wake();
+            });
+            {
+                let mut h = lock(&ctx.home);
+                if h.live.as_ref().is_some_and(|(n, _)| *n == me) {
+                    h.live = None;
+                }
+            }
+            if !shown {
+                ctx.notify(Notice {
+                    title: "Hoppy".to_owned(),
+                    text: ctx.s.already_running.to_owned(),
+                    error: false,
+                    action: BalloonAction::Nothing,
+                });
+            }
+        });
+    }
+
+    /// Tray start (Linux): no panel icon host → the one-time notification on how to get one
+    /// (click = the home window). `wait`: give the host time to appear first (GNOME loads
+    /// its extensions after the autostart apps).
+    fn check_panel(&self, wait: Duration) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            thread::sleep(wait);
+            let Some(hint) = platform::panel_missing() else {
+                return;
+            };
+            diag::log(format!("tray: no panel icon host ({hint:?})"));
+            if lock(&ctx.prefs).identity.panel_hint {
+                return;
+            }
+            let t = pages::texts(ctx.s.italian);
+            ctx.notify(Notice {
+                title: t.panel_note_title.to_owned(),
+                text: match hint {
+                    platform::PanelHint::Gnome => t.home_hint_gnome,
+                    platform::PanelHint::Other => t.home_hint_other,
+                }
+                .to_owned(),
+                error: false,
+                action: BalloonAction::Home,
+            });
+            ctx.config_job("panel hint", config::set_panel_hint_shown);
+        });
     }
 
     /// "Trusted devices…": reads the list on a worker (trust.json) and shows it as a themed
@@ -688,7 +806,8 @@ impl TrayMenu {
     }
 }
 
-pub(super) fn tray_mode(s: &'static Strings) -> Result<()> {
+/// `opened_by_user`: started from the app launcher (`hoppyw open`), not at login.
+pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()> {
     let Some(_instance) = ui::single_instance(INSTANCE_MUTEX) else {
         diag::log("tray: already running, asking it to show itself");
         ui::signal_existing(TRAY_WINDOW);
@@ -765,8 +884,21 @@ pub(super) fn tray_mode(s: &'static Strings) -> Result<()> {
         trust: local.trust.clone(),
         trusted: Arc::new(Mutex::new(None)),
         link: Arc::clone(&link),
+        home: Arc::new(Mutex::new(HomeState::default())),
     };
     ctx.refresh_prefs(); // classic-menu state
+    // Linux: opened from the apps → the home window; at login → only a hint when the panel
+    // cannot show the icon.
+    if platform::REOPEN_OPENS_HOME {
+        if opened_by_user {
+            ctx.show_home();
+        }
+        ctx.check_panel(if opened_by_user {
+            Duration::from_secs(3)
+        } else {
+            PANEL_WAIT
+        });
+    }
     if let Some(w) = trust_warning {
         // e.g. a damaged trust.json was set aside: every device looks new again.
         ctx.notify_error(
@@ -968,6 +1100,15 @@ pub(super) fn tray_mode(s: &'static Strings) -> Result<()> {
                     }
                     None => {}
                 }
+                // Home window buttons: the menu entries they stand for.
+                let picks: Vec<u32> = lock(&ctx.home).picks.drain(..).collect();
+                if picks
+                    .into_iter()
+                    .filter_map(home_to_menu)
+                    .any(|id| !on_pick(id, &published, &mut h))
+                {
+                    break;
+                }
                 let upd = update_wake(&tray, s, &updates, mode, &ready_tip);
                 if let Some(action) = upd.balloon {
                     balloon_action = action;
@@ -1011,8 +1152,10 @@ pub(super) fn tray_mode(s: &'static Strings) -> Result<()> {
                 BalloonAction::Portal => open_url(update::PORTAL_URL),
                 BalloonAction::Firewall => start_firewall_fix(&ctx, &fw),
                 BalloonAction::Network => open_url(NETWORK_SETTINGS),
+                BalloonAction::Home => ctx.show_home(),
                 BalloonAction::Nothing => {}
             },
+            TrayEvent::Reopen if platform::REOPEN_OPENS_HOME => ctx.show_home(),
             TrayEvent::Reopen => tray.balloon("Hoppy", s.already_running, false, true),
             _ => {}
         }
@@ -1063,6 +1206,35 @@ pub(super) fn spawn_sender(ctx: &Ctx, files: Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_buttons_are_menu_entries() {
+        use crate::sendui::dialog::{HOME_QUIT, HOME_SEND, HOME_THEME_FIRST};
+        assert_eq!(home_to_menu(HOME_SEND), Some(ID_SEND));
+        assert_eq!(home_to_menu(HOME_QUIT), Some(ID_QUIT));
+        let last = HOME_THEME_FIRST + Theme::ALL.len() as u32 - 1;
+        assert_eq!(
+            home_to_menu(last).and_then(theme_of_id),
+            Theme::ALL.last().copied()
+        );
+        assert_eq!(home_to_menu(last + 1), None);
+        assert_eq!(home_to_menu(7), None);
+    }
+
+    #[test]
+    fn a_separator_after_the_mode_is_dropped() {
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            strip_separator(args(&["send", "--", "--", "-x"])),
+            args(&["send", "--", "-x"])
+        );
+        assert_eq!(strip_separator(args(&["open", "--"])), args(&["open"]));
+        assert_eq!(strip_separator(args(&["send", "a"])), args(&["send", "a"]));
+        assert_eq!(
+            strip_separator(args(&["firewall", "--"])),
+            args(&["firewall", "--"])
+        );
+    }
 
     #[test]
     fn about_dialog_and_menu() {

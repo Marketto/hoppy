@@ -32,6 +32,7 @@ files=$(dpkg -L hoppy)
 for f in /usr/bin/hoppy /usr/bin/hoppyw /usr/lib/hoppy/install-update \
   /usr/share/polkit-1/actions/app.hoppy.update.policy \
   /usr/share/metainfo/app.hoppy.Hoppy.metainfo.xml \
+  /usr/share/nautilus-python/extensions/hoppy.py /usr/share/contractor/hoppy.contract \
   /usr/share/icons/hicolor/scalable/apps/hoppy.svg /usr/share/icons/hicolor/256x256/apps/hoppy.png \
   /usr/share/doc/hoppy/LICENSE; do
   grep -qx "$f" <<<"$files" || err "missing from the package: $f"

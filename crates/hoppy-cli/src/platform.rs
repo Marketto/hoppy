@@ -110,8 +110,37 @@ pub fn system_look() -> crate::theme::SystemLook {
     }
 }
 
+/// Why there is no panel icon, for the hint in the home window and the one-time notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelHint {
+    /// GNOME without the "AppIndicator and KStatusNotifierItem Support" extension.
+    Gnome,
+    /// Another desktop whose panel has no tray / status-notifier applet.
+    Other,
+}
+
+/// `Some` when the tray icon cannot show (Linux without a StatusNotifierItem host); always
+/// `None` on Windows and macOS. Blocking: workers only.
+pub fn panel_missing() -> Option<PanelHint> {
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        crate::linux::panel_missing()
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Launching Hoppy again while it runs opens the home window (Linux: the app grid / dock
+/// launcher is how people "open" an app; GNOME may have no panel icon at all) instead of the
+/// "already running" notification (Windows, macOS: the icon is always there).
+pub const REOPEN_OPENS_HOME: bool = cfg!(all(not(windows), not(target_os = "macos")));
+
 /// Windows: Send To + verb + startup shortcut. Linux: right-click entries (Nautilus, Nemo,
-/// Dolphin), launcher and autostart for this user (`linux::integration`). macOS: login
+/// Dolphin, Thunar, Caja, PCManFM-Qt), launcher and autostart for this user
+/// (`linux::integration`). macOS: login
 /// item + Services refresh (the Finder service itself is declared in Info.plist).
 pub fn install() -> Result<()> {
     #[cfg(windows)]

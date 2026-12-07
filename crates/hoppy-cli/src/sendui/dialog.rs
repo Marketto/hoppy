@@ -29,6 +29,8 @@ use crate::gui::{
     self, BTN_ACCEPT, BTN_CHECK_UPDATES, BTN_CLOSE, BTN_DECLINE, BTN_DIAGNOSTICS, BTN_GITHUB,
     BTN_LEGAL, BTN_MATCH, Strings, code_view, fill, security_note,
 };
+use crate::platform::PanelHint;
+use crate::theme::Theme;
 use crate::verify::{CodeView, DialogKind, DialogView, Remember};
 use crate::{display_file_name, display_name, display_platform, display_text, human};
 
@@ -582,7 +584,36 @@ pub enum Page {
     Devices {
         rows: Vec<DeviceRow>,
     },
+    /// The home window (Linux: Hoppy opened while it runs, or no panel icon).
+    Home(HomePage),
 }
+
+/// The home window: what the tray menu offers, as big buttons. Its buttons report at once
+/// ([`Step::Emit`]: the window stays open) except Quit; the theme radio group re-themes the
+/// window itself too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomePage {
+    /// This device's (cleaned) name.
+    pub name: String,
+    /// `Theme::id` in use.
+    pub theme: String,
+    pub links: u32,
+    pub messages: u32,
+    pub unread: u32,
+    /// No panel icon: the hint to show.
+    pub panel: Option<PanelHint>,
+}
+
+/// Button ids of the home window (the tray maps them to its menu ids).
+pub const HOME_SEND: u32 = 131;
+pub const HOME_LINK: u32 = 132;
+pub const HOME_LINKS: u32 = 133;
+pub const HOME_MESSAGES: u32 = 134;
+pub const HOME_OPEN: u32 = 135;
+pub const HOME_ABOUT: u32 = 136;
+pub const HOME_QUIT: u32 = 137;
+/// Theme picked: `HOME_THEME_FIRST + index` in `Theme::ALL`.
+pub const HOME_THEME_FIRST: u32 = 140;
 
 impl Page {
     /// No answer within this = the default (the window closes itself).
@@ -617,6 +648,7 @@ impl Page {
                 (420.0, 470.0)
             }
             Page::About(_) => (420.0, 560.0),
+            Page::Home(_) => (420.0, 680.0),
             // Three groups of options (spec §8.6): a little taller; it still scrolls on small
             // screens.
             Page::LinkOpen(_) => (420.0, 680.0),
@@ -641,6 +673,7 @@ impl Page {
             Page::Trusted { rows } => rows.len() <= MAX_ROWS,
             Page::Links { rows } => rows.len() <= MAX_ROWS,
             Page::Devices { rows } => rows.len() <= MAX_ROWS,
+            Page::Home(p) => Theme::from_id(&p.theme).is_some(),
             Page::Message(p) => {
                 p.text.chars().count() <= MESSAGE_SHOWN_MAX
                     && p.remember.as_ref().is_none_or(|r| {
@@ -686,6 +719,8 @@ pub enum Step {
     Emit(Reply),
     /// Close the window; `Some` is the answer, `None` the default.
     Finish(Option<Reply>),
+    /// Redraw the window in this theme (the home window's theme group).
+    Retheme(Theme),
 }
 
 /// Button ids of the link pages (the generic dialogs use `gui::BTN_*`).
@@ -715,6 +750,8 @@ pub struct DialogFlow {
     remember: bool,
     /// Rows already acted on (unlinked).
     done: Vec<bool>,
+    /// The home window's theme (index in `Theme::ALL`).
+    theme: usize,
 }
 
 impl DialogFlow {
@@ -728,7 +765,12 @@ impl DialogFlow {
             Page::Links { rows } => rows.len(),
             _ => 0,
         };
+        let theme = match &page {
+            Page::Home(p) => Theme::ALL.iter().position(|t| t.id() == p.theme),
+            _ => None,
+        };
         DialogFlow {
+            theme: theme.unwrap_or(0),
             armed: !page.unrequested(),
             page,
             way,
@@ -784,6 +826,7 @@ impl DialogFlow {
             Page::Message(_) => format!("Hoppy — {}", t.msg_window),
             Page::Links { .. } => format!("Hoppy — {}", t.links_title),
             Page::Devices { .. } => format!("Hoppy — {}", t.pick_title),
+            Page::Home(_) => "Hoppy".to_owned(),
         }
     }
 
@@ -846,6 +889,35 @@ impl DialogFlow {
             ],
             Page::Message(_) => vec![(choose(MSG_CLOSE, s.close, false), false)],
             Page::Devices { .. } => vec![(choose(LINK_CANCEL, s.cancel, false), false)],
+            Page::Home(p) => {
+                let mut b = vec![
+                    choose(HOME_SEND, s.menu_send, true),
+                    choose(HOME_LINK, s.menu_link, false),
+                ];
+                // The tray's own texts ("Active links (2)…", "New messages (1)…").
+                let links = p.links.to_string();
+                if p.links > 0 {
+                    b.push(choose(
+                        HOME_LINKS,
+                        &fill(s.menu_links, &[("n", &links)]),
+                        false,
+                    ));
+                }
+                if p.messages > 0 {
+                    let text = if p.unread > 0 {
+                        fill(s.menu_messages_new, &[("n", &p.unread.to_string())])
+                    } else {
+                        fill(s.menu_messages, &[("n", &p.messages.to_string())])
+                    };
+                    b.push(choose(HOME_MESSAGES, &text, false));
+                }
+                b.extend([
+                    choose(HOME_OPEN, s.menu_open, false),
+                    choose(HOME_ABOUT, s.menu_about, false),
+                    choose(HOME_QUIT, t.home_quit, false),
+                ]);
+                b.into_iter().map(|b| (b, false)).collect()
+            }
         }
     }
 
@@ -861,7 +933,25 @@ impl DialogFlow {
                 if guarded && !self.armed || i == LINK_OPEN && self.allows_nothing() {
                     return Vec::new();
                 }
+                if matches!(self.page, Page::Home(_)) && i != HOME_QUIT {
+                    return vec![Step::Emit(Reply::Choice { id: i })];
+                }
                 vec![Step::Finish(self.answer(i))]
+            }
+            Action::Opt { g: 0, v } if matches!(self.page, Page::Home(_)) => {
+                let v = v as usize;
+                match Theme::ALL.get(v) {
+                    Some(&theme) if v != self.theme => {
+                        self.theme = v;
+                        vec![
+                            Step::Emit(Reply::Choice {
+                                id: HOME_THEME_FIRST + v as u32,
+                            }),
+                            Step::Retheme(theme),
+                        ]
+                    }
+                    _ => Vec::new(),
+                }
             }
             Action::Opt { g, v } => {
                 if let Page::LinkOpen(_) = self.page {
@@ -1266,6 +1356,32 @@ impl DialogFlow {
                     v.focus = "row:0".to_owned();
                 }
             }
+            Page::Home(p) => {
+                v.screen = Screen::Home;
+                v.decor = "おかえり！";
+                v.title = t.home_title.to_owned();
+                v.header = fill(s.menu_header, &[("name", &p.name)]);
+                v.text = t.home_text.to_owned();
+                v.footnote = t.home_footnote.to_owned();
+                v.note = match p.panel {
+                    Some(PanelHint::Gnome) => t.home_hint_gnome.to_owned(),
+                    Some(PanelHint::Other) => t.home_hint_other.to_owned(),
+                    None => String::new(),
+                };
+                v.groups = vec![GroupView {
+                    label: s.menu_theme.to_owned(),
+                    options: Theme::ALL
+                        .iter()
+                        .enumerate()
+                        .map(|(i, th)| OptionView {
+                            label: th.label().to_owned(),
+                            hint: String::new(),
+                            on: i == self.theme,
+                        })
+                        .collect(),
+                }];
+                v.focus = Button::choose(HOME_SEND, "", true).key();
+            }
         }
         v
     }
@@ -1632,6 +1748,13 @@ pub struct Texts {
     pub ask_again: &'static str,
     pub ask_again_aria: &'static str,
     pub asks_again: &'static str,
+    pub home_title: &'static str,
+    pub home_text: &'static str,
+    pub home_footnote: &'static str,
+    pub home_hint_gnome: &'static str,
+    pub home_hint_other: &'static str,
+    pub home_quit: &'static str,
+    pub panel_note_title: &'static str,
 }
 
 pub const IT: Texts = Texts {
@@ -1730,6 +1853,13 @@ pub const IT: Texts = Texts {
     ask_again: "Chiedi di nuovo",
     ask_again_aria: "Chiedi di nuovo per i messaggi di {name}",
     asks_again: "Chiede di nuovo",
+    home_title: "Pronto a ricevere",
+    home_text: "Chi usa Hoppy sulla tua stessa rete Wi-Fi può inviarti file: prima di salvarli te lo chiedo sempre.",
+    home_footnote: "Puoi chiudere questa finestra: Hoppy resta attivo.",
+    home_hint_gnome: "Nessuna icona nella barra in alto: installa l'estensione «AppIndicator and KStatusNotifierItem Support» (app Gestore estensioni), poi esci e rientra. Fino ad allora apri Hoppy dalle applicazioni per ritrovare questa finestra.",
+    home_hint_other: "Il pannello non mostra l'icona di Hoppy: aggiungi al pannello l'area di notifica (vassoio di sistema / Status Notifier). Fino ad allora apri Hoppy dalle applicazioni per ritrovare questa finestra.",
+    home_quit: "Esci da Hoppy",
+    panel_note_title: "Hoppy è attivo, ma senza icona nel pannello",
 };
 
 pub const EN: Texts = Texts {
@@ -1828,6 +1958,13 @@ pub const EN: Texts = Texts {
     ask_again: "Ask again",
     ask_again_aria: "Ask again for messages from {name}",
     asks_again: "Asks again",
+    home_title: "Ready to receive",
+    home_text: "Devices with Hoppy on your Wi-Fi can send you files: you are always asked before anything is saved.",
+    home_footnote: "You can close this window: Hoppy keeps running.",
+    home_hint_gnome: "No icon in the top bar: install the \"AppIndicator and KStatusNotifierItem Support\" extension (Extension Manager app), then log out and back in. Until then, open Hoppy from the apps to get back to this window.",
+    home_hint_other: "Your panel does not show Hoppy's icon: add the notification area (system tray / Status Notifier) to the panel. Until then, open Hoppy from the apps to get back to this window.",
+    home_quit: "Quit Hoppy",
+    panel_note_title: "Hoppy is running, without a panel icon",
 };
 
 pub fn texts(italian: bool) -> &'static Texts {
@@ -2092,6 +2229,28 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                 },
             )),
         ),
+        (
+            "home",
+            Page::Home(HomePage {
+                name: "PC-Marco".into(),
+                theme: "purikura".into(),
+                links: 1,
+                messages: 2,
+                unread: 1,
+                panel: None,
+            }),
+        ),
+        (
+            "home_no_panel",
+            Page::Home(HomePage {
+                name: "PC-Marco".into(),
+                theme: "night".into(),
+                links: 0,
+                messages: 0,
+                unread: 0,
+                panel: Some(PanelHint::Gnome),
+            }),
+        ),
     ]
 }
 
@@ -2123,6 +2282,77 @@ pub fn sample_views(s: &Strings) -> Vec<(&'static str, View)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_window_reports_and_stays_open() {
+        use super::*;
+        let s = &gui::EN;
+        let page = HomePage {
+            name: "PC".into(),
+            theme: "showa".into(),
+            links: 0,
+            messages: 3,
+            unread: 0,
+            panel: Some(PanelHint::Other),
+        };
+        let mut flow = DialogFlow::new(Page::Home(page.clone()));
+        assert!(!flow.needs_arming(), "asked for: no arming delay");
+        let v = flow.view(s);
+        assert_eq!(v.screen, Screen::Home);
+        assert_eq!(v.note, texts(false).home_hint_other);
+        let ids: Vec<Option<u32>> = v.buttons.iter().map(|b| b.i).collect();
+        assert_eq!(
+            ids,
+            [
+                HOME_SEND,
+                HOME_LINK,
+                HOME_MESSAGES,
+                HOME_OPEN,
+                HOME_ABOUT,
+                HOME_QUIT
+            ]
+            .map(Some)
+        );
+        assert_eq!(v.groups[0].options.iter().position(|o| o.on), Some(1));
+        // A button reports and keeps the window; Quit closes it.
+        assert_eq!(
+            flow.action(Action::Choose { i: HOME_SEND }, s),
+            [Step::Emit(Reply::Choice { id: HOME_SEND })]
+        );
+        assert_eq!(
+            flow.action(Action::Choose { i: HOME_LINKS }, s),
+            [],
+            "not shown: no links"
+        );
+        // A theme: reported and the window re-themed; the same one again: nothing.
+        assert_eq!(
+            flow.action(Action::Opt { g: 0, v: 4 }, s),
+            [
+                Step::Emit(Reply::Choice {
+                    id: HOME_THEME_FIRST + 4
+                }),
+                Step::Retheme(Theme::ALL[4])
+            ]
+        );
+        assert!(flow.action(Action::Opt { g: 0, v: 4 }, s).is_empty());
+        assert!(flow.action(Action::Opt { g: 0, v: 99 }, s).is_empty());
+        assert_eq!(
+            flow.view(s).groups[0].options.iter().position(|o| o.on),
+            Some(4)
+        );
+        assert_eq!(
+            flow.action(Action::Choose { i: HOME_QUIT }, s),
+            [Step::Finish(Some(Reply::Choice { id: HOME_QUIT }))]
+        );
+        assert_eq!(flow.action(Action::Escape, s), [Step::Finish(None)]);
+        assert!(
+            !Page::Home(HomePage {
+                theme: "nope".into(),
+                ..page
+            })
+            .valid()
+        );
+    }
+
     use super::*;
     use crate::gui::{EN, IT};
     use crate::sendui::parse_action;

@@ -1,6 +1,10 @@
 //! Modal dialogs through `zenity` (GNOME, preinstalled on Ubuntu) or `kdialog` (KDE): the
 //! device list of `hoppyw send`, the file picker, error boxes and the accept question when
-//! notifications cannot carry buttons.
+//! notifications cannot carry buttons. Without either (minimal LXQt and others), `qarma`
+//! (Qt clone of zenity: same arguments) or `yad` (its own arguments) draw the list, the file
+//! picker and error boxes, never a question: the accept question and the verification
+//! dialog need a Decline default we only trust zenity and kdialog to honour, so without them
+//! an offer is declined (never auto-accepted).
 //!
 //! Arguments are built by pure functions (unit-tested) and passed as an argv, never through
 //! a shell. Options take their value in the same argument (`--text=…`), and list entries
@@ -26,6 +30,10 @@ use crate::verify::DialogView;
 pub enum Tool {
     Zenity,
     Kdialog,
+    /// zenity's arguments, Qt widgets (LXQt).
+    Qarma,
+    /// Lists, file picker and errors only.
+    Yad,
 }
 
 impl Tool {
@@ -33,17 +41,22 @@ impl Tool {
         match self {
             Tool::Zenity => "zenity",
             Tool::Kdialog => "kdialog",
+            Tool::Qarma => "qarma",
+            Tool::Yad => "yad",
         }
     }
 }
 
-/// zenity everywhere except on KDE, where kdialog fits in (either one if only one exists).
+/// zenity everywhere except on KDE, where kdialog fits in, and LXQt, where qarma does;
+/// then whichever exists (yad last).
 pub fn choose(desktop: &str, has: impl Fn(&str) -> bool) -> Option<Tool> {
-    let kde = desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"));
-    let order = if kde {
-        [Tool::Kdialog, Tool::Zenity]
+    let is = |name: &str| desktop.split(':').any(|d| d.eq_ignore_ascii_case(name));
+    let order = if is("KDE") {
+        [Tool::Kdialog, Tool::Zenity, Tool::Qarma, Tool::Yad]
+    } else if is("LXQt") {
+        [Tool::Qarma, Tool::Zenity, Tool::Kdialog, Tool::Yad]
     } else {
-        [Tool::Zenity, Tool::Kdialog]
+        [Tool::Zenity, Tool::Kdialog, Tool::Qarma, Tool::Yad]
     };
     order.into_iter().find(|t| has(t.program()))
 }
@@ -61,7 +74,12 @@ pub fn tool() -> Option<Tool> {
 /// whenever it is installed, also on KDE; kdialog only as a last resort.
 pub fn question_tool() -> Option<Tool> {
     static TOOL: OnceLock<Option<Tool>> = OnceLock::new();
-    *TOOL.get_or_init(|| choose("", |p| which(p).is_some()))
+    *TOOL.get_or_init(|| question_choice(|p| which(p).is_some()))
+}
+
+/// zenity, else kdialog: the programs whose "No" default the accept question relies on.
+pub fn question_choice(has: impl Fn(&str) -> bool) -> Option<Tool> {
+    choose("", has).filter(|t| matches!(t, Tool::Zenity | Tool::Kdialog))
 }
 
 /// A positional value that can never be taken for an option.
@@ -87,7 +105,7 @@ pub fn question_args(
     timeout: Duration,
 ) -> Vec<String> {
     match tool {
-        Tool::Zenity => vec![
+        Tool::Zenity | Tool::Qarma | Tool::Yad => vec![
             "--question".into(),
             "--no-markup".into(),
             "--default-cancel".into(),
@@ -111,7 +129,15 @@ pub fn question_args(
 
 pub fn error_args(tool: Tool, title: &str, text: &str) -> Vec<String> {
     match tool {
-        Tool::Zenity => vec![
+        Tool::Yad => vec![
+            "--image=dialog-error".into(),
+            "--no-markup".into(),
+            format!("--title={title}"),
+            format!("--text={text}"),
+            "--button=OK:0".into(),
+            "--width=420".into(),
+        ],
+        Tool::Zenity | Tool::Qarma => vec![
             "--error".into(),
             "--no-markup".into(),
             format!("--title={title}"),
@@ -128,7 +154,19 @@ pub fn error_args(tool: Tool, title: &str, text: &str) -> Vec<String> {
 /// A list to pick one entry from; prints the chosen id (`parse_choice`).
 pub fn list_args(tool: Tool, title: &str, text: &str, rows: &[(u32, &str)]) -> Vec<String> {
     let mut args = match tool {
-        Tool::Zenity => vec![
+        Tool::Yad => vec![
+            "--list".into(),
+            "--no-markup".into(),
+            format!("--title={title}"),
+            format!("--text={text}"),
+            "--column=id:HD".into(),
+            "--column=".into(),
+            "--print-column=1".into(),
+            "--no-headers".into(),
+            "--width=440".into(),
+            "--height=380".into(),
+        ],
+        Tool::Zenity | Tool::Qarma => vec![
             "--list".into(),
             format!("--title={title}"),
             format!("--text={text}"),
@@ -148,8 +186,8 @@ pub fn list_args(tool: Tool, title: &str, text: &str, rows: &[(u32, &str)]) -> V
     for (id, label) in rows {
         args.push(id.to_string());
         args.push(positional(&match tool {
-            Tool::Zenity => (*label).to_owned(),
             Tool::Kdialog => kde_text(label),
+            _ => (*label).to_owned(),
         }));
     }
     args
@@ -165,7 +203,14 @@ pub fn parse_choice(stdout: &str, rows: &[(u32, &str)]) -> Option<u32> {
 
 pub fn files_args(tool: Tool, title: &str, start: &str) -> Vec<String> {
     match tool {
-        Tool::Zenity => vec![
+        Tool::Yad => vec![
+            "--file".into(),
+            "--multiple".into(),
+            "--separator=\n".into(),
+            format!("--title={title}"),
+            format!("--filename={start}/"),
+        ],
+        Tool::Zenity | Tool::Qarma => vec![
             "--file-selection".into(),
             "--multiple".into(),
             "--separator=\n".into(),
@@ -233,7 +278,7 @@ pub fn dialog_markup(view: &DialogView) -> String {
 pub fn dialog_args(tool: Tool, view: &DialogView, timeout: Option<Duration>) -> Vec<String> {
     let label = |i: usize| view.buttons.get(i).map_or("", |b| b.1.as_str());
     match tool {
-        Tool::Zenity => {
+        Tool::Zenity | Tool::Qarma | Tool::Yad => {
             let mut args = if view.buttons.len() >= 2 {
                 vec![
                     "--question".to_owned(),
@@ -290,7 +335,7 @@ pub fn parse_answer(tool: Tool, view: &DialogView, code: i32, stdout: &str) -> A
     match (tool, code) {
         (_, 0) => affirmative(),
         // zenity: Cancel, the window's close button, or an extra button (its label printed).
-        (Tool::Zenity, 1) => {
+        (Tool::Zenity | Tool::Qarma | Tool::Yad, 1) => {
             let printed = stdout.trim_end_matches(['\n', '\r']);
             if printed.is_empty() {
                 return default;
@@ -439,6 +484,35 @@ mod tests {
             Some(Tool::Kdialog)
         );
         assert_eq!(choose("GNOME", |_| false), None);
+        // Minimal LXQt: qarma; yad only as the last resort.
+        assert_eq!(choose("LXQt", both), Some(Tool::Qarma));
+        assert_eq!(
+            choose("XFCE", |p| p == "qarma" || p == "yad"),
+            Some(Tool::Qarma)
+        );
+        assert_eq!(choose("XFCE", |p| p == "yad"), Some(Tool::Yad));
+        // Never a look-alike for the accept question (its default must be Decline).
+        assert_eq!(question_choice(|p| p == "qarma" || p == "yad"), None);
+        assert_eq!(question_choice(both), Some(Tool::Zenity));
+        assert_eq!(question_choice(|p| p != "zenity"), Some(Tool::Kdialog));
+    }
+
+    #[test]
+    fn look_alike_arguments() {
+        let rows = [(100, "-x"), (1, "Search again")];
+        assert_eq!(
+            list_args(Tool::Qarma, "T", "x", &rows),
+            list_args(Tool::Zenity, "T", "x", &rows)
+        );
+        let yad = list_args(Tool::Yad, "T", "x", &rows);
+        assert!(yad.contains(&"--column=id:HD".to_owned()));
+        assert_eq!(yad[10..], ["100", " -x", "1", "Search again"]);
+        assert_eq!(parse_choice("100|\n", &rows), Some(100));
+        assert!(error_args(Tool::Yad, "T", "<b>").contains(&"--no-markup".to_owned()));
+        assert_eq!(
+            files_args(Tool::Yad, "T", "/home/a")[..2],
+            ["--file", "--multiple"]
+        );
     }
 
     #[test]

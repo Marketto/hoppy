@@ -58,6 +58,7 @@ pub mod window {
         pub fn set_on_top(&self, _on: bool) {}
         pub fn close_after(&mut self, _delay: Duration) {}
         pub fn exit(&mut self) {}
+        pub fn reinit(&mut self, _init: &Init) {}
         pub fn waker(&self) -> Waker {
             Waker
         }
@@ -68,6 +69,7 @@ pub mod window {
         pub height: f64,
         pub take_focus: bool,
         pub clipboard: bool,
+        pub on_top: bool,
     }
     impl Options {
         pub const SEND: Options = Options {
@@ -75,6 +77,7 @@ pub mod window {
             height: 580.0,
             take_focus: true,
             clipboard: false,
+            on_top: true,
         };
     }
     pub fn run(
@@ -244,6 +247,8 @@ pub enum Screen {
     Message,
     /// Active links / trusted devices, one button per row.
     List,
+    /// The home window (Linux: Hoppy opened while it runs).
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -820,7 +825,8 @@ impl Flow {
             | Screen::LinkRequest
             | Screen::LinkOpen
             | Screen::Message
-            | Screen::List => {}
+            | Screen::List
+            | Screen::Home => {}
         }
         v
     }
@@ -1303,7 +1309,7 @@ mod tests {
             let views = sample_views(s);
             let screens: std::collections::HashSet<_> =
                 views.iter().map(|(_, v)| v.screen).collect();
-            assert_eq!(screens.len(), 16, "every Screen variant");
+            assert_eq!(screens.len(), 17, "every Screen variant");
             for (name, v) in &views {
                 assert!(!v.title.is_empty(), "{name}");
                 assert!(!v.buttons.is_empty(), "{name}: a way out");

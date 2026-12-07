@@ -458,9 +458,11 @@ html, body {
 
 /* Content-heavy dialogs: the smaller mascot of the legal screen. */
 [data-screen="offer"] .stage, [data-screen="link_request"] .stage, [data-screen="link_open"] .stage,
-[data-screen="message"] .stage, [data-screen="list"] .stage, [data-screen="about"] .stage { height: 96px; }
+[data-screen="message"] .stage, [data-screen="list"] .stage, [data-screen="about"] .stage,
+[data-screen="home"] .stage { height: 96px; }
 [data-screen="offer"] .mascot, [data-screen="link_request"] .mascot, [data-screen="link_open"] .mascot,
-[data-screen="message"] .mascot, [data-screen="list"] .mascot, [data-screen="about"] .mascot { width: 84px; height: 84px; }
+[data-screen="message"] .mascot, [data-screen="list"] .mascot, [data-screen="about"] .mascot,
+[data-screen="home"] .mascot { width: 84px; height: 84px; }
 .header:empty { display: none; }
 
 /* "label: value" lines (device, direction, AI messages, version…). */
@@ -572,8 +574,11 @@ html, body {
 .btn.small { min-height: 36px; padding: 5px 14px; font-size: 14px; }
 
 /* About: the main action across, the others two by two. */
-[data-screen="about"] .footer .btn { flex: 1 1 40%; min-height: 36px; padding: 6px 10px; }
-[data-screen="about"] .footer .btn.primary { flex-basis: 100%; min-height: 40px; }
+[data-screen="about"] .footer .btn, [data-screen="home"] .footer .btn { flex: 1 1 40%; min-height: 36px; padding: 6px 10px; }
+[data-screen="about"] .footer .btn.primary, [data-screen="home"] .footer .btn.primary { flex-basis: 100%; min-height: 40px; }
+/* Home: the theme choice as a compact two-column grid. */
+[data-screen="home"] .group { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+[data-screen="home"] .group legend { grid-column: 1 / -1; }
 .footnote { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 
 /* Accept-type dialogs: the buttons share the row. */

@@ -187,9 +187,9 @@ depends = "$auto, libwebkit2gtk-4.1-0"
 # zenity/kdialog (qarma/yad: zenity look-alikes some flavours ship): device list, file picker
 # and fallback dialogs; curl/wget: update check; xdg-utils: open folders; pkexec: installing
 # updates (else the .deb opens in the software installer).
-# TODO(packaging): add `python3-nautilus` here together with the nautilus-python extension
-# asset (apps/linux/hoppy-nautilus.py) once that file is on the branch.
-recommends = "zenity | kdialog | qarma | yad, curl | wget, xdg-utils, pkexec | policykit-1"
+# python3-nautilus: loads the Files (Nautilus) extension below (top-level "Send with Hoppy";
+# without it the tray writes a Scripts entry instead).
+recommends = "zenity | kdialog | qarma | yad, python3-nautilus, curl | wget, xdg-utils, pkexec | policykit-1"
 # Shows the panel icon on GNOME (preinstalled and enabled on Ubuntu).
 suggests = "gnome-shell-extension-appindicator"
 assets = [
@@ -200,6 +200,10 @@ assets = [
     # .desktop file above; screenshots from the portal, tools/site.py screenshots).
     ["../../apps/linux/app.hoppy.Hoppy.metainfo.xml", "usr/share/metainfo/", "644"],
     # Self-update: root-owned helper run through pkexec, and its polkit action ("Aggiorna Hoppy").
+    # "Send with Hoppy" at the top level of Files (nautilus-python, Nautilus 3.x and 43+) and in
+    # elementary Files (contractor). The other file managers get per-user files from the tray.
+    ["../../apps/linux/hoppy-nautilus.py", "usr/share/nautilus-python/extensions/hoppy.py", "644"],
+    ["../../apps/linux/hoppy.contract", "usr/share/contractor/hoppy.contract", "644"],
     ["../../apps/linux/install-update", "usr/lib/hoppy/", "755"],
     ["../../apps/linux/app.hoppy.update.policy", "usr/share/polkit-1/actions/app.hoppy.update.policy", "644"],
     ["../../assets/brand/linux/hoppy-48.png", "usr/share/icons/hicolor/48x48/apps/hoppy.png", "644"],
