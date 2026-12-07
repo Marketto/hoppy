@@ -31,6 +31,8 @@
 //! let i = host::pick_device(&rows)?;
 //! // A notice with a text to copy (the manual `claude mcp add` command).
 //! host::show_page(&DialogPage { copy: Some(cmd), .. });
+//! // "Connect an AI…": the rows ticked (all of them by default), `None` = cancelled.
+//! let picked: Vec<usize> = host::pick_ai_clients(&rows)?;
 //! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -44,9 +46,10 @@ use hoppy_core::{MessageAnswer, Offer, SessionInfo};
 
 use super::Init;
 use super::dialog::{
-    self, AboutPage, ActiveLink, AiMode, DeviceRow, DialogFlow, DialogPage, FALLBACK_ROW_FIRST,
-    LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest, LinkWay, MSG_ACCEPT,
-    MSG_ACCEPT_ALWAYS, MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
+    self, AboutPage, ActiveLink, AiClientRow, AiMode, DeviceRow, DialogFlow, DialogPage,
+    FALLBACK_ROW_FIRST, LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest,
+    LinkWay, MSG_ACCEPT, MSG_ACCEPT_ALWAYS, MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step,
+    TrustedRow,
 };
 use super::window::{self, Input, Options};
 use crate::diag;
@@ -208,6 +211,28 @@ pub fn pick_device(rows: &[DeviceRow]) -> Option<usize> {
     }
 }
 
+/// "Connect an AI…": the rows the user left ticked (never empty), `None` = cancelled. Without
+/// the webview the native question offers all of them or nothing.
+pub fn pick_ai_clients(rows: &[AiClientRow]) -> Option<Vec<usize>> {
+    let rows: Vec<AiClientRow> = rows.iter().take(dialog::MAX_AI_CLIENTS).cloned().collect();
+    let picked = match present(
+        &Page::AiClients { rows: rows.clone() },
+        &DialogLive::new(),
+        |_| {},
+    ) {
+        Ran::Answered(Some(Reply::Picks { mask })) => dialog::picked_rows(mask, rows.len()),
+        Ran::Answered(_) => return None,
+        Ran::Unavailable { .. } => {
+            let native = dialog::ai_clients_fallback(gui::strings(), &rows);
+            if ui::show_dialog(&native, &DialogLive::new()) != Some(dialog::AI_CONNECT) {
+                return None;
+            }
+            (0..rows.len()).collect()
+        }
+    };
+    (!picked.is_empty()).then_some(picked)
+}
+
 /// The trusted-devices list: the index of the device to forget (then ask with
 /// `gui::forget_dialog`), `Ok(None)` = closed, `Err(())` = no webview (the tray shows its
 /// native menu instead, on its UI thread).
@@ -317,6 +342,18 @@ pub fn show_message(msg: &MessagePage) {
         let native = dialog::message_fallback(gui::strings(), &msg);
         ui::show_dialog(&native, &DialogLive::new());
     }
+}
+
+/// The home window (`dialog::HomePage`): `on_pick(id)` runs (on this thread) for each
+/// button or theme picked (`dialog::HOME_*`); returns when it closes. `false` = no webview
+/// (nothing was shown: the caller says "already running" instead).
+pub fn show_home(page: &dialog::HomePage, live: &DialogLive, mut on_pick: impl FnMut(u32)) -> bool {
+    let ran = present(&Page::Home(page.clone()), live, |r| {
+        if let Reply::Choice { id } = r {
+            on_pick(id);
+        }
+    });
+    !matches!(ran, Ran::Unavailable { .. })
 }
 
 /// The active links, each with "Unlink": `on_unlink(i)` runs (on this thread) as soon as
@@ -529,22 +566,25 @@ pub fn child_main(s: &'static Strings) -> i32 {
     let theme = gui::current_theme();
     let mut flow = DialogFlow::new(page);
     let (width, height) = flow.page().size();
+    let home = matches!(flow.page(), Page::Home(_));
     let options = Options {
         width,
         height,
         take_focus: !flow.page().unrequested(),
         clipboard: flow.page().copies(),
+        on_top: !home,
     };
     let title = flow.title(s);
     let mut init = Init::new(s, theme);
     init.title = title.clone();
     let timeout = flow.page().timeout();
-    let emit = |reply: Reply| {
-        if let Ok(line) = serde_json::to_string(&reply) {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        }
+    // false: the parent is gone (the tray quit while the home window was open).
+    let emit = |reply: Reply| -> bool {
+        let Ok(line) = serde_json::to_string(&reply) else {
+            return true;
+        };
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
     };
     let result = window::run_with(&options, &title, theme, &init, |ctl, input| {
         match input {
@@ -566,12 +606,21 @@ pub fn child_main(s: &'static Strings) -> i32 {
             Input::Action(action) => {
                 for step in flow.action(action, s) {
                     match step {
-                        Step::Emit(reply) => emit(reply),
+                        Step::Emit(reply) => {
+                            if !emit(reply) {
+                                ctl.exit();
+                            }
+                        }
                         Step::Finish(reply) => {
                             if let Some(reply) = reply {
                                 emit(reply);
                             }
                             ctl.exit();
+                        }
+                        Step::Retheme(theme) => {
+                            let mut again = Init::new(s, theme);
+                            again.title.clone_from(&title);
+                            ctl.reinit(&again);
                         }
                     }
                 }

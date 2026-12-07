@@ -468,3 +468,55 @@ fn control_channel_end_to_end() {
     assert_eq!(status["device"]["name"], "PC-A");
     assert_eq!(status["links"], 0);
 }
+
+/// AI assistant commands on a real pair: the code of the link's session is shown for the human
+/// to compare, never marked verified; forgetting is refused when the local user does not
+/// answer (the default).
+#[test]
+fn verification_code_and_forget_need_the_human() {
+    let a = node("id-a", "PC-A", None);
+    let b = node("id-b", "PC-B", Some(a.discovery.local_port()));
+    wait_for("both nodes to see each other", || {
+        a.discovery.peers().len() == 1 && b.discovery.peers().len() == 1
+    });
+    let e = a
+        .client
+        .request(ai(json!({"cmd": "verify_code", "device": "id-b"})))
+        .unwrap_err();
+    assert!(e.to_string().contains("no remembered device"), "{e}");
+    let opened = a
+        .client
+        .request(ai(json!({"cmd": "link_open", "device": "id-b"})))
+        .unwrap();
+    let code = opened["code"].as_str().unwrap().to_owned();
+    let shown = a
+        .client
+        .request(ai(json!({"cmd": "verify_code", "device": "PC-B"})))
+        .unwrap();
+    assert_eq!(shown["emoji"], code.as_str(), "the code of that session");
+    assert_eq!(shown["names_en"].as_array().unwrap().len(), 4);
+    assert_eq!(shown["verified"], false);
+    assert_eq!(shown["confirm_shown"], false, "this UI cannot ask");
+    let trusted = a.client.request(json!({"cmd": "trusted"})).unwrap();
+    assert_eq!(trusted["devices"][0]["id"], "id-b");
+    assert_eq!(
+        trusted["devices"][0]["verified"], false,
+        "never marked by a tool"
+    );
+    assert_eq!(trusted["devices"][0]["online"], true);
+
+    let e = a
+        .client
+        .request(ai(json!({"cmd": "forget", "device": "id-b"})))
+        .unwrap_err();
+    assert!(e.to_string().contains("said no"), "{e}");
+    let trusted = a.client.request(json!({"cmd": "trusted"})).unwrap();
+    assert_eq!(
+        trusted["devices"].as_array().unwrap().len(),
+        1,
+        "still known"
+    );
+    let status = a.client.request(json!({"cmd": "status"})).unwrap();
+    assert_eq!(status["links"], 1);
+    assert_eq!(status["encryption"]["protocol"], "v1 Noise XX");
+}

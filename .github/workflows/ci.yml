@@ -21,7 +21,7 @@ jobs:
     name: Linux · check (incl. hoppyw desktop) + interop + Kotlin core
     runs-on: ubuntu-latest
     # `dev.py all` → clippy --all-targets builds both binaries (hoppy, hoppyw) and runs the
-    # Linux desktop tests (crates/hoppy-cli/src/linux/). The .deb is built by release.yml.
+    # Linux desktop tests (crates/hoppy-cli/src/linux/). The .deb: jobs `deb` + `deb-install`.
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -61,6 +61,62 @@ jobs:
             echo "::error title=send window smoke test (Linux)::$why — last: $(grep -E 'smoke window|shown' window.log | tail -n 1)"
             bash tools/ci-annotate.sh "send window smoke test (Linux)" window.log; exit 1
           fi
+
+  deb:
+    name: Ubuntu · .deb (amd64, built on 22.04)
+    # Same build as release.yml `linux` (oldest supported Ubuntu → glibc 2.35); the package is
+    # then installed in clean containers by `deb-install`.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-deb --locked
+      - name: WebKitGTK
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
+      - name: Build .deb
+        shell: bash
+        run: |
+          cargo build --release -p hoppy --message-format=short 2>&1 | tee build.log ||
+            { bash tools/ci-annotate.sh "cargo build (Linux release)" build.log; exit 1; }
+          cargo deb -p hoppy --no-build 2>&1 | tee deb.log ||
+            { bash tools/ci-annotate.sh "cargo deb" deb.log; exit 1; }
+          mkdir -p dist && cp target/debian/*.deb dist/Hoppy-linux-amd64.deb
+          dpkg-deb --info dist/Hoppy-linux-amd64.deb
+      - name: Delete previous copies of hoppy-deb
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/ci-clean-artifacts.sh hoppy-deb --branch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hoppy-deb
+          path: dist/Hoppy-linux-amd64.deb
+          retention-days: 7
+
+  deb-install:
+    name: Ubuntu ${{ matrix.ubuntu }} · install the .deb
+    needs: deb
+    runs-on: ubuntu-latest
+    container: ubuntu:${{ matrix.ubuntu }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    # apt-get install ./Hoppy-linux-amd64.deb in a clean image, then dpkg -L,
+    # desktop-file-validate, appstreamcli validate, hoppy --version, removal; lintian as
+    # warnings only. Failures are annotations (tools/ci-deb-check.sh → tools/ci-annotate.sh).
+    steps:
+      # No git in the image: checkout falls back to the GitHub API tarball (fine, read-only).
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: hoppy-deb
+      - name: Install and check
+        shell: bash
+        run: bash tools/ci-deb-check.sh Hoppy-linux-amd64.deb
 
   windows:
     name: Windows · tests + hoppy.exe + hoppyw.exe

@@ -7,7 +7,8 @@
 | Windows 10/11 x64 | **live** | `Hoppy-Setup-x64.exe` (Inno Setup, per-user, adds Send To), `Hoppy-windows-x64.zip` (portable) | `release.yml` → `windows` |
 | Android 10+ (phone + tablet, one universal APK) | **live** | `Hoppy-android.apk` | `release.yml` → `android` |
 | macOS 12+ — Intel Macs from 2015 and Apple silicon | **live** | `Hoppy-macos-universal.dmg` (`Hoppy.app` universal x86_64 + arm64 via `lipo`, ad-hoc signed; Developer ID + notarized once the `APPLE_*` secrets exist) | `release.yml` → `macos` (`apps/macos/build-app.sh`) |
-| Ubuntu 22.04+ x64 | **live** | `Hoppy-linux-amd64.deb` (`cargo-deb`, built on ubuntu-22.04: glibc 2.35) | `release.yml` → `linux` |
+| Ubuntu 22.04+ (and flavours, Linux Mint, elementary OS, Pop!_OS), 64-bit Intel/AMD | **live** | `Hoppy-linux-amd64.deb` (`cargo-deb`, built on ubuntu-22.04: glibc 2.35) | `release.yml` → `linux` (matrix `amd64`) |
+| The same, 64-bit ARM (e.g. Raspberry Pi 4/5 with Ubuntu, ARM laptops) | **live** from the first release that carries it | `Hoppy-linux-arm64.deb` (built natively on `ubuntu-22.04-arm`, GitHub's free arm runner for public repositories) | `release.yml` → `linux` (matrix `arm64`) |
 | iPhone / iPad, iOS/iPadOS 15+ | **live** | `Hoppy-ios-unsigned.ipa` (`Payload/Hoppy.app` + `PlugIns/HoppyShare.appex`, **unsigned**: installed with Sideloadly and a free Apple ID, 7-day signature, Developer Mode; ADR 0009) | `release.yml` → `ios` (`apps/ios/build-ipa.sh`) |
 
 Every release also carries `SHA256SUMS.txt` (`sha256sum` output: `<hex>  <name>` per line).
@@ -31,12 +32,33 @@ release without both assets is not offered. **Never rename `Hoppy-Setup-x64.exe`
 `SHA256SUMS.txt`**, never drop the installer from the sums, and keep tags `v` + plain `X.Y.Z`.
 
 The **Linux tray** (docs/platforms/linux.md "Updates") reads the same `releases/latest`
-and offers a version only when `Hoppy-linux-amd64.deb` and `SHA256SUMS.txt` are attached.
-Installed from the .deb (`/usr/bin/hoppyw`), it downloads `Hoppy-linux-amd64.deb` from
+and offers a version only when **its architecture's** package and `SHA256SUMS.txt` are
+attached: `Hoppy-linux-amd64.deb` on x86_64, `Hoppy-linux-arm64.deb` on aarch64 (chosen at
+build time, `update::DEB_ASSET` / `update::deb_asset_name`). An arm64 install is therefore
+never offered a release that only carries the amd64 package (e.g. one published before arm64
+builds existed). Installed from the .deb (`/usr/bin/hoppyw`), it downloads that package from
 `releases/download/<tag>/`, refuses it unless its SHA-256 matches its line in that release's
 `SHA256SUMS.txt`, installs it through the packaged root helper (`pkexec /usr/lib/hoppy/install-update`, which re-checks a root-only copy; password through polkit) and
-restarts; other copies link to the portal, whose Ubuntu button points at
-`releases/latest/download/Hoppy-linux-amd64.deb` (`site/app.js`). **Never rename it.**
+restarts; other copies link to the portal, whose Ubuntu card offers
+`releases/latest/download/Hoppy-linux-{amd64,arm64}.deb` (`site/app.js` `PLATFORMS[].archs`;
+the visitor's CPU first, from `navigator.userAgentData` architecture hints or the UA string).
+**Never rename either, and never publish one without the other's line in `SHA256SUMS.txt`.**
+
+**What the .deb carries for desktop stores and checks.** Besides the binaries, launcher,
+icons, polkit action and update helper, it installs the AppStream metainfo
+`apps/linux/app.hoppy.Hoppy.metainfo.xml` → `/usr/share/metainfo/` (App Center, GNOME
+Software and Discover show its description and screenshots). Its `<launchable>` must name the
+packaged `.desktop` file; its screenshots are `screenshots/linux-{send,receive}.png` on the
+portal, rendered from the Ubuntu "How it works" mockups by `tools/site.py screenshots`
+(`pages.yml`) — keep those URLs. `release.yml` adds a `<release version date>` entry at build
+time. Package relations (`[package.metadata.deb]` in `crates/hoppy-cli/Cargo.toml`): Depends
+`$auto` + `libwebkit2gtk-4.1-0`; Recommends `zenity | kdialog | qarma | yad`, `curl | wget`,
+`xdg-utils`, `pkexec | policykit-1`; Suggests `gnome-shell-extension-appindicator`.
+CI (`ci.yml` jobs `deb` + `deb-install`, script `tools/ci-deb-check.sh`) builds the amd64
+package on 22.04 and installs it with `apt-get install ./…` in clean `ubuntu:22.04` and
+`ubuntu:24.04` containers: expected files in `dpkg -L`, `desktop-file-validate`,
+`appstreamcli validate`, the metainfo launchable, `hoppy --version`, the CLI not linking
+WebKitGTK, clean removal; lintian findings are warning annotations only.
 The **Mac menu-bar app** (docs/platforms/macos-ios.md "Updates") does the same with
 `Hoppy-macos-universal.dmg` when it runs as `/Applications/Hoppy.app` (or
 `~/Applications`) in a folder the user can write: download from `releases/download/<tag>/`,
@@ -97,7 +119,9 @@ release's packages before starting the next Release run.
 ## Unlocking a platform
 
 Every platform is built on every release (the `ENABLE_LINUX`, `ENABLE_MACOS` and
-`ENABLE_IOS` variables are no longer read). The portal shows a download as soon as the
+`ENABLE_IOS` variables are no longer read). Ubuntu is one matrix job per CPU (`amd64` on
+`ubuntu-22.04`, `arm64` on `ubuntu-22.04-arm`); each checks that cargo-deb's `Architecture`
+matches the asset name it uploads (`pkg-linux-<arch>`). The portal shows a download as soon as the
 latest release contains the platform's asset (`site/app.js` `PLATFORMS`); until then it says
 "Coming soon". A new platform: add its job to `release.yml`, its asset to `PLATFORMS`, its
 row above.
@@ -156,7 +180,9 @@ row above.
   rather than publishing a source without versions).
 - Accessibility: `tools/site_audit.py` (axe-core, WCAG 2.2 AA, light/dark × desktop/phone, plus
   text over the checkerboard against both tiles) runs before every deploy and blocks it on failure.
-- Behaviour: detects the OS (user-agent client hints + UA), shows one big download button
+- Behaviour: detects the OS (user-agent client hints + UA) and, for the Ubuntu .deb, the CPU
+  (`getHighEntropyValues(["architecture", "bitness"])` where available, else `aarch64`/`x86_64`
+  in the UA; default amd64); shows one big download button
   for it, lists all platforms with requirements or "Coming soon", shows a QR code that
   opens the page on a phone (hidden on phones/tablets), Italian or English from the
   browser language with a toggle, Purikura look or Night look in dark mode, animations off

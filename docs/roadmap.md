@@ -7,9 +7,11 @@
 - Android: share target, device picker, receive service with Accept/Decline notification,
   saving to Download/Hoppy.
 - Ubuntu/Linux desktop (ADR 0007): the same `hoppyw` as Windows — panel icon at login,
-  Accept/Decline notifications, right-click "Send with Hoppy" (Nautilus Scripts, Nemo,
-  Dolphin), device list, progress notification with Cancel, jingle, update notice;
-  `Hoppy-linux-amd64.deb` for Ubuntu 22.04+.
+  Accept/Decline notifications, right-click "Send with Hoppy" (Nautilus extension or
+  Scripts, Nemo, Dolphin KF5/KF6, Thunar, Caja, PCManFM-Qt, elementary Files), home window
+  when opened from the apps (and without a panel icon), portal/KDE/XFCE look detection,
+  device list, progress notification with Cancel, jingle, update notice;
+  `Hoppy-linux-amd64.deb` for Ubuntu 22.04+ and every official flavour.
 - macOS desktop (ADR 0008): the same `hoppyw` on AppKit (objc2) — menu-bar icon at login,
   Decline-by-default accept alert, Finder service "Send with Hoppy", drops on the app icon,
   device menu at the pointer, notifications, jingle, update notice; universal
@@ -32,8 +34,9 @@
 5. macOS: run the manual test plan (`docs/platforms/macos-ios.md`) on an Intel 2015 Mac and an
    Apple silicon Mac; Developer ID signing + notarization (secrets only, docs/release.md);
    Finder Sync / Share extension (`.appex`) for a top-level entry and the Share menu.
-6. Linux: top-level Nautilus entry (nautilus-python extension), arm64 .deb, Flatpak (needs
-   the portal APIs instead of zenity/autostart files).
+6. Linux: run the per-desktop test plan (`docs/platforms/linux.md`); COSMIC Files
+   right-click entry once it has an extension mechanism; Flatpak (needs the portal APIs
+   instead of zenity/autostart files).
 7. iPhone/iPad: run the manual test plan (`docs/platforms/ios.md`) on the iPad Air; theme
    picker (five themes) and idle music; with a Developer account: TestFlight, multicast
    entitlement (sweep off), App Group (shared name for the Share extension).

@@ -18,7 +18,7 @@ veloce (Wi-Fi locale, Wi-Fi diretto, Bluetooth, internet), in locale o in remoto
 | --- | --- | --- |
 | **Windows** | tasto destro su uno o più file → *Invia con Hoppy*, file trascinati sull'icona Hoppy del desktop, *Invia a → Hoppy*, o clic sull'icona → *Invia file…* | icona vicino all'orologio, con conferma Sì/No |
 | **Android** | *Condividi → Hoppy* o pulsante *Invia file* | interruttore *Pronto a ricevere*, conferma da notifica |
-| **Ubuntu / Linux** | tasto destro su uno o più file → *Script → Invia con Hoppy* (File/Nautilus), *Invia con Hoppy* (Dolphin, Nemo), *Apri con → Hoppy*, o clic sull'icona → *Invia file…* | icona nella barra in alto, conferma con *Accetta/Rifiuta* nella notifica |
+| **Ubuntu / Linux** | tasto destro su uno o più file → *Invia con Hoppy* (File/Nautilus, Dolphin, Nemo, PCManFM-Qt, File di elementary; Thunar: *Invia a → Hoppy*; Caja: *Script → Invia con Hoppy*), *Apri con → Hoppy*, o apri Hoppy dalle applicazioni → *Invia file…* | icona nella barra in alto, conferma con *Accetta/Rifiuta* nella notifica |
 | **macOS** (12 o successivo, Mac Intel dal 2015 e chip Apple) | Finder: tasto destro sui file → *Servizi → Invia con Hoppy*, file trascinati sull'icona di Hoppy, *Apri con → Hoppy*, o clic sul coniglietto → *Invia file…* | coniglietto nella barra dei menu, conferma *Rifiuta/Accetta* |
 | **iPhone / iPad** (iOS/iPadOS 15 o successivo, installazione con Sideloadly) | *Condividi → Hoppy* da Foto, File e altre app, o pulsante *Invia file* nell'app | con Hoppy aperto e *Pronto a ricevere* attivo, conferma *Rifiuta/Accetta*; i file finiscono in *File → Sul mio iPad → Hoppy* |
 
@@ -47,7 +47,8 @@ Se qualcosa non va, *Informazioni… → Diagnostica* nel menu dell'icona apre i
 (`%LOCALAPPDATA%\Hoppy\hoppy.log`, su Linux `~/.local/share/hoppy/hoppy.log`, su Mac
 `~/Library/Logs/Hoppy/hoppy.log`; da terminale: `hoppy log`).
 
-**Ubuntu** (22.04 o successivo) — scarica `Hoppy-linux-amd64.deb` dalla pagina Release e aprilo
+**Ubuntu** (22.04 o successivo, anche Kubuntu, Xubuntu, Linux Mint, elementary OS, Pop!_OS…) — scarica
+`Hoppy-linux-amd64.deb` (PC Intel/AMD) o `Hoppy-linux-arm64.deb` (ARM) dalla pagina Release e aprilo
 con *App Center* (o `sudo apt install ./Hoppy-linux-amd64.deb`). Avvia **Hoppy** dalle
 applicazioni una volta: compare l'icona nella barra in alto (si riavvia da sola a ogni accesso)
 e il tasto destro sui file in *File* offre **Script → Invia con Hoppy**. Scegli il dispositivo
@@ -118,12 +119,21 @@ cargo run -p hoppy -- receive            # su un dispositivo
 cargo run -p hoppy -- send foto.jpg      # sull'altro: scegli il destinatario dalla lista
 ```
 
-**Collegamenti e Claude Code** — con Hoppy aperto su due PC puoi aprire un collegamento
+**Collegamenti** — con Hoppy aperto su due PC puoi aprire un collegamento
 (`hoppy link open "PC-Ufficio"`, confermato su entrambi), poi inviare file e messaggi senza
-conferme (`hoppy send --link`, `hoppy msg send`, `hoppy msg recv`). `hoppy mcp --install` aggiunge
-Hoppy a Claude Code: Claude può aprire collegamenti (sempre con il tuo consenso), inviare file e
-passare prompt alla sessione sull'altro PC. Dettagli:
-[`docs/platforms/desktop-links-mcp.md`](docs/platforms/desktop-links-mcp.md).
+conferme (`hoppy send --link`, `hoppy msg send`, `hoppy msg recv`).
+
+**Usare Hoppy da qualsiasi IA (MCP)** — `hoppy mcp --install` mostra le IA trovate sul PC
+(Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf) e, se confermi, vi
+aggiunge Hoppy; per le altre
+`hoppy mcp --print-config` stampa la configurazione. L'IA può aprire collegamenti, inviare file e
+prompt all'altro PC e leggere lo stato, ma ogni passo importante resta tuo: conferme,
+verifica dei 4 emoji, dispositivi da dimenticare, aggiornamenti.
+*EN: `hoppy mcp --install` lists the AI clients found on this computer and, once you confirm,
+registers Hoppy's MCP server with them (`--print-config` for any other); the AI asks, you
+confirm.* Dettagli:
+[`docs/platforms/desktop-links-mcp.md`](docs/platforms/desktop-links-mcp.md) ·
+registro MCP: [`server.json`](server.json).
 
 ## Per chi sviluppa (umani e agenti AI)
 

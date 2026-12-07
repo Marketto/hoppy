@@ -1,11 +1,12 @@
 ---
 name: hoppy-linux
-description: Use for the Ubuntu/Linux desktop experience - hoppyw on Linux (panel icon via StatusNotifierItem, notifications, zenity/kdialog dialogs, jingle, update check), the Nautilus/Nemo/Dolphin "Send with Hoppy" entries, autostart, and the .deb package.
+description: Use for the Ubuntu/Linux desktop experience - hoppyw on Linux (panel icon via StatusNotifierItem, notifications, zenity/kdialog dialogs, jingle, update check), the home window, the "Send with Hoppy" entries of every file manager (Nautilus extension, Nemo, Dolphin, Thunar, Caja, PCManFM-Qt, elementary contract), desktop-environment support (GNOME, KDE, XFCE, MATE, LXQt, Budgie, Cinnamon, Unity, Pantheon, COSMIC), autostart, and the .deb package.
 ---
 
 # Linux desktop
 
-UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/0007-linux-desktop.md`.
+UX, files, the per-desktop support matrix and test plan: `docs/platforms/linux.md`.
+Decision: `docs/decisions/0007-linux-desktop.md`.
 
 ## Where things are
 
@@ -17,17 +18,21 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 | Notifications (zbus) | `crates/hoppy-cli/src/linux/notify.rs` |
 | zenity/kdialog argv builders (incl. the verification dialog with Pango markup) | `crates/hoppy-cli/src/linux/dialog.rs` |
 | Send window (wry/tao on WebKitGTK, shared with Windows/macOS; ADR 0011) | `crates/hoppy-cli/src/sendui/` |
-| Theme choice + OS signals (`gsettings`) | `crates/hoppy-cli/src/theme.rs`, `crates/hoppy-cli/src/linux/mod.rs` (`system_look`) |
+| Theme choice + OS look (portal → kdeglobals/xfconf → gsettings) | `crates/hoppy-cli/src/theme.rs`, `crates/hoppy-cli/src/linux/look.rs` |
+| Home window (app opened while running / no panel icon host) | `sendui/dialog.rs` (`HomePage`, `HOME_*`), `sendui/host.rs` (`show_home`), `gui/tray.rs` (`Ctx::show_home`, `check_panel`, `home_to_menu`), `linux/sni.rs` (`host_present`) |
 | Verification dialog model (shared) | `crates/hoppy-cli/src/verify.rs` |
 | Self-update (.deb via pkexec, Mac app swap, relaunch helper) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui/update_ui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
-| Links, messages, control channel, MCP, *Connect to Claude Code…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
-| Per-user right-click entries, launcher, autostart | `crates/hoppy-cli/src/linux/integration.rs` |
+| Links, messages, control channel, MCP, *Connect an AI…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
+| Per-user right-click entries, launcher, autostart (+ `check_entry`, the .desktop shape test) | `crates/hoppy-cli/src/linux/integration.rs` |
+| System-wide entries in the .deb: Nautilus extension, elementary contract | `apps/linux/hoppy-nautilus.py`, `apps/linux/hoppy.contract` |
 | Jingle players / curl+wget | `crates/hoppy-cli/src/linux/sound.rs`, `crates/hoppy-cli/src/unix/http.rs` (shared with macOS) |
 | Package launcher (kept equal to `integration::launcher_entry` by a test) | `apps/linux/hoppy.desktop` |
 | Icons (generated: `python3 tools/gen_icons.py --linux`) | `assets/brand/linux/` |
 | .deb metadata | `crates/hoppy-cli/Cargo.toml` (`[package.metadata.deb]`) |
-| Release job (`Hoppy-linux-amd64.deb`, ubuntu-22.04) | `.github/workflows/release.yml` |
+| Release job (`Hoppy-linux-{amd64,arm64}.deb`, ubuntu-22.04 + ubuntu-22.04-arm) | `.github/workflows/release.yml` |
+| AppStream metainfo (App Center / Software / Discover page) | `apps/linux/app.hoppy.Hoppy.metainfo.xml` |
+| .deb install test (clean 22.04/24.04 containers) | `ci.yml` jobs `deb` + `deb-install`, `tools/ci-deb-check.sh` |
 
 ## Rules
 
@@ -63,14 +68,23 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
   re-hashed in a root-only folder. Programs by absolute path, never `which`/`PATH`; never
   sudo or a setuid helper; values to `/bin/sh` only as positional parameters.
 - Integration files carry `integration::MARKER`; never overwrite or delete a file without it.
-- Asset names are a contract (`docs/release.md`): `Hoppy-linux-amd64.deb`, `SHA256SUMS.txt`.
+  Every entry runs `hoppyw send -- FILES` (argv, no shell); never edit shared user files
+  (Thunar `uca.xml`). One entry per file manager: the Nautilus script only without the
+  extension, the file-manager action `NotShowIn=MATE` (Caja has the script).
+- Windows' WM_CLASS / Wayland app_id is `hoppyw` (`integration::WM_CLASS` =
+  `StartupWMClass`); renaming the binary or setting a GTK app id must change both.
+- qarma/yad only draw lists, pickers and errors (`dialog::question_choice`): the accept
+  question needs zenity/kdialog's Decline default.
+- Asset names are a contract (`docs/release.md`): `Hoppy-linux-amd64.deb`, `Hoppy-linux-arm64.deb`
+  (self-update picks by CPU: `update::DEB_ASSET`), `SHA256SUMS.txt`.
 
 ## Verify
 
 `python3 tools/dev.py check` (Linux unit tests included), `cargo build --release -p hoppy`,
 `cargo deb -p hoppy --no-build && dpkg-deb -c target/debian/*.deb`. Send window:
 `xvfb-run -a target/debug/hoppyw --smoke-test-window` (every screen × theme) and
-`python3 tools/sendui_audit.py` (axe-core in Chromium). Scripted end-to-end
+`python3 tools/sendui_audit.py` (axe-core in Chromium; includes the home page). Generated
+entries are checked by `desktop-file-validate` in the tests when installed. Scripted end-to-end
 runs need a private session bus (`dbus-run-session`) and a notification server/tray host
 (a fake one is fine; GNOME-specific behaviour still needs a real desktop: see the test
 plan in `docs/platforms/linux.md`). Real zenity renders under `Xvfb` (with

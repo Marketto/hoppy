@@ -8,6 +8,8 @@ pub struct PromptUi {
     /// Tests only (`hoppy receive --accept-control-links`): answer yes without asking.
     pub auto_yes: bool,
     pub asking: Arc<AtomicBool>,
+    /// `--dir` (for `received`).
+    pub receive_dir: Option<PathBuf>,
 }
 
 /// The trust line of a consent question, and the §8.4 warning when not verified.
@@ -140,6 +142,50 @@ impl ControlUi for PromptUi {
 
     fn notify(&self, text: &str) {
         println!("{text}");
+    }
+
+    fn receive_dir(&self) -> Option<PathBuf> {
+        self.receive_dir.clone()
+    }
+
+    fn confirm_forget(&self, id: &str, entry: &TrustEntry, requested_by: &str) -> Consent {
+        if self.auto_yes {
+            return Consent::No; // the test bypass is for links only
+        }
+        let body = format!(
+            "{} asks to forget {} (id {}, {}).\nIt becomes a new device: its next transfer is \
+             asked again and it must be verified again.",
+            requester_label(requested_by),
+            display_name(&entry.name),
+            crate::display_text(id, 64),
+            if entry.verified {
+                "verified"
+            } else {
+                "not verified"
+            },
+        );
+        self.ask("Hoppy — forget a device?", &body, None)
+            .allowed()
+            .into()
+    }
+
+    fn can_confirm_code(&self) -> bool {
+        !self.auto_yes
+    }
+
+    fn confirm_code(&self, device: &PeerKey, sas: &Sas) -> Consent {
+        let body = format!(
+            "An AI assistant shows you the verification code of your last connection with {}:\n\
+             \n    {}   ({})\n\nDoes {} show the SAME 4 emoji for that connection? Answer yes \
+             only if you compared them yourself.",
+            display_name(&device.name),
+            sas.text,
+            sas.words(false).join(", "),
+            display_name(&device.name),
+        );
+        self.ask("Hoppy — do the 4 emoji match?", &body, None)
+            .allowed()
+            .into()
     }
 }
 

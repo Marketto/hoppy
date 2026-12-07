@@ -38,6 +38,14 @@
 //! entries after `after` (of `channel` only, when given) and changes nothing (UIs). Entries
 //! with `kind: "files"` note files delivered on a channel (`names`, `paths`, empty `text`).
 //!
+//! For AI clients (`assist.rs`, MCP tools of the same purpose): `received {limit}` (recent
+//! files in the receive folder, read-only), `trusted` (the trust store), `forget {device}`
+//! (asks the local user, [`ControlUi::confirm_forget`], default no), `verify_code {device}`
+//! (the 4 emoji of the last session this channel ran with it; only the **human** can confirm
+//! them, [`ControlUi::confirm_code`]: nothing here marks a device verified on its own),
+//! `update {refresh?}` (availability only; never downloads), `settings` and `settings_set
+//! {theme?, sound?}` (only these harmless preferences in `device.json`).
+//!
 //! Consent rules: `link_open` from this channel **always** asks the local user first
 //! ([`ControlUi::confirm_ai_link`], showing who asked and the trust state); the peer's user
 //! is asked too (spec §8.3). For `requested_by: "ai"`: a device name resolves only among
@@ -86,8 +94,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use hoppy_core::protocol::{new_token, tokens_equal};
 use hoppy_core::{
     Discovery, Error, InboxEntry, InboxKind, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome,
-    LinkSendOutcome, Local, Peer, Progress, SendOutcome, TextKind, TrustState, close_link,
-    open_link_split, send_files_on_channel, send_files_on_link, send_message, send_to_peer,
+    LinkSendOutcome, Local, Peer, PeerKey, Progress, Sas, SendOutcome, TextKind, TrustEntry,
+    TrustState, close_link, open_link_split, send_files_on_channel, send_files_on_link,
+    send_message, send_to_peer,
 };
 use serde_json::{Value, json};
 
@@ -182,6 +191,50 @@ pub trait ControlUi: Send + Sync {
             display_name(&link.peer_name)
         ));
     }
+    /// Where received files go (`received`); `None` = [`crate::default_receive_dir`].
+    fn receive_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The app's last update check (the tray's), if any. `None`: the `update` command checks
+    /// itself (at most once an hour).
+    fn update_status(&self) -> Option<UpdateStatus> {
+        None
+    }
+    /// A program (`requested_by`) asks to forget the remembered device `id` (`entry`).
+    /// Blocking; ask the local user, the safe answer first. Default: no.
+    fn confirm_forget(&self, _id: &str, _entry: &TrustEntry, _requested_by: &str) -> Consent {
+        Consent::No
+    }
+    /// [`Self::confirm_code`] is implemented (else the AI is told how the user verifies).
+    fn can_confirm_code(&self) -> bool {
+        false
+    }
+    /// Spec §7.6: show the 4 emoji of a session with `device` and ask the **local user** whether
+    /// the other screen shows the same ("They match" → verified, locally). Blocking, called on
+    /// its own thread. Default: no.
+    fn confirm_code(&self, _device: &PeerKey, _sas: &Sas) -> Consent {
+        Consent::No
+    }
+    /// After a "They match" of [`Self::confirm_code`]: `name` (already cleaned) is verified,
+    /// or saving that failed (`Err`: why). Default: [`Self::notify`] in English; the tray words
+    /// it in its own language.
+    fn code_verified(&self, name: &str, result: Result<(), String>) {
+        self.notify(&match result {
+            Ok(()) => format!("✓ {name} is verified"),
+            Err(e) => format!("{name} was not verified: {e}"),
+        });
+    }
+    /// `device.json` changed through this channel (theme, sound): reload it if cached.
+    fn settings_changed(&self) {}
+}
+
+/// An update check's answer ([`ControlUi::update_status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateStatus {
+    /// The newer version available; `None` = up to date.
+    pub latest: Option<String>,
+    /// When it was checked (Unix seconds).
+    pub checked_unix: u64,
 }
 
 /// What [`ControlUi::confirm_ai_files`] asks about. Paths are canonical (symlinks resolved).
@@ -323,6 +376,17 @@ pub struct ControlState {
     pub ui: Arc<dyn ControlUi>,
     /// What the local user said "don't ask again until Hoppy closes" to (memory only).
     allowed: Allowances,
+    /// The last verification code seen per device id, from sessions this channel ran.
+    codes: std::sync::Mutex<std::collections::HashMap<String, SeenCode>>,
+    /// The `update` command's own last check attempt (when the UI has none): its time and
+    /// answer, or the error (failed attempts count too, see [`assist::UPDATE_MIN_GAP`]).
+    update_cache: std::sync::Mutex<Option<(Instant, Result<UpdateStatus, String>)>>,
+    /// An `update` check is on the network now (one at a time).
+    update_busy: AtomicBool,
+    /// Folder of `device.json` (`None` = [`config::state_dir`]; tests use a temp folder).
+    state_dir: Option<PathBuf>,
+    /// A [`ControlUi::confirm_code`] question is open.
+    code_asking: Arc<AtomicBool>,
 }
 
 impl ControlState {
@@ -343,7 +407,18 @@ impl ControlState {
             local,
             ui,
             allowed: Allowances::default(),
+            codes: Default::default(),
+            update_cache: Default::default(),
+            update_busy: AtomicBool::new(false),
+            state_dir: None,
+            code_asking: Arc::default(),
         })
+    }
+
+    /// Settings live in `dir` instead of [`config::state_dir`] (tests).
+    pub fn with_state_dir(mut self, dir: PathBuf) -> Self {
+        self.state_dir = Some(dir);
+        self
     }
 
     fn links(&self) -> &hoppy_core::Links {
@@ -364,6 +439,7 @@ pub fn start_for(
 // One file per area; each starts with `use super::*`, and the glob imports below keep every
 // `crate::control::NAME` path working.
 mod ai_rules;
+mod assist;
 mod client;
 mod commands;
 mod prompt_ui;
@@ -372,6 +448,7 @@ mod server;
 mod test_util;
 
 pub use ai_rules::*;
+pub use assist::*;
 pub use client::*;
 pub use commands::*;
 pub use prompt_ui::*;

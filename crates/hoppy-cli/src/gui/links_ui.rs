@@ -1,5 +1,6 @@
 //! Links, messages and the control channel in the tray (spec §8, ADR 0012): link pages and
-//! vocabulary, AI confirmations (`ai_link_dialog`, `ai_files_dialog`), `LinkCtx`, `GuiControlUi`.
+//! vocabulary, AI confirmations (`ai_link_dialog`, `ai_files_dialog`, `forget_ask_dialog`,
+//! `code_ask_dialog`), "Connect an AI…" pages, `LinkCtx`, `GuiControlUi`.
 
 use super::*;
 
@@ -276,7 +277,125 @@ pub fn ai_files_dialog(s: &Strings, device: &Peer, ask: &AiFiles) -> DialogView 
     }
 }
 
-/// What "Connect to Claude Code…" shows: done, or the command to paste (with Copy).
+/// A program (`requested_by`: `"ai"` or a command) asks to forget `name`
+/// (`ControlUi::confirm_forget`): "No" first (also on close/timeout), shown without taking the
+/// keyboard.
+pub fn forget_ask_dialog(s: &Strings, name: &str, requested_by: &str) -> DialogView {
+    let who = if requested_by == "ai" {
+        s.ai_link_who_ai
+    } else {
+        s.ai_link_who_cli
+    };
+    DialogView {
+        title: fill(s.forget_title, &[("name", name)]),
+        text: fill(s.forget_ask_text, &[("who", who)]),
+        buttons: vec![
+            (BTN_CLOSE, s.ai_link_no.to_owned()),
+            (BTN_FORGET, s.forget.to_owned()),
+        ],
+        timeout: Some(ASK_TIMEOUT),
+        kind: DialogKind::Warning,
+        ..Default::default()
+    }
+}
+
+/// The 4 emoji an AI asked the user to compare (`ControlUi::confirm_code`, spec §7.6): "Not
+/// now" first (also on close/timeout), "They match" second; shown without taking the
+/// keyboard. `known`: the device is remembered (else new).
+pub fn code_ask_dialog(s: &Strings, name: &str, known: bool, sas: &Sas) -> DialogView {
+    let state = if known {
+        TrustState::Known
+    } else {
+        TrustState::New
+    };
+    DialogView {
+        title: fill(s.code_ask_title, &[("name", name)]),
+        text: fill(
+            s.code_ask_text,
+            &[("name", name), ("state", state_word(s, Some(state)))],
+        ),
+        code: Some(CodeView::new(sas, s.italian)),
+        buttons: vec![
+            (BTN_CLOSE, pages::texts(s.italian).not_now.to_owned()),
+            (BTN_MATCH, s.match_only.to_owned()),
+        ],
+        timeout: Some(ASK_TIMEOUT),
+        kind: DialogKind::Warning,
+        ..Default::default()
+    }
+}
+
+/// One AI app's result of "Connect an AI…" (from `claude_setup::Outcome`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiResult {
+    /// `Outcome::line_with` (may hold several lines: an error, then what to paste).
+    pub line: String,
+    pub ok: bool,
+    /// What to paste by hand (`claude_setup::manual_snippet`), for a failure.
+    pub snippet: Option<String>,
+}
+
+impl AiResult {
+    /// `hoppy`: the CLI path (`None`: unknown, no snippet); the line in `s`'s language.
+    pub fn of(s: &Strings, o: &claude_setup::Outcome, hoppy: Option<&std::path::Path>) -> Self {
+        AiResult {
+            line: o.line_with(&s.ai_words),
+            ok: o.ok(),
+            snippet: (!o.ok())
+                .then(|| hoppy.map(|h| claude_setup::manual_snippet(o.client, h)))
+                .flatten(),
+        }
+    }
+}
+
+/// The summary of "Connect an AI…": one line per app (`Outcome::line`), then how to start
+/// using it; the first failure's text to paste goes in the Copy box (its line keeps only
+/// the first line).
+pub fn ai_setup_page(s: &Strings, results: &[AiResult]) -> DialogPage {
+    let any_ok = results.iter().any(|r| r.ok);
+    let copy_from = results.iter().position(|r| !r.ok && r.snippet.is_some());
+    let mut text: Vec<String> = results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let lines: Vec<String> = r
+                .line
+                .lines()
+                .take(if Some(i) == copy_from { 1 } else { usize::MAX })
+                .map(|l| display_text(l, SHOW_TEXT_MAX))
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines.join("\n")
+        })
+        .collect();
+    if any_ok {
+        text.push(String::new());
+        text.push(s.ai_done_ok.to_owned());
+    }
+    let copy = copy_from.and_then(|i| results[i].snippet.clone());
+    DialogPage {
+        kind: if any_ok {
+            DialogKind::Info
+        } else {
+            DialogKind::Error
+        },
+        title: s.ai_done_title.to_owned(),
+        text: text.join("\n"),
+        note: if copy.is_some() {
+            s.ai_done_failed.to_owned()
+        } else {
+            String::new()
+        },
+        code: None,
+        buttons: vec![(BTN_CLOSE, s.close.to_owned())],
+        timeout_secs: None,
+        copy,
+        remember: None,
+    }
+}
+
+/// What "Connect an AI…" shows when no AI app was found (Claude Code's `claude mcp add`):
+/// done, or the command to paste (with Copy).
 pub fn claude_setup_page(s: &Strings, setup: &Setup) -> DialogPage {
     let (kind, text, note, copy) = match setup {
         Setup::Added { .. } => (DialogKind::Info, s.claude_added, String::new(), None),
@@ -575,6 +694,10 @@ pub(super) struct GuiControlUi {
     pub(super) link: Arc<LinkCtx>,
     /// Shared with `GuiReceiver`: one question at a time.
     pub(super) asking: Arc<AtomicBool>,
+    /// The tray's update checks (`update_status`).
+    pub(super) updates: Arc<Mutex<Updates>>,
+    /// The tray's workers (`settings_changed`: reload device.json, re-theme the home window).
+    pub(super) ctx: Ctx,
 }
 
 impl GuiControlUi {
@@ -638,6 +761,22 @@ impl ControlUi for GuiControlUi {
         self.push(link_opened_notice(self.s, link));
     }
 
+    fn code_verified(&self, name: &str, result: Result<(), String>) {
+        let (text, error) = match result {
+            Ok(()) => (fill(self.s.code_ask_verified, &[("name", name)]), false),
+            Err(e) => (
+                fill(self.s.code_ask_failed, &[("name", name), ("error", &e)]),
+                true,
+            ),
+        };
+        self.push(Notice {
+            title: "Hoppy".to_owned(),
+            text: display_text(&text, SHOW_TEXT_MAX),
+            error,
+            action: BalloonAction::Nothing,
+        });
+    }
+
     fn link_closed(&self, link: &Link) {
         self.push(Notice {
             title: fill(
@@ -648,6 +787,47 @@ impl ControlUi for GuiControlUi {
             error: false,
             action: BalloonAction::Nothing,
         });
+    }
+
+    fn update_status(&self) -> Option<UpdateStatus> {
+        lock(&self.updates).status()
+    }
+
+    /// "Forget X?" (default No); the control state forgets on yes.
+    fn confirm_forget(&self, _id: &str, entry: &TrustEntry, requested_by: &str) -> Consent {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log("control: forget refused (another question is open)");
+            return Consent::No;
+        };
+        let view = forget_ask_dialog(self.s, &display_name(&entry.name), requested_by);
+        let answer =
+            Consent::from(host::show_dialog(&view, &DialogLive::new()) == Some(BTN_FORGET));
+        diag::log(format!(
+            "control: {requested_by} asked to forget a device: {answer:?}"
+        ));
+        answer
+    }
+
+    fn can_confirm_code(&self) -> bool {
+        true
+    }
+
+    /// The 4 emoji with "They match" (default "Not now"); the control state marks the device
+    /// verified on yes, then notifies.
+    fn confirm_code(&self, device: &PeerKey, sas: &Sas) -> Consent {
+        let Some(_asking) = DialogGuard::try_take(&self.asking) else {
+            diag::log("control: code comparison not shown (another question is open)");
+            return Consent::No;
+        };
+        let known = self.link.local.trust.get(&device.id).is_some();
+        let view = code_ask_dialog(self.s, &display_name(&device.name), known, sas);
+        let answer = Consent::from(host::show_dialog(&view, &DialogLive::new()) == Some(BTN_MATCH));
+        diag::log(format!("control: code comparison asked: {answer:?}"));
+        answer
+    }
+
+    fn settings_changed(&self) {
+        self.ctx.settings_changed();
     }
 }
 
@@ -857,6 +1037,69 @@ mod tests {
             MessageAnswer::Accept
         );
         assert_eq!(host::message_answer(None), MessageAnswer::Decline);
+    }
+
+    #[test]
+    fn control_questions_default_to_no() {
+        let v = forget_ask_dialog(&IT, "PC-B", "ai");
+        assert_eq!(v.default_id(), BTN_CLOSE);
+        assert_eq!(v.buttons[1].0, BTN_FORGET);
+        assert_eq!(v.kind, DialogKind::Warning, "does not take the keyboard");
+        assert_eq!(v.timeout, Some(ASK_TIMEOUT));
+        assert_eq!(v.title, "Dimenticare «PC-B»?");
+        assert!(v.text.starts_with("Claude Code"));
+        assert!(
+            forget_ask_dialog(&EN, "PC-B", "cli")
+                .text
+                .starts_with("A command")
+        );
+        let v = code_ask_dialog(&EN, "PC-B", true, &Sas::from_value(0));
+        assert_eq!(v.default_id(), BTN_CLOSE);
+        assert_eq!(v.buttons[0].1, "Not now");
+        assert_eq!(v.buttons[1], (BTN_MATCH, "They match".to_owned()));
+        assert_eq!(v.kind, DialogKind::Warning);
+        assert_eq!(v.code.as_ref().unwrap().emoji.len(), 4);
+        assert!(
+            v.text.contains("PC-B (seen before, not verified)"),
+            "{}",
+            v.text
+        );
+        let new = code_ask_dialog(&IT, "PC-B", false, &Sas::from_value(0));
+        assert!(new.text.contains("dispositivo nuovo"));
+    }
+
+    #[test]
+    fn ai_setup_summary() {
+        let ok = AiResult {
+            line: "✓ Cursor: added (/home/u/.cursor/mcp.json)".into(),
+            ok: true,
+            snippet: None,
+        };
+        let failed = AiResult {
+            line: "✗ VS Code: /x/mcp.json: not plain JSON. Add this by hand:\n{\"servers\":{}}"
+                .into(),
+            ok: false,
+            snippet: Some("{\"servers\":{}}".into()),
+        };
+        let p = ai_setup_page(&EN, &[ok.clone(), failed.clone()]);
+        assert_eq!(p.kind, DialogKind::Info);
+        assert_eq!(p.copy.as_deref(), Some("{\"servers\":{}}"));
+        assert!(p.text.starts_with("✓ Cursor: added"));
+        assert!(
+            p.text.contains("Add this by hand:\n\nRestart the AI app"),
+            "{}",
+            p.text
+        );
+        assert!(!p.note.is_empty());
+        let p = ai_setup_page(&IT, &[ok]);
+        assert_eq!((p.copy, p.note.as_str()), (None, ""));
+        assert!(p.text.contains("Riavvia"));
+        let p = ai_setup_page(&EN, &[failed.clone(), failed]);
+        assert_eq!(p.kind, DialogKind::Error);
+        assert!(!p.text.contains("Restart"));
+        // The second failure keeps its snippet in the text.
+        assert!(p.text.ends_with("{\"servers\":{}}"), "{}", p.text);
+        assert!(pages::Page::Dialog(p).valid());
     }
 
     #[test]

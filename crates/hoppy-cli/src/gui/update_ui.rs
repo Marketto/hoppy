@@ -40,6 +40,8 @@ pub(super) struct Updates {
     checking: bool,
     /// When the last check started (wall clock; failed checks count too).
     last_check: Option<SystemTime>,
+    /// When the last check that got an answer started (for `ControlUi::update_status`).
+    answered: Option<SystemTime>,
     /// "Check for updates" was picked: the running/next check answers with a balloon.
     manual: bool,
     /// That answer, waiting for the UI thread.
@@ -75,6 +77,9 @@ impl Updates {
     /// Records the result of a check; true when the UI thread has something to show.
     fn finish_check(&mut self, result: Result<Option<update::Release>, String>) -> bool {
         self.checking = false;
+        if result.is_ok() {
+            self.answered = self.last_check;
+        }
         let mut news = false;
         if let Ok(Some(release)) = &result
             && self.available.as_ref() != Some(release)
@@ -100,6 +105,20 @@ impl Updates {
             news = true;
         }
         news
+    }
+}
+
+impl Updates {
+    /// The last answered check, for the control channel (`update` / MCP
+    /// `check_for_updates`); `None` = never (it then checks itself).
+    pub(super) fn status(&self) -> Option<UpdateStatus> {
+        let at = self.answered?;
+        Some(UpdateStatus {
+            latest: self.available.as_ref().map(|r| r.version.to_string()),
+            checked_unix: at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        })
     }
 }
 
@@ -388,12 +407,21 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let min = |m: u64| t0 + Duration::from_secs(m * 60);
         let mut u = Updates::default();
+        assert_eq!(u.status(), None, "never checked");
         assert!(u.claim_check(Scheduled, t0));
         // One at a time.
         assert!(!u.claim_check(MenuOpened, t0));
         assert!(!u.manual);
+        assert_eq!(u.status(), None, "still checking");
         assert!(!u.finish_check(Ok(None))); // up to date, nobody asked: nothing to show
         assert_eq!(u.last_check, Some(t0));
+        assert_eq!(
+            u.status(),
+            Some(UpdateStatus {
+                latest: None,
+                checked_unix: 1_800_000_000
+            })
+        );
         // Menu opens and wake-ups: at most every 10 minutes.
         assert!(!u.claim_check(MenuOpened, min(5)));
         assert!(!u.claim_check(Resumed, min(9)));

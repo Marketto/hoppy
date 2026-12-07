@@ -1,8 +1,17 @@
-//! Registers `hoppy mcp` with Claude Code (ADR 0012 §5): `hoppy mcp --install`
-//! ([`register_with_claude_code`], English text) and the tray's "Link to Claude Code" item
-//! ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN). Runs `claude mcp add --scope user hoppy -- <hoppy> mcp`,
-//! where `<hoppy>` is the console CLI next to the running binary (Windows: `hoppy.exe`
-//! next to `hoppyw.exe`; macOS: `Hoppy.app/Contents/MacOS/hoppy`; Linux: `/usr/bin/hoppy`).
+//! Registers `hoppy mcp` with AI clients (ADR 0012 §5; the tray's *Connect an AI…* and
+//! `hoppy mcp --install`). Claude Code: `claude mcp add --scope user hoppy -- <hoppy> mcp`
+//! ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN);
+//! Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI and Windsurf: their own settings
+//! files, merged safely (`clients.rs`: [`detect_clients`], [`install`], [`uninstall`],
+//! [`run_cli`] for `hoppy mcp --install|--uninstall [CLIENT…]`, [`generic_config`] for
+//! `--print-config`). `<hoppy>` is the console CLI next to the running binary (Windows:
+//! `hoppy.exe` next to `hoppyw.exe`; macOS: `Hoppy.app/Contents/MacOS/hoppy`; Linux:
+//! `/usr/bin/hoppy`), always as an absolute path.
+
+mod clients;
+mod ojson;
+
+pub use clients::*;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -113,11 +122,31 @@ fn quote_windows(s: &str) -> String {
 /// the places its installer uses (`~/.local/bin`, `~/.claude/local`), or, on macOS, where
 /// Homebrew/npm put it (a menu-bar app gets a minimal `PATH` from launchd).
 pub fn find_claude() -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd", "claude.bat", "claude"]
-    } else {
-        &["claude"]
-    };
+    find_program(&["claude"])
+}
+
+/// One of `names` (Windows: also with `.exe`, `.cmd`, `.bat`) on `PATH`, in `~/.local/bin`,
+/// `~/.claude/local` or, on macOS, Homebrew's folders.
+pub fn find_program(names: &[&str]) -> Option<PathBuf> {
+    let names: Vec<String> = names
+        .iter()
+        .flat_map(|n| {
+            if cfg!(windows) {
+                ["exe", "cmd", "bat", ""]
+                    .iter()
+                    .map(|ext| {
+                        if ext.is_empty() {
+                            (*n).to_owned()
+                        } else {
+                            format!("{n}.{ext}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![(*n).to_owned()]
+            }
+        })
+        .collect();
     // Empty or relative `PATH` entries would resolve against the current folder: skipped.
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
@@ -166,6 +195,24 @@ fn run_claude(claude: &Path, args: &[OsString]) -> Result<(bool, String)> {
     Ok((out.status.success(), text.trim().to_string()))
 }
 
+/// Claude Code's user `hoppy` entry (`claude mcp get hoppy`): `None` when there is none.
+fn claude_entry(claude: &Path) -> Result<Option<ClaudeEntry>> {
+    let args: Vec<OsString> = ["mcp", "get", SERVER_NAME]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let (ok, text) = run_claude(claude, &args)?;
+    if ok {
+        return Ok(Some(parse_claude_get(&text)));
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("no mcp server found") {
+        Ok(None)
+    } else {
+        bail!("`claude mcp get {SERVER_NAME}` failed: {text}")
+    }
+}
+
 /// What [`setup_claude_code`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setup {
@@ -196,7 +243,30 @@ pub fn setup_claude_code() -> Result<Setup> {
             command,
         });
     }
-    // Replace the old entry: the path may have changed (update, reinstall).
+    // Replace the old entry (the path may have changed: update, reinstall), only if it is
+    // Hoppy's: another server called "hoppy" is never removed.
+    match claude_entry(&claude)? {
+        Some(ClaudeEntry::Ours) => {}
+        Some(ClaudeEntry::NotOurs(_)) => {
+            return Ok(Setup::Failed {
+                detail: format!(
+                    "Claude Code already has a different MCP server called \"{SERVER_NAME}\": \
+                     rename or remove it first"
+                ),
+                command,
+            });
+        }
+        // "already exists" but no entry found: something is off, never remove blindly.
+        Some(ClaudeEntry::Unknown) | None => {
+            return Ok(Setup::Failed {
+                detail: format!(
+                    "Claude Code already has an MCP server called \"{SERVER_NAME}\" and \
+                     `claude mcp get {SERVER_NAME}` could not tell whether it is Hoppy's"
+                ),
+                command,
+            });
+        }
+    }
     let remove: Vec<OsString> = ["mcp", "remove", "--scope", "user", SERVER_NAME]
         .into_iter()
         .map(OsString::from)
@@ -211,25 +281,6 @@ pub fn setup_claude_code() -> Result<Setup> {
             command,
         }
     })
-}
-
-/// [`setup_claude_code`] for `hoppy mcp --install`. `Ok` carries a message for the user,
-/// also when `claude` is not installed (then it says what to paste).
-pub fn register_with_claude_code() -> Result<String> {
-    match setup_claude_code()? {
-        Setup::Added { cli } => Ok(format!(
-            "Hoppy is now available in Claude Code (MCP server \"{SERVER_NAME}\": {} mcp). \
-             Start a new Claude Code session to use it; Hoppy must be running (tray or \
-             `hoppy receive`).",
-            cli.display()
-        )),
-        Setup::NoClaude { command } => Ok(format!(
-            "Claude Code (the `claude` command) was not found. After installing it, run:\n  {command}"
-        )),
-        Setup::Failed { detail, command } => {
-            bail!("`claude mcp add` failed: {detail}\nRun it by hand:\n  {command}")
-        }
-    }
 }
 
 #[cfg(test)]

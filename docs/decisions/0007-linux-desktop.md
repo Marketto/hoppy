@@ -64,3 +64,18 @@ Other copies keep the portal link. The protocol v1 verification UI (ADR 0010) us
 with Pango markup for the large emoji and a QR code drawn with Unicode half blocks; zenity
 dialogs cannot change while open, so the code toggle and the ✓ after a QR scan re-open them.
 Details: `docs/platforms/linux.md` "Updates" and "Device verification".
+
+## Amendment (2026-12-07): every Ubuntu flavour and desktop
+The product owner asked for the Ubuntu version to be as polished as the Mac one on the main
+desktop environments. Changes: a nautilus-python extension in the .deb gives Files a
+top-level "Send with Hoppy" (the Scripts entry is written only when the extension is not
+active); per-user entries for Thunar (Send To), Caja (Scripts) and the FreeDesktop
+file-manager actions (PCManFM-Qt) next to Nemo and Dolphin (KF5 and KF6), plus an
+elementary Files contract in the .deb; COSMIC Files has no extension mechanism ("Open with
+→ Hoppy"). Opening Hoppy from the apps shows a themed home window (sendui page, ADR 0011)
+instead of the "already running" notification, and a session without a StatusNotifierItem
+host gets a one-time hint (vanilla GNOME: the AppIndicator extension). Dark mode / high
+contrast come from the XDG Settings portal first, then kdeglobals / xfconf / gsettings.
+qarma/yad draw lists and pickers when zenity/kdialog are missing, never the accept question.
+The launcher's `StartupWMClass=hoppyw` matches the windows' WM_CLASS / Wayland app_id.
+Support matrix and per-desktop test plan: `docs/platforms/linux.md`.

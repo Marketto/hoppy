@@ -58,6 +58,7 @@ pub mod window {
         pub fn set_on_top(&self, _on: bool) {}
         pub fn close_after(&mut self, _delay: Duration) {}
         pub fn exit(&mut self) {}
+        pub fn reinit(&mut self, _init: &Init) {}
         pub fn waker(&self) -> Waker {
             Waker
         }
@@ -68,6 +69,7 @@ pub mod window {
         pub height: f64,
         pub take_focus: bool,
         pub clipboard: bool,
+        pub on_top: bool,
     }
     impl Options {
         pub const SEND: Options = Options {
@@ -75,6 +77,7 @@ pub mod window {
             height: 580.0,
             take_focus: true,
             clipboard: false,
+            on_top: true,
         };
     }
     pub fn run(
@@ -163,6 +166,11 @@ pub enum Action {
     Remember {
         on: bool,
     },
+    /// Checkbox `i` of a dialog's list of choices ([`View::picks`]) changed.
+    Toggle {
+        i: u32,
+        on: bool,
+    },
 }
 
 /// The legal screen's checkboxes (docs/legal/README.md).
@@ -208,7 +216,7 @@ pub fn parse_action(raw: &str) -> Option<Action> {
     };
     let fields = match map.get("t")?.as_str()? {
         "pick" | "choose" | "row" | "remember" => 2,
-        "tick" | "opt" => 3,
+        "tick" | "opt" | "toggle" => 3,
         _ => 1,
     };
     if map.len() != fields {
@@ -244,6 +252,8 @@ pub enum Screen {
     Message,
     /// Active links / trusted devices, one button per row.
     List,
+    /// The home window (Linux: Hoppy opened while it runs).
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -820,7 +830,8 @@ impl Flow {
             | Screen::LinkRequest
             | Screen::LinkOpen
             | Screen::Message
-            | Screen::List => {}
+            | Screen::List
+            | Screen::Home => {}
         }
         v
     }
@@ -1092,7 +1103,17 @@ pub struct View {
     pub footnote: String,
     /// "Don't ask again until Hoppy closes" ([`Action::Remember`]), above the buttons.
     pub remember: Option<RememberView>,
+    /// A list of checkboxes ([`Action::Toggle`]): the AI apps to connect.
+    pub picks: Option<PicksView>,
     pub buttons: Vec<Button>,
+}
+
+/// Checkboxes in a labelled group (real `<input type=checkbox>`, each with its label).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PicksView {
+    /// The group's legend.
+    pub label: String,
+    pub items: Vec<OptionView>,
 }
 
 /// The single checkbox of a dialog (a real `<input type=checkbox>` with its label).
@@ -1132,6 +1153,7 @@ impl Default for View {
             rows_label: String::new(),
             footnote: String::new(),
             remember: None,
+            picks: None,
             buttons: Vec::new(),
         }
     }
@@ -1303,7 +1325,7 @@ mod tests {
             let views = sample_views(s);
             let screens: std::collections::HashSet<_> =
                 views.iter().map(|(_, v)| v.screen).collect();
-            assert_eq!(screens.len(), 16, "every Screen variant");
+            assert_eq!(screens.len(), 17, "every Screen variant");
             for (name, v) in &views {
                 assert!(!v.title.is_empty(), "{name}");
                 assert!(!v.buttons.is_empty(), "{name}: a way out");
@@ -1415,6 +1437,17 @@ mod tests {
                 on: true
             })
         );
+        assert_eq!(
+            parse_action(r#"{"t":"toggle","i":2,"on":false}"#),
+            Some(Action::Toggle { i: 2, on: false })
+        );
+        for bad in [
+            r#"{"t":"toggle","i":2}"#,
+            r#"{"t":"toggle","i":2,"on":1}"#,
+            r#"{"t":"toggle","i":2,"on":true,"x":0}"#,
+        ] {
+            assert_eq!(parse_action(bad), None, "{bad}");
+        }
         for bad in [
             "",
             "null",

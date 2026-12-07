@@ -11,7 +11,7 @@ pub(super) fn requested_by(req: &Value) -> &str {
     }
 }
 
-fn str_arg<'a>(req: &'a Value, key: &str) -> Result<&'a str> {
+pub(super) fn str_arg<'a>(req: &'a Value, key: &str) -> Result<&'a str> {
     req[key]
         .as_str()
         .map(str::trim)
@@ -19,7 +19,7 @@ fn str_arg<'a>(req: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing \"{key}\""))
 }
 
-fn unix(t: std::time::SystemTime) -> u64 {
+pub(super) fn unix(t: std::time::SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -109,6 +109,13 @@ impl ControlState {
             "send_files" => self.send_files(req),
             "send_message" => self.send_message(req),
             "inbox" => self.inbox(req),
+            "received" => self.received(req),
+            "trusted" => Ok(self.trusted()),
+            "forget" => self.forget(req),
+            "verify_code" => self.verify_code(req),
+            "update" => Ok(self.update(req)),
+            "settings" => self.settings(),
+            "settings_set" => self.settings_set(req),
             "" => Err(anyhow!("missing \"cmd\"")),
             other => Err(anyhow!("unknown command {other:?}")),
         };
@@ -130,6 +137,10 @@ impl ControlState {
             "device": {"id": d.id, "name": d.name, "platform": d.platform},
             "fingerprint": self.local.fingerprint(),
             "receiving": self.discovery.transfer_port() != 0,
+            "receive_dir": self.receive_dir().map(|d| shown_path(&d)),
+            // v1 sessions are always encrypted (ADR 0010); plaintext only with v0 devices.
+            "encryption": {"protocol": "v1 Noise XX", "plaintext_with_old_devices": self.local.policy.allow_plaintext},
+            "update": self.update_known().map(|u| update_json(&u)),
             "links": self.links().table.list().len(),
             "inbox_last_seq": self.links().inbox.last_seq(),
             // Devices whose messages without a link arrive here without asking until this
@@ -199,7 +210,7 @@ impl ControlState {
     /// trusted device ([`Self::is_trusted`]) wins over unknown namesakes (for every
     /// requester), two trusted namesakes need the id, and an AI (`by == "ai"`) never gets a
     /// new device by name: it must give the exact id.
-    fn find_peer(&self, wanted: &str, by: &str) -> Result<Peer> {
+    pub(super) fn find_peer(&self, wanted: &str, by: &str) -> Result<Peer> {
         let w = wanted.to_lowercase();
         let deadline = Instant::now() + FIND_WAIT;
         let mut refreshed = false;
@@ -342,7 +353,8 @@ impl ControlState {
             terms.ai,
             &mut |p| {
                 if let Progress::Session(s) = p {
-                    code = s.sas.map(|s| s.text);
+                    code = s.sas.as_ref().map(|s| s.text.clone());
+                    self.note_session(&s);
                 }
             },
         )
@@ -468,9 +480,13 @@ impl ControlState {
                 let d = Some(&*self.discovery);
                 let out = match &channel {
                     Some(c) => {
-                        send_files_on_channel(c, &target.peer, &self.local, d, &paths, &mut |_| {})
+                        send_files_on_channel(c, &target.peer, &self.local, d, &paths, &mut |p| {
+                            self.note_progress(p)
+                        })
                     }
-                    None => send_to_peer(&target.peer, &self.local, d, &paths, &mut |_| {}),
+                    None => send_to_peer(&target.peer, &self.local, d, &paths, &mut |p| {
+                        self.note_progress(p)
+                    }),
                 }
                 .map_err(friendly)?;
                 if let SendOutcome::Declined(r) = out {
@@ -513,7 +529,12 @@ impl ControlState {
             channel.as_deref(),
             kind,
             text,
-            &mut |_| {},
+            // Without a link the other user is asked, with the code on screen.
+            &mut |p| {
+                if link.is_none() {
+                    self.note_progress(p)
+                }
+            },
         )
         .map_err(friendly)?;
         let link_id = link.map(|l| l.id.clone()).unwrap_or_default();

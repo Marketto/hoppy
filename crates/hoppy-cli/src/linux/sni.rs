@@ -51,6 +51,10 @@ pub fn mnemonic_safe(s: &str) -> String {
 
 struct PanelItem {
     tip: String,
+    /// "hoppy" when the icon is installed in the icon theme (the .deb): hosts then draw the
+    /// SVG at the panel's exact size (crisp in Plasma's and GNOME's panels at any scale);
+    /// else only the pixmaps.
+    icon_name: String,
     items: Vec<Item>,
     icons: Vec<ksni::Icon>,
     tx: Sender<TrayEvent>,
@@ -68,12 +72,17 @@ impl ksni::Tray for PanelItem {
         "Hoppy".into()
     }
 
+    fn icon_name(&self) -> String {
+        self.icon_name.clone()
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         self.icons.clone()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
+            icon_name: self.icon_name.clone(),
             title: self.tip.clone(),
             ..Default::default()
         }
@@ -157,6 +166,11 @@ impl Sni {
     pub fn spawn(tip: &str, tx: Sender<TrayEvent>) -> Result<Sni> {
         let item = PanelItem {
             tip: tip.to_owned(),
+            icon_name: if installed_icon() {
+                "hoppy".into()
+            } else {
+                String::new()
+            },
             items: Vec::new(),
             icons: [ICON_48, ICON_128]
                 .iter()
@@ -189,6 +203,43 @@ impl Drop for Sni {
     fn drop(&mut self) {
         self.handle.shutdown().wait();
     }
+}
+
+/// Hoppy's icon is in the hicolor theme (the .deb, or a per-user copy).
+fn installed_icon() -> bool {
+    let mut dirs = vec![
+        std::path::PathBuf::from("/usr/share/icons"),
+        std::path::PathBuf::from("/usr/local/share/icons"),
+    ];
+    dirs.extend(dirs::data_dir().map(|d| d.join("icons")));
+    dirs.iter()
+        .any(|d| d.join("hicolor/scalable/apps/hoppy.svg").is_file())
+}
+
+/// A StatusNotifierItem host is registered (KDE Plasma, GNOME with the AppIndicator
+/// extension, XFCE/LXQt/MATE/Budgie/Cinnamon panels with a tray applet, COSMIC's status
+/// area). Blocking D-Bus call: workers only. No session bus = false.
+pub fn host_present() -> bool {
+    let Ok(conn) = zbus::blocking::connection::Builder::session()
+        .and_then(|b| b.method_timeout(std::time::Duration::from_secs(2)).build())
+    else {
+        return false;
+    };
+    let reply = conn.call_method(
+        Some("org.kde.StatusNotifierWatcher"),
+        "/StatusNotifierWatcher",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(
+            "org.kde.StatusNotifierWatcher",
+            "IsStatusNotifierHostRegistered",
+        ),
+    );
+    reply
+        .ok()
+        .and_then(|m| m.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+        .and_then(|v| bool::try_from(&v).ok())
+        .unwrap_or(false)
 }
 
 /// PNG → SNI pixmap (ARGB32, network byte order).

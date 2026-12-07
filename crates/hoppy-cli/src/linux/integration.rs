@@ -4,19 +4,24 @@
 //!
 //! | What | File |
 //! | --- | --- |
-//! | Nautilus (Ubuntu Files): right-click → Scripts → "Send with Hoppy" | `~/.local/share/nautilus/scripts/<label>` |
-//! | Nemo (Linux Mint): right-click → "Send with Hoppy" | `~/.local/share/nemo/actions/hoppy.nemo_action` |
-//! | Dolphin (KDE): right-click → "Send with Hoppy" (top level) | `~/.local/share/kio/servicemenus/hoppy.desktop` |
+//! | Nautilus (Ubuntu Files): right-click → Scripts → "Send with Hoppy" (only without the .deb's nautilus-python extension, which adds a top-level entry) | `~/.local/share/nautilus/scripts/<label>` |
+//! | Nemo (Linux Mint, Cinnamon): right-click → "Send with Hoppy" | `~/.local/share/nemo/actions/hoppy.nemo_action` |
+//! | Dolphin (KDE Plasma 5 and 6): right-click → "Send with Hoppy" (top level) | `~/.local/share/kio/servicemenus/hoppy.desktop` |
+//! | Thunar (XFCE): right-click → Send To → "Hoppy" | `~/.local/share/Thunar/sendto/hoppy.desktop` |
+//! | Caja (MATE): right-click → Scripts → "Send with Hoppy" | `~/.config/caja/scripts/<label>` |
+//! | PCManFM-Qt (LXQt), PCManFM and other file managers of the FreeDesktop file-manager actions spec: right-click → "Send with Hoppy" | `~/.local/share/file-manager/actions/hoppy.desktop` |
 //! | App launcher, "Open with → Hoppy", drop on the dock icon (only without the .deb's) | `~/.local/share/applications/hoppy.desktop` |
 //! | Tray at login | `~/.config/autostart/hoppy.desktop` |
 //!
 //! Autostart is created only by `hoppy install` and the tray's very first run; upgrades
 //! refresh it only if it still exists, and never touch one the user disabled
-//! (`Hidden=true`, `X-GNOME-Autostart-enabled=false`, e.g. GNOME "Startup Applications").
+//! (`Hidden=true`, `X-GNOME-Autostart-enabled=false`, `X-MATE-Autostart-enabled=false`).
 //!
 //! Every file carries `MARKER`; uninstall removes only files that have it, and install
 //! never overwrites a file without it (the user's own). Paths go into the files quoted
-//! for their format (`exec_arg`, `shell_quote`), never raw.
+//! for their format (`exec_arg`, `shell_quote`), never raw. Every entry runs
+//! `hoppyw send -- FILES` (absolute paths from `%F`; the scripts get names relative to the
+//! folder, hence the `--`), so any file name is a file, never an option.
 
 use std::fs;
 use std::io::Write;
@@ -56,11 +61,20 @@ impl Places {
     fn script(&self, name: &str) -> PathBuf {
         self.data.join("nautilus/scripts").join(name)
     }
+    fn caja(&self, name: &str) -> PathBuf {
+        self.config.join("caja/scripts").join(name)
+    }
     fn nemo(&self) -> PathBuf {
         self.data.join("nemo/actions/hoppy.nemo_action")
     }
     fn dolphin(&self) -> PathBuf {
         self.data.join("kio/servicemenus/hoppy.desktop")
+    }
+    fn thunar(&self) -> PathBuf {
+        self.data.join("Thunar/sendto/hoppy.desktop")
+    }
+    fn fm_action(&self) -> PathBuf {
+        self.data.join("file-manager/actions/hoppy.desktop")
     }
     fn launcher(&self) -> PathBuf {
         self.data.join("applications/hoppy.desktop")
@@ -72,14 +86,41 @@ impl Places {
     /// Every file Hoppy may have written.
     pub fn all(&self) -> Vec<PathBuf> {
         let mut all: Vec<PathBuf> = SCRIPT_NAMES.iter().map(|n| self.script(n)).collect();
+        all.extend(SCRIPT_NAMES.iter().map(|n| self.caja(n)));
         all.extend([
             self.nemo(),
             self.dolphin(),
+            self.thunar(),
+            self.fm_action(),
             self.launcher(),
             self.autostart(),
         ]);
         all
     }
+}
+
+/// Where the .deb puts the Nautilus extension (`apps/linux/hoppy-nautilus.py`).
+pub const NAUTILUS_EXTENSION: &str = "/usr/share/nautilus-python/extensions/hoppy.py";
+
+/// The .deb's Nautilus extension is in place and nautilus-python (python3-nautilus) is
+/// installed to load it: then Files shows "Send with Hoppy" at the top level and the
+/// Scripts entry would be a duplicate. `root`: "/" (tests: a fake tree).
+pub fn nautilus_extension_active(root: &Path) -> bool {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    if !at(NAUTILUS_EXTENSION).is_file() {
+        return false;
+    }
+    // libnautilus-python.so in Nautilus' extension folder (3.x: extensions-3.0, 43+:
+    // extensions-4), multiarch or not.
+    let mut libs = vec![at("/usr/lib/nautilus"), at("/usr/lib64/nautilus")];
+    if let Ok(entries) = fs::read_dir(at("/usr/lib")) {
+        libs.extend(entries.flatten().map(|e| e.path().join("nautilus")));
+    }
+    libs.iter().any(|dir| {
+        ["extensions-4", "extensions-3.0"]
+            .iter()
+            .any(|ext| dir.join(ext).join("libnautilus-python.so").is_file())
+    })
 }
 
 #[derive(Debug)]
@@ -148,15 +189,17 @@ GenericName=File sharing
 GenericName[it]=Condivisione file
 Comment=Send files to nearby devices
 Comment[it]=Invia file ai dispositivi vicini
-Exec={exec} open %F
+Exec={exec} open -- %F
 TryExec={try_exec}
 Icon=hoppy
 Terminal=false
 StartupNotify=false
+StartupWMClass={WM_CLASS}
 Categories=Network;FileTransfer;
-Keywords=send;share;transfer;phone;android;
-Keywords[it]=invia;condividi;trasferisci;telefono;android;
+Keywords=send;share;transfer;receive;files;phone;android;iphone;nearby;
+Keywords[it]=invia;condividi;trasferisci;ricevi;file;telefono;android;iphone;vicino;
 MimeType=application/octet-stream;
+X-GNOME-UsesNotifications=true
 Actions=send;
 
 [Desktop Action send]
@@ -167,12 +210,29 @@ Exec={exec} send
     ))
 }
 
-/// Every file to write for `hoppyw` at `hoppyw`. `script_name`: the Nautilus label;
+/// The windows' X11 `WM_CLASS` instance and Wayland `app_id`: GTK takes them from the program
+/// name (`hoppyw`), so docks and task managers (GNOME, Plasma, …) match the windows to the
+/// launcher through `StartupWMClass` and show Hoppy's icon.
+pub const WM_CLASS: &str = "hoppyw";
+
+/// A Scripts-menu script (Nautilus, Caja): they run it in the folder with the selected
+/// names as arguments.
+fn script_text(raw: &str, manager: &str) -> Result<String> {
+    Ok(format!(
+        "#!/bin/sh\n{MARKER}\n# {manager} runs this with the selected files as arguments.\n\
+         exec {} send -- \"$@\"\n",
+        shell_quote(checked(raw)?)
+    ))
+}
+
+/// Every file to write for `hoppyw` at `hoppyw`. `script_name`: the Scripts label (Nautilus,
+/// Caja); `nautilus_script`: false when the Nautilus extension shows the entry instead;
 /// `launcher`: also the per-user app launcher (when the .deb's is missing).
 pub fn files(
     places: &Places,
     hoppyw: &Path,
     script_name: &str,
+    nautilus_script: bool,
     launcher: bool,
 ) -> Result<Vec<File>> {
     let raw = hoppyw
@@ -180,14 +240,18 @@ pub fn files(
         .context("the program path is not valid UTF-8")?;
     let exec = exec_arg(raw)?;
     let try_exec = string_value(raw)?;
-    let mut out = vec![
-        File {
+    let mut out = Vec::new();
+    if nautilus_script {
+        out.push(File {
             path: places.script(script_name),
-            content: format!(
-                "#!/bin/sh\n{MARKER}\n# Nautilus runs this with the selected files as arguments.\n\
-                 exec {} send \"$@\"\n",
-                shell_quote(checked(raw)?)
-            ),
+            content: script_text(raw, "Nautilus")?,
+            executable: true,
+        });
+    }
+    out.extend([
+        File {
+            path: places.caja(script_name),
+            content: script_text(raw, "Caja")?,
             executable: true,
         },
         File {
@@ -199,7 +263,7 @@ Name=Send with Hoppy
 Name[it]=Invia con Hoppy
 Comment=Send the selected files to a nearby device
 Comment[it]=Invia i file selezionati a un dispositivo vicino
-Exec={exec} send %F
+Exec={exec} send -- %F
 Icon-Name=hoppy
 Dependencies={try_exec};
 Selection=notnone
@@ -210,6 +274,7 @@ Extensions=nodirs;
         },
         File {
             path: places.dolphin(),
+            // KF5 (5.85+) and KF6 read the same file; KF6 ignores X-KDE-ServiceTypes.
             content: format!(
                 "[Desktop Entry]
 {MARKER}
@@ -225,11 +290,61 @@ Actions=hoppySend;
 Name=Send with Hoppy
 Name[it]=Invia con Hoppy
 Icon=hoppy
-Exec={exec} send %F
+Exec={exec} send -- %F
 "
             ),
-            // Dolphin (KF 5.85+) ignores user service menus that are not executable.
+            // Dolphin (KF 5.85+, KF6) ignores user service menus that are not executable.
             executable: true,
+        },
+        File {
+            path: places.thunar(),
+            // Thunar's "Send To" menu: every file type is a subtype of octet-stream (folders
+            // are not).
+            content: format!(
+                "[Desktop Entry]
+{MARKER}
+Type=Application
+Version=1.0
+Name=Hoppy
+GenericName=Send with Hoppy
+GenericName[it]=Invia con Hoppy
+Comment=Send the selected files to a nearby device
+Comment[it]=Invia i file selezionati a un dispositivo vicino
+Icon=hoppy
+Exec={exec} send -- %F
+TryExec={try_exec}
+Terminal=false
+NoDisplay=true
+MimeType=application/octet-stream;
+"
+            ),
+            executable: false,
+        },
+        File {
+            path: places.fm_action(),
+            // FreeDesktop file-manager actions (PCManFM-Qt, PCManFM, caja-actions…). Not on
+            // MATE, where the Caja script is the entry (no duplicate with caja-actions).
+            content: format!(
+                "[Desktop Entry]
+{MARKER}
+Type=Action
+Name=Send with Hoppy
+Name[it]=Invia con Hoppy
+Tooltip=Send the selected files to a nearby device
+Tooltip[it]=Invia i file selezionati a un dispositivo vicino
+Icon=hoppy
+TryExec={try_exec}
+NotShowIn=MATE;
+Profiles=files;
+
+[X-Action-Profile files]
+Name=Files
+MimeTypes=all/allfiles;
+SelectionCount=>0
+Exec={exec} send -- %F
+"
+            ),
+            executable: false,
         },
         File {
             path: places.autostart(),
@@ -247,11 +362,12 @@ Terminal=false
 X-GNOME-Autostart-enabled=true
 X-GNOME-Autostart-Delay=5
 X-KDE-autostart-after=panel
+X-LXQt-Need-Tray=true
 "
             ),
             executable: false,
         },
-    ];
+    ]);
     if launcher {
         out.push(File {
             path: places.launcher(),
@@ -264,9 +380,11 @@ X-KDE-autostart-after=panel
 
 /// An autostart entry the user switched off.
 pub fn autostart_disabled(text: &str) -> bool {
-    text.lines()
-        .map(str::trim)
-        .any(|l| l == "Hidden=true" || l == "X-GNOME-Autostart-enabled=false")
+    text.lines().map(str::trim).any(|l| {
+        l == "Hidden=true"
+            || l == "X-GNOME-Autostart-enabled=false"
+            || l == "X-MATE-Autostart-enabled=false"
+    })
 }
 
 fn ours(path: &Path) -> bool {
@@ -296,19 +414,35 @@ fn write_file(file: &File) -> Result<bool> {
     Ok(true)
 }
 
+/// What [`install`] writes besides the fixed files.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// The Scripts label (Nautilus, Caja), in the UI language.
+    pub script_name: &'a str,
+    /// The Nautilus script (false: the .deb's extension shows the entry).
+    pub nautilus_script: bool,
+    /// The per-user launcher (false: the .deb's is there).
+    pub launcher: bool,
+    /// Create the autostart entry (false on upgrades: refresh an existing one only).
+    pub create_autostart: bool,
+}
+
 /// Writes the files; returns (written, skipped: the user's own or a disabled autostart).
-/// `create_autostart`: false on upgrades (refresh an existing one only).
 pub fn install(
     places: &Places,
     hoppyw: &Path,
-    script_name: &str,
-    launcher: bool,
-    create_autostart: bool,
+    o: &Options<'_>,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let files = files(places, hoppyw, script_name, launcher)?;
-    // The other language's script, and a launcher we no longer need (the .deb has one).
+    let (script_name, launcher, create_autostart) = (o.script_name, o.launcher, o.create_autostart);
+    let files = files(places, hoppyw, script_name, o.nautilus_script, launcher)?;
+    // The other language's scripts, a Nautilus script the extension replaces, and a
+    // launcher we no longer need (the .deb has one).
     for stale in SCRIPT_NAMES.iter().filter(|n| **n != script_name) {
         remove_ours(&places.script(stale));
+        remove_ours(&places.caja(stale));
+    }
+    if !o.nautilus_script {
+        remove_ours(&places.script(script_name));
     }
     if !launcher {
         remove_ours(&places.launcher());
@@ -376,8 +510,13 @@ pub fn install_for_user(create_autostart: bool) -> Result<(Vec<PathBuf>, Vec<Pat
     } else {
         SCRIPT_NAMES[1]
     };
-    let launcher = !system_launcher();
-    let result = install(&places, &hoppyw_path()?, script, launcher, create_autostart)?;
+    let options = Options {
+        script_name: script,
+        nautilus_script: !nautilus_extension_active(Path::new("/")),
+        launcher: !system_launcher(),
+        create_autostart,
+    };
+    let result = install(&places, &hoppyw_path()?, &options)?;
     refresh_mime_cache(&places);
     Ok(result)
 }
@@ -405,6 +544,16 @@ fn refresh_mime_cache(places: &Places) {
 /// off with `hoppy uninstall`. Returns the updated settings.
 pub fn first_run() -> Result<config::Identity> {
     let identity = config::load_or_create()?;
+    // python3-nautilus may have been installed since: drop the duplicate Scripts entry.
+    if nautilus_extension_active(Path::new("/"))
+        && let Ok(places) = Places::user()
+    {
+        for name in SCRIPT_NAMES {
+            if remove_ours(&places.script(name)) {
+                crate::diag::log("integration: Nautilus extension active, script removed");
+            }
+        }
+    }
     if identity.desktop_integration == CURRENT_VERSION || identity.desktop_integration == OFF {
         return Ok(identity);
     }
@@ -419,6 +568,73 @@ pub fn first_run() -> Result<config::Identity> {
     config::set_desktop_integration(CURRENT_VERSION)
 }
 
+/// Shape check of a desktop-entry-style file (`.desktop`, `.nemo_action`, service menu,
+/// file-manager action), in the spirit of `desktop-file-validate` (which tests also run when
+/// it is installed): groups first, `Key=Value` lines with valid keys, no key twice in a
+/// group, Exec field codes from the spec only. `Err` names the first problem.
+pub fn check_entry(text: &str) -> Result<(), String> {
+    let mut group: Option<&str> = None;
+    let mut keys = std::collections::HashSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if name.is_empty() || name.contains(['[', ']']) || name.chars().any(char::is_control) {
+                return Err(format!("line {n}: bad group header"));
+            }
+            group = Some(name);
+            keys.clear();
+            continue;
+        }
+        if group.is_none() {
+            return Err(format!("line {n}: before the first group"));
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or(format!("line {n}: not Key=Value"))?;
+        let (base, locale) = match key.split_once('[') {
+            Some((b, l)) => (
+                b,
+                Some(l.strip_suffix(']').ok_or(format!("line {n}: bad locale"))?),
+            ),
+            None => (key, None),
+        };
+        if base.is_empty() || !base.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!("line {n}: bad key {key:?}"));
+        }
+        if locale.is_some_and(|l| {
+            l.is_empty()
+                || !l
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_@.".contains(c))
+        }) {
+            return Err(format!("line {n}: bad locale in {key:?}"));
+        }
+        if !keys.insert(key.to_owned()) {
+            return Err(format!("line {n}: {key} twice"));
+        }
+        if base == "Exec" {
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                if c == '%'
+                    && !matches!(
+                        chars.next(),
+                        Some('f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | '%')
+                    )
+                {
+                    return Err(format!("line {n}: bad field code in Exec"));
+                }
+            }
+        }
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("line {n}: control character"));
+        }
+    }
+    group.map(|_| ()).ok_or("no group".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +643,15 @@ mod tests {
         Places {
             data: root.join("data"),
             config: root.join("config"),
+        }
+    }
+
+    fn opts(script_name: &str, launcher: bool, create_autostart: bool) -> Options<'_> {
+        Options {
+            script_name,
+            nautilus_script: true,
+            launcher,
+            create_autostart,
         }
     }
 
@@ -459,20 +684,25 @@ mod tests {
         let exe = Path::new("/usr/bin/hoppyw");
         let auto = p.config.join("autostart/hoppy.desktop");
         // Upgrade with no autostart: not recreated.
-        install(&p, exe, "Send with Hoppy", false, false).unwrap();
+        install(&p, exe, &opts("Send with Hoppy", false, false)).unwrap();
         assert!(!auto.exists());
-        install(&p, exe, "Send with Hoppy", false, true).unwrap();
+        install(&p, exe, &opts("Send with Hoppy", false, true)).unwrap();
         assert!(auto.exists());
+        let text = fs::read_to_string(&auto).unwrap();
+        // Starts on every desktop (no OnlyShowIn/NotShowIn), after LXQt's tray.
+        assert!(!text.contains("OnlyShowIn") && !text.contains("NotShowIn"));
+        assert!(text.contains("\nX-LXQt-Need-Tray=true\n"));
         // The user turned it off (GNOME rewrites the file keeping our marker).
-        let off = fs::read_to_string(&auto).unwrap().replace(
+        let off = text.replace(
             "X-GNOME-Autostart-enabled=true",
             "X-GNOME-Autostart-enabled=false",
         );
         fs::write(&auto, &off).unwrap();
-        let (_, skipped) = install(&p, exe, "Send with Hoppy", false, true).unwrap();
+        let (_, skipped) = install(&p, exe, &opts("Send with Hoppy", false, true)).unwrap();
         assert_eq!(skipped, std::slice::from_ref(&auto));
         assert_eq!(fs::read_to_string(&auto).unwrap(), off);
         assert!(autostart_disabled("[Desktop Entry]\n Hidden=true\n"));
+        assert!(autostart_disabled("X-MATE-Autostart-enabled=false\n"));
         let nemo = fs::read_to_string(p.data.join("nemo/actions/hoppy.nemo_action")).unwrap();
         assert!(nemo.contains("\nDependencies=/usr/bin/hoppyw;\n"));
     }
@@ -482,37 +712,103 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = places(tmp.path());
         let exe = Path::new("/opt/My Apps/hoppyw");
-        let (written, skipped) = install(&p, exe, "Invia con Hoppy", true, true).unwrap();
-        assert_eq!(written.len(), 5);
+        let (written, skipped) = install(&p, exe, &opts("Invia con Hoppy", true, true)).unwrap();
+        assert_eq!(written.len(), 8);
         assert!(skipped.is_empty());
         let script = p.data.join("nautilus/scripts/Invia con Hoppy");
         let text = fs::read_to_string(&script).unwrap();
-        assert!(text.ends_with("exec '/opt/My Apps/hoppyw' send \"$@\"\n"));
+        assert!(text.ends_with("exec '/opt/My Apps/hoppyw' send -- \"$@\"\n"));
+        let caja = p.config.join("caja/scripts/Invia con Hoppy");
+        assert!(
+            fs::read_to_string(&caja)
+                .unwrap()
+                .ends_with("send -- \"$@\"\n")
+        );
         let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&script), 0o755);
+        assert_eq!(mode(&caja), 0o755);
         assert_eq!(mode(&p.data.join("kio/servicemenus/hoppy.desktop")), 0o755);
         assert_eq!(mode(&p.config.join("autostart/hoppy.desktop")), 0o644);
         let autostart = fs::read_to_string(p.config.join("autostart/hoppy.desktop")).unwrap();
         assert!(autostart.contains("\nExec=\"/opt/My Apps/hoppyw\"\n"));
         let dolphin = fs::read_to_string(p.data.join("kio/servicemenus/hoppy.desktop")).unwrap();
-        assert!(dolphin.contains("\nExec=\"/opt/My Apps/hoppyw\" send %F\n"));
+        assert!(dolphin.contains("\nExec=\"/opt/My Apps/hoppyw\" send -- %F\n"));
         assert!(dolphin.contains("X-KDE-Priority=TopLevel"));
+        let thunar = fs::read_to_string(p.data.join("Thunar/sendto/hoppy.desktop")).unwrap();
+        assert!(thunar.contains("\nExec=\"/opt/My Apps/hoppyw\" send -- %F\n"));
+        let action = fs::read_to_string(p.data.join("file-manager/actions/hoppy.desktop")).unwrap();
+        assert!(action.contains("\nNotShowIn=MATE;\n") && action.contains("send -- %F\n"));
 
-        // Switching language replaces the script; the .deb's launcher replaces ours.
-        let (written, _) = install(&p, exe, "Send with Hoppy", false, false).unwrap();
-        assert_eq!(written.len(), 4);
-        assert!(!script.exists());
+        // Switching language replaces the scripts; the .deb's launcher replaces ours; the
+        // Nautilus extension replaces the Nautilus script.
+        let o = Options {
+            nautilus_script: false,
+            ..opts("Send with Hoppy", false, false)
+        };
+        let (written, _) = install(&p, exe, &o).unwrap();
+        assert_eq!(written.len(), 6);
+        assert!(!script.exists() && !caja.exists());
+        assert!(!p.data.join("nautilus/scripts/Send with Hoppy").exists());
+        assert!(p.config.join("caja/scripts/Send with Hoppy").exists());
         assert!(!p.data.join("applications/hoppy.desktop").exists());
 
         // A file of the user's is never touched.
         let mine = p.data.join("nemo/actions/hoppy.nemo_action");
         fs::write(&mine, "[Nemo Action]\nName=mine\n").unwrap();
-        let (_, skipped) = install(&p, exe, "Send with Hoppy", false, false).unwrap();
+        let (_, skipped) = install(&p, exe, &o).unwrap();
         assert_eq!(skipped, std::slice::from_ref(&mine));
 
         let removed = uninstall(&p);
-        assert_eq!(removed.len(), 3);
+        assert_eq!(removed.len(), 5);
         assert!(mine.exists());
         assert!(p.all().iter().filter(|f| **f != mine).all(|f| !f.exists()));
+    }
+
+    #[test]
+    fn nautilus_extension_needs_the_file_and_nautilus_python() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(!nautilus_extension_active(root));
+        let ext = root.join(NAUTILUS_EXTENSION.trim_start_matches('/'));
+        fs::create_dir_all(ext.parent().unwrap()).unwrap();
+        fs::write(&ext, "").unwrap();
+        assert!(!nautilus_extension_active(root)); // python3-nautilus missing
+        let lib = root.join("usr/lib/x86_64-linux-gnu/nautilus/extensions-4");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libnautilus-python.so"), "").unwrap();
+        assert!(nautilus_extension_active(root));
+    }
+
+    /// Every generated entry is well formed (and passes `desktop-file-validate` where it
+    /// applies, when installed).
+    #[test]
+    fn generated_entries_are_well_formed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = places(tmp.path());
+        let exe = Path::new("/opt/it's \"odd\" $dir 100%/hoppyw");
+        let files = files(&p, exe, "Send with Hoppy", true, true).unwrap();
+        let validator = super::super::which("desktop-file-validate");
+        for f in files.iter().filter(|f| !f.content.starts_with("#!")) {
+            check_entry(&f.content).unwrap_or_else(|e| panic!("{}: {e}", f.path.display()));
+            let is_app = f.content.contains("\nType=Application\n");
+            if let (true, Some(v)) = (is_app, &validator) {
+                let copy = tmp.path().join("check.desktop");
+                fs::write(&copy, &f.content).unwrap();
+                let out = std::process::Command::new(v).arg(&copy).output().unwrap();
+                let report = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && !report.contains("error:"),
+                    "{}: {report}",
+                    f.path.display()
+                );
+            }
+        }
+        check_entry(&launcher_entry("hoppyw", false).unwrap()).unwrap();
+        let contract = include_str!("../../../../apps/linux/hoppy.contract");
+        check_entry(contract).unwrap();
+        assert!(check_entry("Name=x\n").is_err());
+        assert!(check_entry("[A]\nName=x\nName=y\n").is_err());
+        assert!(check_entry("[A]\nExec=x %z\n").is_err());
+        assert!(check_entry("[A]\nbad key=1\n").is_err());
     }
 }

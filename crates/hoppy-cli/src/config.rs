@@ -41,6 +41,9 @@ pub struct Identity {
     /// "Theme" submenu. Empty = never chosen: follow the system (`theme::effective`).
     #[serde(default)]
     pub theme: String,
+    /// Linux: the "no panel icon, here is how to get one" notification was shown (once).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub panel_hint: bool,
     /// Terms of use + privacy policy accepted in `hoppyw` (`legal::Acceptance`); `None` =
     /// never. Asked again when the bundled version is higher (`legal::needed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +152,7 @@ pub fn load_or_create() -> Result<Identity> {
         firewall_hint: String::new(),
         desktop_integration: String::new(),
         theme: String::new(),
+        panel_hint: false,
         legal: None,
         legal_notice: None,
     };
@@ -199,6 +203,14 @@ pub fn set_firewall_hint(version: &str) -> Result<Identity> {
 pub fn set_desktop_integration(state: &str) -> Result<Identity> {
     let mut identity = load_or_create()?;
     identity.desktop_integration = state.to_owned();
+    save(&identity)?;
+    Ok(identity)
+}
+
+/// Records that the no-panel-icon notification was shown (Linux tray).
+pub fn set_panel_hint_shown() -> Result<Identity> {
+    let mut identity = load_or_create()?;
+    identity.panel_hint = true;
     save(&identity)?;
     Ok(identity)
 }

@@ -10,7 +10,7 @@
 //! on macOS and Linux (Windows runs the installer). `control/` is the running receiver's
 //! local control channel (links, messages; ADR 0012), used by the `hoppy link|msg` CLI and by
 //! `mcp.rs` (`hoppy mcp`, the MCP server for AI clients); `claude_setup.rs` registers it with
-//! Claude Code.
+//! AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI, Windsurf).
 
 pub mod claude_setup;
 pub mod config;

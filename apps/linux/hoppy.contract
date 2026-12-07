@@ -1,0 +1,8 @@
+[Contractor Entry]
+Name=Send with Hoppy
+Name[it]=Invia con Hoppy
+Description=Send the selected files to a nearby device
+Description[it]=Invia i file selezionati a un dispositivo vicino
+Icon=hoppy
+MimeType=!inode;
+Exec=hoppyw send -- %F

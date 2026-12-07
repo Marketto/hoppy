@@ -10,7 +10,8 @@ Playwright Chromium at the window's size, feeds it every sample view produced by
 best practice) on each; with reduced motion so nothing moves. The screens include the legal
 (terms acceptance) screen and every `hoppyw dialog` page (`sendui::dialog::sample_views`); the
 keyboard checks cover the device list, the legal boxes, Enter = Decline on the accept question,
-the radio groups of "open a link" and the "don't ask again until Hoppy closes" checkbox; the six legal pages are audited too, as the window serves them
+the radio groups of "open a link", the "don't ask again until Hoppy closes" checkbox and the
+"Connect an AI" checkboxes (`ai_clients`); the six legal pages are audited too, as the window serves them
 (with the "back" link and their own CSP), in light and dark. `--shots DIR` also saves
 `send-ui-chromium-<lang>-<theme>-<screen>.png` (and `legal-page-<lang>-<page>-<scheme>.png`).
 Exits 1 on any violation.
@@ -189,6 +190,26 @@ def main() -> int:
             failures += 1
         else:
             print("✓ keyboard (remember): unticked labelled checkbox, Decline focused, Space ticks it")
+        # "Connect an AI…": one real checkbox per app, each inside its label, all ticked; the
+        # primary "Connect" has the focus; Space on a box only reports it (Rust keeps state).
+        ai = next(i for i in data["views"] if i["name"] == "ai_clients")
+        page.evaluate("v => { window.__sent = []; hoppy.render({...v, screen: 'home'}); hoppy.render(v); }",
+                      ai["view"])
+        boxes = page.evaluate("""() => [...document.querySelectorAll('[data-key^="pick:"]')].map(b => ({
+            type: b.type, checked: b.checked, label: (b.closest('label') || {}).textContent || '',
+            legend: ((b.closest('fieldset') || document).querySelector('legend') || {}).textContent || '' }))""")
+        focus = page.evaluate("document.activeElement && document.activeElement.dataset.key")
+        page.focus('[data-key="pick:1"]')
+        page.keyboard.press("Space")
+        sent = page.evaluate("window.__sent")
+        want = len(ai["view"]["picks"]["items"])
+        if (len(boxes) != want or any(b["type"] != "checkbox" or not b["checked"] or not b["label"].strip()
+                                      or not b["legend"].strip() for b in boxes)
+                or focus != "btn:choose:162" or sent != ['{"t":"toggle","i":1,"on":false}']):
+            print(f"✗ keyboard (ai_clients): {boxes}, focus {focus}, sent {sent}")
+            failures += 1
+        else:
+            print("✓ keyboard (ai_clients): labelled checkboxes all ticked, Connect focused, Space unticks")
         # The legal pages as served in the window (no theme: light/dark from the system).
         for path, item in pages.items():
             for scheme in ("light", "dark"):

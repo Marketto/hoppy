@@ -52,6 +52,9 @@ pub struct Options {
     pub take_focus: bool,
     /// Let the page write to the clipboard (the "Copy" of a received message only).
     pub clipboard: bool,
+    /// Keep the window above the others (every dialog; not the home window, which is an
+    /// ordinary app window).
+    pub on_top: bool,
 }
 
 impl Options {
@@ -61,6 +64,7 @@ impl Options {
         height: HEIGHT,
         take_focus: true,
         clipboard: false,
+        on_top: true,
     };
 }
 
@@ -326,7 +330,7 @@ fn build_window(
         .with_focused(options.take_focus)
         .with_resizable(false)
         .with_visible(false)
-        .with_always_on_top(true)
+        .with_always_on_top(options.on_top)
         .with_background_color((r, g, b, 255))
         .with_theme(Some(if theme.is_dark() {
             tao::window::Theme::Dark

@@ -5,15 +5,17 @@ GenericName=File sharing
 GenericName[it]=Condivisione file
 Comment=Send files to nearby devices
 Comment[it]=Invia file ai dispositivi vicini
-Exec=hoppyw open %F
+Exec=hoppyw open -- %F
 TryExec=hoppyw
 Icon=hoppy
 Terminal=false
 StartupNotify=false
+StartupWMClass=hoppyw
 Categories=Network;FileTransfer;
-Keywords=send;share;transfer;phone;android;
-Keywords[it]=invia;condividi;trasferisci;telefono;android;
+Keywords=send;share;transfer;receive;files;phone;android;iphone;nearby;
+Keywords[it]=invia;condividi;trasferisci;ricevi;file;telefono;android;iphone;vicino;
 MimeType=application/octet-stream;
+X-GNOME-UsesNotifications=true
 Actions=send;
 
 [Desktop Action send]
