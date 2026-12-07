@@ -314,6 +314,11 @@ impl Parser<'_> {
                 return self.fail("expected :");
             }
             self.i += 1;
+            // Duplicate keys: JSON.parse keeps the last, our editor would act on the first;
+            // refuse rather than edit something the client never reads.
+            if out.iter().any(|(k, _)| *k == key) {
+                bail!("duplicate key {key:?}");
+            }
             out.push((key, self.value()?));
             self.ws();
             match self.peek() {
@@ -387,6 +392,7 @@ mod tests {
             "[1, 2,]",
             "{'a': 1}",
             "{\"a\": 01}",
+            "{\"a\": 1, \"a\": 2}",
             "{\"a\": 1.}",
             "{\"a\": .5}",
             "{\"a\": +1}",

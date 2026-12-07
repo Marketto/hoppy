@@ -206,7 +206,7 @@ fn claude_entry(claude: &Path) -> Result<Option<ClaudeEntry>> {
         return Ok(Some(parse_claude_get(&text)));
     }
     let lower = text.to_lowercase();
-    if lower.contains("no mcp server found") || lower.contains("not found") {
+    if lower.contains("no mcp server found") {
         Ok(None)
     } else {
         bail!("`claude mcp get {SERVER_NAME}` failed: {text}")
@@ -246,7 +246,7 @@ pub fn setup_claude_code() -> Result<Setup> {
     // Replace the old entry (the path may have changed: update, reinstall), only if it is
     // Hoppy's: another server called "hoppy" is never removed.
     match claude_entry(&claude)? {
-        Some(ClaudeEntry::Ours) | None => {}
+        Some(ClaudeEntry::Ours) => {}
         Some(ClaudeEntry::NotOurs(_)) => {
             return Ok(Setup::Failed {
                 detail: format!(
@@ -256,7 +256,8 @@ pub fn setup_claude_code() -> Result<Setup> {
                 command,
             });
         }
-        Some(ClaudeEntry::Unknown) => {
+        // "already exists" but no entry found: something is off, never remove blindly.
+        Some(ClaudeEntry::Unknown) | None => {
             return Ok(Setup::Failed {
                 detail: format!(
                     "Claude Code already has an MCP server called \"{SERVER_NAME}\" and \
