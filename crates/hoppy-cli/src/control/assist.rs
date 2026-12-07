@@ -14,7 +14,9 @@ use hoppy_core::{SAS_EMOJI, SessionInfo};
 pub const CODE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
 /// `update` reuses its own check this long (the tray's answer is always reused).
 pub const UPDATE_CACHE: Duration = Duration::from_secs(60 * 60);
-/// `update {refresh: true}` checks again only after this long (no hammering of the server).
+/// Two network checks of `update` are at least this far apart, whether the last one worked
+/// or failed (`refresh: true` only shortens [`UPDATE_CACHE`] to this; no hammering of the
+/// server).
 pub const UPDATE_MIN_GAP: Duration = Duration::from_secs(10 * 60);
 /// `received` lists at most this many files.
 pub const MAX_RECEIVED: u64 = 100;
@@ -44,6 +46,30 @@ pub fn update_json(u: &UpdateStatus) -> Value {
         "checked_unix": u.checked_unix,
         "how_to_install": u.latest.as_ref().map(|_| INSTALL_HOW),
     })
+}
+
+/// The answer for a check result; a failure says when the next attempt may run (`wait`).
+fn update_answer(current: &str, r: &Result<UpdateStatus, String>, wait: Option<Duration>) -> Value {
+    match r {
+        Ok(u) => update_json(u),
+        Err(e) => json!({"current": current, "available": Value::Null, "error": e,
+            "retry_after_seconds": wait.map(|w| w.as_secs())}),
+    }
+}
+
+/// Holds an [`AtomicBool`] flag while alive (released on drop, panics included).
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Busy(flag))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// HTTPS through the platform backend (WinHTTP, curl/wget, NSURLSession).
@@ -111,7 +137,7 @@ impl ControlState {
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .filter(|(at, _)| at.elapsed() < UPDATE_CACHE)
-                .map(|(_, u)| u.clone())
+                .and_then(|(_, u)| u.as_ref().ok().cloned())
         })
     }
 
@@ -327,10 +353,8 @@ impl ControlState {
             .spawn(move || {
                 if ui.confirm_code(&seen.key, &seen.sas).allowed() {
                     let name = display_name(&seen.key.name);
-                    match trust.mark_verified(&seen.key) {
-                        Ok(()) => ui.notify(&format!("✓ {name} is verified")),
-                        Err(e) => ui.notify(&format!("{name} was not verified: {e}")),
-                    }
+                    let saved = trust.mark_verified(&seen.key).map_err(|e| e.to_string());
+                    ui.code_verified(&name, saved);
                 }
                 flag.store(false, Ordering::SeqCst);
             });
@@ -343,43 +367,59 @@ impl ControlState {
     /// `update {refresh?}`: availability only. The UI's last check, else this channel's own
     /// (cached [`UPDATE_CACHE`]; `refresh` checks again after [`UPDATE_MIN_GAP`]).
     pub(super) fn update(&self, req: &Value) -> Value {
+        let current = crate::update::CURRENT_VERSION;
+        self.update_with(req, current, &|| {
+            crate::update::check(&PlatformHttp, current).map(|r| r.map(|r| r.version.to_string()))
+        })
+    }
+
+    /// [`Self::update`] with `check` (`Ok(Some(version))`: newer available) instead of the
+    /// network (tests). Every attempt, failed ones too, is remembered: the next network
+    /// check comes [`UPDATE_MIN_GAP`] later at the earliest, and only one runs at a time.
+    pub(super) fn update_with(
+        &self,
+        req: &Value,
+        current: &str,
+        check: &dyn Fn() -> Result<Option<String>>,
+    ) -> Value {
         let refresh = req["refresh"].as_bool() == Some(true);
         if let Some(u) = self.ui.update_status() {
             return update_json(&u);
         }
-        let cached = self
+        let last = self
             .update_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if let Some((at, u)) = &cached {
-            let gap = if refresh {
-                UPDATE_MIN_GAP
-            } else {
-                UPDATE_CACHE
+        if let Some((at, r)) = &last {
+            let gap = match r {
+                Ok(_) if !refresh => UPDATE_CACHE,
+                _ => UPDATE_MIN_GAP,
             };
             if at.elapsed() < gap {
-                return update_json(u);
+                return update_answer(current, r, Some(gap.saturating_sub(at.elapsed())));
             }
         }
-        let current = crate::update::CURRENT_VERSION;
         if crate::update::is_dev_version(current) {
             return json!({"current": current, "available": false,
                           "note": "development build: it does not look for updates"});
         }
-        match crate::update::check(&PlatformHttp, current) {
-            Ok(release) => {
-                let u = UpdateStatus {
-                    latest: release.map(|r| r.version.to_string()),
-                    checked_unix: unix(std::time::SystemTime::now()),
-                };
-                *self.update_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((Instant::now(), u.clone()));
-                update_json(&u)
-            }
-            Err(e) => json!({"current": current, "available": Value::Null,
-                "error": crate::display_text(&format!("cannot check now: {e:#}"), 300)}),
-        }
+        let Some(_busy) = Busy::take(&self.update_busy) else {
+            return match &last {
+                Some((_, r)) => update_answer(current, r, None),
+                None => json!({"current": current, "available": Value::Null,
+                    "error": "a check is already running: ask again in a minute"}),
+            };
+        };
+        let result = check()
+            .map(|latest| UpdateStatus {
+                latest,
+                checked_unix: unix(std::time::SystemTime::now()),
+            })
+            .map_err(|e| crate::display_text(&format!("cannot check now: {e:#}"), 300));
+        *self.update_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), result.clone()));
+        update_answer(current, &result, Some(UPDATE_MIN_GAP))
     }
 
     fn device_file(&self) -> Result<PathBuf> {
@@ -621,6 +661,67 @@ mod tests {
         assert_eq!(r["theme"], "system");
         let leftovers = fs::read_dir(tmp.path()).unwrap().count();
         assert_eq!(leftovers, 1, "no temp files left");
+    }
+
+    #[test]
+    fn failed_update_checks_are_rate_limited_too() {
+        let st = state_with(Arc::new(FakeUi::default()));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let failing = || -> Result<Option<String>> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            bail!("offline")
+        };
+        let req = json!({"refresh": true});
+        let r = st.update_with(&req, "1.0.0", &failing);
+        assert!(r["error"].as_str().unwrap().contains("offline"), "{r}");
+        assert_eq!(r["retry_after_seconds"], UPDATE_MIN_GAP.as_secs());
+        for _ in 0..5 {
+            let again = st.update_with(&req, "1.0.0", &failing);
+            assert!(again["error"].as_str().unwrap().contains("offline"));
+            let again = st.update_with(&json!({}), "1.0.0", &failing);
+            assert!(again["error"].is_string());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one network attempt per gap"
+        );
+        assert!(st.update_known().is_none(), "an error is no answer");
+        // Makes the last attempt `by` older (`false`: the clock is too young to say so).
+        let age = |by: Duration| {
+            let mut cache = st.update_cache.lock().unwrap();
+            let Some((at, _)) = cache.as_mut() else {
+                return false;
+            };
+            match at.checked_sub(by) {
+                Some(older) => *at = older,
+                None => return false,
+            }
+            true
+        };
+        // Gap over: one more attempt.
+        if !age(UPDATE_MIN_GAP) {
+            return;
+        }
+        let ok = || -> Result<Option<String>> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("9.0.0".into()))
+        };
+        assert_eq!(st.update_with(&req, "1.0.0", &ok)["latest"], "9.0.0");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(st.update_known().unwrap().latest.as_deref(), Some("9.0.0"));
+        // A check already on the network: no second one, the last answer instead.
+        if !age(UPDATE_CACHE) {
+            return;
+        }
+        st.update_busy.store(true, Ordering::SeqCst);
+        assert_eq!(st.update_with(&req, "1.0.0", &ok)["latest"], "9.0.0");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "in flight: not checked again"
+        );
+        st.update_busy.store(false, Ordering::SeqCst);
     }
 
     #[test]

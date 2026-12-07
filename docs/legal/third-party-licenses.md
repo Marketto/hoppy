@@ -6,7 +6,7 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 
 | Licence | Components |
 | --- | --- |
-| [MIT License](#mit-license) | 243 |
+| [MIT License](#mit-license) | 244 |
 | [Apache License 2.0](#apache-license-20) | 10 |
 | [zlib License](#zlib-license) | 1 |
 | [BSD 3-Clause License](#bsd-3-clause-license) | 2 |
@@ -88,7 +88,7 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 | [endi](https://github.com/zeenix/endi) | 1.1.1 | MIT | MIT | Linux |
 | [enumflags2](https://github.com/meithecatte/enumflags2) | 0.7.12 | MIT OR Apache-2.0 | MIT | Linux |
 | [enumflags2_derive](https://github.com/meithecatte/enumflags2) | 0.7.12 | MIT OR Apache-2.0 | MIT | Linux |
-| [equivalent](https://github.com/indexmap-rs/equivalent) | 1.0.3 | Apache-2.0 OR MIT | MIT | Linux |
+| [equivalent](https://github.com/indexmap-rs/equivalent) | 1.0.3 | Apache-2.0 OR MIT | MIT | Windows, macOS, Linux |
 | [errno](https://github.com/lambda-fairy/rust-errno) | 0.3.14 | MIT OR Apache-2.0 | MIT | macOS, Linux |
 | [event-listener](https://github.com/smol-rs/event-listener) | 5.4.2 | Apache-2.0 OR MIT | MIT | Linux |
 | [event-listener-strategy](https://github.com/smol-rs/event-listener-strategy) | 0.5.4 | Apache-2.0 OR MIT | MIT | Linux |
@@ -126,7 +126,7 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 | [gtk](https://github.com/gtk-rs/gtk3-rs) | 0.18.2 | MIT | MIT | Linux |
 | [gtk-sys](https://github.com/gtk-rs/gtk3-rs) | 0.18.2 | MIT | MIT | Linux |
 | [gtk3-macros](https://github.com/gtk-rs/gtk3-rs) | 0.18.2 | MIT | MIT | Linux |
-| [hashbrown](https://github.com/rust-lang/hashbrown) | 0.17.1 | MIT OR Apache-2.0 | MIT | Linux |
+| [hashbrown](https://github.com/rust-lang/hashbrown) | 0.17.1 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [heck](https://github.com/withoutboats/heck) | 0.4.1 | MIT OR Apache-2.0 | MIT | Linux |
 | [heck](https://github.com/withoutboats/heck) | 0.5.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [hex](https://github.com/KokaKiwi/rust-hex) | 0.4.3 | MIT OR Apache-2.0 | MIT | Linux |
@@ -142,7 +142,7 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 | [idna](https://github.com/servo/rust-url/) | 1.1.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [idna_adapter](https://github.com/hsivonen/idna_adapter) | 1.2.2 | Apache-2.0 OR MIT | MIT | Windows, macOS, Linux |
 | [if-addrs](https://github.com/messense/if-addrs) | 0.15.0 | MIT OR BSD-3-Clause | MIT | Windows, macOS, Linux, iOS |
-| [indexmap](https://github.com/indexmap-rs/indexmap) | 2.14.2 | Apache-2.0 OR MIT | MIT | Linux |
+| [indexmap](https://github.com/indexmap-rs/indexmap) | 2.14.2 | Apache-2.0 OR MIT | MIT | Windows, macOS, Linux |
 | [inout](https://github.com/RustCrypto/utils) | 0.1.4 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux, iOS |
 | [is_terminal_polyfill](https://github.com/polyfill-rs/is_terminal_polyfill) | 1.70.2 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [itoa](https://github.com/dtolnay/itoa) | 1.0.18 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux, iOS |
@@ -232,11 +232,12 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 | [time-macros](https://github.com/time-rs/time) | 0.2.32 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [tinystr](https://github.com/unicode-org/icu4x) | 0.8.5 | Unicode-3.0 | Unicode-3.0 | Windows, macOS, Linux |
 | [toml_datetime](https://github.com/toml-rs/toml) | 0.6.3 | MIT OR Apache-2.0 | MIT | Linux |
-| [toml_datetime](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Linux |
+| [toml_datetime](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [toml_edit](https://github.com/toml-rs/toml) | 0.19.15 | MIT OR Apache-2.0 | MIT | Linux |
 | [toml_edit](https://github.com/toml-rs/toml) | 0.20.2 | MIT OR Apache-2.0 | MIT | Linux |
-| [toml_edit](https://github.com/toml-rs/toml) | 0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Linux |
-| [toml_parser](https://github.com/toml-rs/toml) | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Linux |
+| [toml_edit](https://github.com/toml-rs/toml) | 0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
+| [toml_parser](https://github.com/toml-rs/toml) | 1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
+| [toml_writer](https://github.com/toml-rs/toml) | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | MIT | Windows, macOS, Linux |
 | [tracing](https://github.com/tokio-rs/tracing) | 0.1.44 | MIT | MIT | Linux |
 | [tracing-attributes](https://github.com/tokio-rs/tracing) | 0.1.31 | MIT | MIT | Linux |
 | [tracing-core](https://github.com/tokio-rs/tracing) | 0.1.36 | MIT | MIT | Linux |
@@ -267,7 +268,7 @@ Hoppy itself is released under the MIT licence, Copyright (c) 2026 Marco Ricuper
 | [windows-threading](https://github.com/microsoft/windows-rs) | 0.2.1 | MIT OR Apache-2.0 | MIT | Windows |
 | [windows-version](https://github.com/microsoft/windows-rs) | 0.1.7 | MIT OR Apache-2.0 | MIT | Windows |
 | [winnow](https://github.com/winnow-rs/winnow) | 0.5.40 | MIT | MIT | Linux |
-| [winnow](https://github.com/winnow-rs/winnow) | 1.0.4 | MIT | MIT | Linux |
+| [winnow](https://github.com/winnow-rs/winnow) | 1.0.4 | MIT | MIT | Windows, macOS, Linux |
 | [writeable](https://github.com/unicode-org/icu4x) | 0.6.4 | Unicode-3.0 | Unicode-3.0 | Windows, macOS, Linux |
 | [wry](https://github.com/tauri-apps/wry) | 0.57.0 | Apache-2.0 OR MIT | MIT | Windows, macOS, Linux |
 | [yoke](https://github.com/unicode-org/icu4x) | 0.8.4 | Unicode-3.0 | Unicode-3.0 | Windows, macOS, Linux |
@@ -337,7 +338,7 @@ System components used by the apps but not distributed with them (each under its
 
 ### MIT License
 
-Used by 243 component(s):
+Used by 244 component(s):
 
 - **adler2 2.0.1**: Copyright the adler2 authors (Jonas Schievink, oyvindln)
 - **aead 0.5.2**: Copyright (c) 2019 The RustCrypto Project Developers; Copyright (c) 2019 MobileCoin, LLC
@@ -540,6 +541,7 @@ Used by 243 component(s):
 - **toml_edit 0.20.2**: Copyright (c) Individual contributors
 - **toml_edit 0.25.17+spec-1.1.0**: Copyright (c) Individual contributors
 - **toml_parser 1.1.5+spec-1.1.0**: Copyright (c) Individual contributors
+- **toml_writer 1.1.3+spec-1.1.0**: Copyright (c) Individual contributors
 - **tracing 0.1.44**: Copyright (c) 2019 Tokio Contributors
 - **tracing-attributes 0.1.31**: Copyright (c) 2019 Tokio Contributors
 - **tracing-core 0.1.36**: Copyright (c) 2019 Tokio Contributors

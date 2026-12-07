@@ -14,7 +14,7 @@
       "transport": "stdio",
       "command": "hoppy",
       "args": ["mcp"],
-      "install": "Install the Hoppy app (https://marketto.github.io/hoppy/), keep it running (tray icon or `hoppy receive`), then run `hoppy mcp --install` to add it to the AI clients found on this computer, or `hoppy mcp --print-config` for the JSON snippet.",
+      "install": "Install the Hoppy app (https://marketto.github.io/hoppy/), keep it running (tray icon or `hoppy receive`), then run `hoppy mcp --install` to add it to the AI clients found on this computer (it lists them and asks; scripts: `hoppy mcp --install all-detected` or client names), or `hoppy mcp --print-config` for the JSON snippet.",
       "docs": "https://github.com/Marketto/hoppy/blob/main/docs/platforms/desktop-links-mcp.md"
     }
   }

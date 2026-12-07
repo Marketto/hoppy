@@ -209,8 +209,12 @@ Owner request: "make Hoppy easy to drive from any AI, safely".
   user`; Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI and Windsurf through their
   settings files) and `--print-config`. Files are merged, never overwritten: other servers and
   keys (and their order) stay; files with comments, or a `hoppy` entry that is not Hoppy's,
-  are refused with the snippet to paste; one backup `<file>.bak-hoppy`; temp file + rename
-  with the original permissions (a Gemini `settings.json` may hold an API key).
+  are refused with the snippet to paste; one backup `<file>.bak-hoppy`; symlinks followed
+  (the real file replaced, the link kept); a private temp file (never world-readable) +
+  rename with the original permissions (a Gemini `settings.json` may hold an API key); Codex
+  TOML through `toml_edit`, re-parsed before writing; Claude Code entries removed or
+  replaced only when `claude mcp get` shows Hoppy's. A bare `--install` lists the clients
+  and asks on a terminal; scripts name them (or `all-detected`).
   `server.json` (MCP registry format) at the repository root describes the stdio server.
 - The tray (all desktops): *Connect an AI…* (*Collega un'AI…*, was *Connect to Claude Code…*)
   lists the detected clients as checkboxes (all ticked), installs into the ticked ones and

@@ -195,6 +195,24 @@ fn run_claude(claude: &Path, args: &[OsString]) -> Result<(bool, String)> {
     Ok((out.status.success(), text.trim().to_string()))
 }
 
+/// Claude Code's user `hoppy` entry (`claude mcp get hoppy`): `None` when there is none.
+fn claude_entry(claude: &Path) -> Result<Option<ClaudeEntry>> {
+    let args: Vec<OsString> = ["mcp", "get", SERVER_NAME]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let (ok, text) = run_claude(claude, &args)?;
+    if ok {
+        return Ok(Some(parse_claude_get(&text)));
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("no mcp server found") || lower.contains("not found") {
+        Ok(None)
+    } else {
+        bail!("`claude mcp get {SERVER_NAME}` failed: {text}")
+    }
+}
+
 /// What [`setup_claude_code`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setup {
@@ -225,7 +243,29 @@ pub fn setup_claude_code() -> Result<Setup> {
             command,
         });
     }
-    // Replace the old entry: the path may have changed (update, reinstall).
+    // Replace the old entry (the path may have changed: update, reinstall), only if it is
+    // Hoppy's: another server called "hoppy" is never removed.
+    match claude_entry(&claude)? {
+        Some(ClaudeEntry::Ours) | None => {}
+        Some(ClaudeEntry::NotOurs(_)) => {
+            return Ok(Setup::Failed {
+                detail: format!(
+                    "Claude Code already has a different MCP server called \"{SERVER_NAME}\": \
+                     rename or remove it first"
+                ),
+                command,
+            });
+        }
+        Some(ClaudeEntry::Unknown) => {
+            return Ok(Setup::Failed {
+                detail: format!(
+                    "Claude Code already has an MCP server called \"{SERVER_NAME}\" and \
+                     `claude mcp get {SERVER_NAME}` could not tell whether it is Hoppy's"
+                ),
+                command,
+            });
+        }
+    }
     let remove: Vec<OsString> = ["mcp", "remove", "--scope", "user", SERVER_NAME]
         .into_iter()
         .map(OsString::from)

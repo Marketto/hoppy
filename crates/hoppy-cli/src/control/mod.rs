@@ -215,6 +215,15 @@ pub trait ControlUi: Send + Sync {
     fn confirm_code(&self, _device: &PeerKey, _sas: &Sas) -> Consent {
         Consent::No
     }
+    /// After a "They match" of [`Self::confirm_code`]: `name` (already cleaned) is verified,
+    /// or saving that failed (`Err`: why). Default: [`Self::notify`] in English; the tray words
+    /// it in its own language.
+    fn code_verified(&self, name: &str, result: Result<(), String>) {
+        self.notify(&match result {
+            Ok(()) => format!("✓ {name} is verified"),
+            Err(e) => format!("{name} was not verified: {e}"),
+        });
+    }
     /// `device.json` changed through this channel (theme, sound): reload it if cached.
     fn settings_changed(&self) {}
 }
@@ -369,8 +378,11 @@ pub struct ControlState {
     allowed: Allowances,
     /// The last verification code seen per device id, from sessions this channel ran.
     codes: std::sync::Mutex<std::collections::HashMap<String, SeenCode>>,
-    /// The `update` command's own last check (when the UI has none).
-    update_cache: std::sync::Mutex<Option<(Instant, UpdateStatus)>>,
+    /// The `update` command's own last check attempt (when the UI has none): its time and
+    /// answer, or the error (failed attempts count too, see [`assist::UPDATE_MIN_GAP`]).
+    update_cache: std::sync::Mutex<Option<(Instant, Result<UpdateStatus, String>)>>,
+    /// An `update` check is on the network now (one at a time).
+    update_busy: AtomicBool,
     /// Folder of `device.json` (`None` = [`config::state_dir`]; tests use a temp folder).
     state_dir: Option<PathBuf>,
     /// A [`ControlUi::confirm_code`] question is open.
@@ -397,6 +409,7 @@ impl ControlState {
             allowed: Allowances::default(),
             codes: Default::default(),
             update_cache: Default::default(),
+            update_busy: AtomicBool::new(false),
             state_dir: None,
             code_asking: Arc::default(),
         })

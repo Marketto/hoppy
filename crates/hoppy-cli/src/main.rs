@@ -251,7 +251,8 @@ enum Command {
     /// adds it to AI clients for this user, `--uninstall` removes it.
     Mcp {
         /// Add Hoppy to these AI clients and exit: claude-code, claude-desktop, cursor,
-        /// vscode, codex, gemini, windsurf, or all-detected (the default).
+        /// vscode, codex, gemini, windsurf, or all-detected. Without names: shows the detected
+        /// clients and asks first (a terminal is needed; scripts name them).
         #[arg(long, num_args = 0.., value_name = "CLIENT", conflicts_with_all = ["uninstall", "print_config"])]
         install: Option<Vec<String>>,
         /// Remove Hoppy from these AI clients (default: every detected one that has it).
@@ -312,6 +313,34 @@ enum Command {
         #[arg(long, conflicts_with = "fix")]
         remove: bool,
     },
+}
+
+/// `hoppy mcp --install` without names: every detected client, but only after showing which
+/// files change and a "y" on a terminal (`None`: the user said no). Without a terminal the
+/// clients must be named (or `all-detected`), so a script never edits them all by surprise.
+fn confirm_mcp_install(names: Vec<String>) -> Result<Option<Vec<String>>> {
+    use std::io::IsTerminal;
+    if !names.is_empty() {
+        return Ok(Some(names));
+    }
+    let ids = hoppy::claude_setup::Client::ALL.map(|c| c.id()).join(", ");
+    if !io::stdin().is_terminal() {
+        bail!(
+            "say which AI clients to set up: hoppy mcp --install CLIENT… ({ids}) or \
+             hoppy mcp --install all-detected"
+        );
+    }
+    let clients = hoppy::claude_setup::pick_clients(&[], false)?;
+    println!("Hoppy will be added to these AI clients (only the \"hoppy\" entry changes):");
+    println!("{}", hoppy::claude_setup::install_plan(&clients));
+    print!("Continue? [y/N] ");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") {
+        return Ok(None);
+    }
+    Ok(Some(clients.iter().map(|c| c.id().to_owned()).collect()))
 }
 
 fn main() {
@@ -398,6 +427,10 @@ fn run(cli: Cli) -> Result<()> {
             install: Some(names),
             ..
         } => {
+            let Some(names) = confirm_mcp_install(names)? else {
+                println!("Nothing changed.");
+                return Ok(());
+            };
             println!("{}", hoppy::claude_setup::run_cli(&names, true)?);
             return Ok(());
         }

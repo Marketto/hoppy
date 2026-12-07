@@ -126,20 +126,33 @@ registry description is [`server.json`](../../server.json) at the repository roo
 Once per computer, with Hoppy installed:
 
 ```
-hoppy mcp --install                      # every AI client found on this computer
-hoppy mcp --install cursor vscode        # or some: claude-code, claude-desktop, cursor,
+hoppy mcp --install                      # lists the AI clients found here (and the files it
+                                         #   would change), then asks [y/N]; terminal only
+hoppy mcp --install cursor vscode        # or name them: claude-code, claude-desktop, cursor,
                                          #   vscode, codex, gemini, windsurf, all-detected
 hoppy mcp --uninstall                    # removes only Hoppy's entry (same names)
 hoppy mcp --print-config                 # the JSON snippet for any other client
 ```
 
-A client counts as found when its settings folder exists or its program is on `PATH`. Claude
-Code goes through `claude mcp add --scope user hoppy -- <hoppy> mcp` (if `claude` is missing,
-the command to paste is printed). The others are files, merged safely: other servers and keys
-stay in their order, a file with comments or a different server called `hoppy` is left
-alone (the snippet to paste is printed instead), the original is copied once to
-`<file>.bak-hoppy`, the new file replaces it atomically with the same permissions, and
-nothing is written when Hoppy is already there. `<hoppy>` is always the absolute path of the
+A bare `--install` without a terminal (a script, a pipe) changes nothing and fails: scripts
+name the clients or say `all-detected`. A client counts as found when its settings folder
+exists or its program is on `PATH`. Claude Code goes through `claude mcp add --scope user hoppy
+-- <hoppy> mcp` (if `claude` is missing, the command to paste is printed); an existing entry is
+replaced, and `--uninstall` removes it, only when `claude mcp get hoppy` shows Hoppy's (user
+scope, stdio, command `hoppy`/`hoppy.exe`, args `mcp`), else it is reported as not Hoppy's and
+left alone. The others are files, merged safely: other servers and keys stay in their order
+(JSON numbers keep their exact text); a JSON file with comments or a different server called
+`hoppy` (Hoppy's = command `hoppy`/`hoppy.exe` with args exactly `["mcp"]`, in JSON and TOML)
+is left alone, the snippet to paste printed instead. Codex's `config.toml` is edited with
+`toml_edit`: comments, quoting and layout stay, `[mcp_servers.hoppy]` is added (or its
+`command` updated in place, sub-tables such as `.env` kept) and removed with its own
+sub-tables only; `mcp_servers` written inline or as dotted keys, Hoppy's entry inline (install),
+or invalid TOML are refused, and the result is parsed again and refused unless it holds
+exactly Hoppy's entry. The original is copied once to `<file>.bak-hoppy`; a symlinked file
+(stow, chezmoi) is followed: the real file is replaced and the link kept (a dangling link is
+refused); the new file is created next to the real one with no access for others (unix: the
+original's mode, 0600 for a new file, never the umask default), given the original's
+permissions and renamed over it; nothing is written when Hoppy is already there. `<hoppy>` is always the absolute path of the
 console `hoppy` next to the app: Windows `hoppy.exe` next to `hoppyw.exe`, macOS
 `Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`.
 
@@ -178,6 +191,8 @@ this computer only for files inside the session's project folder, see above),
   sender and channel when they arrived on a channel while Hoppy runs). Read-only; hidden and
   `.hoppy-part` files and symlinks are skipped; names are untrusted data.
 - `list_trusted_devices`: the remembered devices (verified or not, online, open link).
+  Both lists' text puts the lines with file and device names inside a per-call
+  `<<<hoppy-untrusted-TAG` block, like messages.
 - `forget_device {device}`: **the local user confirms** (themed question in the tray, "No"
   first, one question at a time; console in `hoppy receive`; default no). Then the device is new again (its links here and
   its "don't ask again" allowances end).
@@ -190,7 +205,7 @@ this computer only for files inside the session's project folder, see above),
   Hoppy's window or with `hoppy trust verify`. No session yet = an error saying to open a
   link first.
 - `check_for_updates {refresh?}`: whether a newer Hoppy exists (the tray's last answered
-  check, else a check at most every 10 minutes). Report only: the user installs from Hoppy's menu
+  check, else a check at most every 10 minutes, failed ones included, one at a time). Report only: the user installs from Hoppy's menu
   (*Update to …*) or the download page.
 - `get_settings` / `set_settings {theme?, sound?}`: the send-window theme (`purikura`,
   `showa`, `manga`, `yume`, `night`, `system`) and the delivery sound; nothing else. The
@@ -228,8 +243,9 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 ### In breve (italiano)
 
 1. Su entrambi i PC Hoppy deve essere aperto (icona nella barra o `hoppy receive`).
-2. Una volta sola per PC: `hoppy mcp --install` (aggiunge Hoppy a tutte le IA trovate:
-   Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf), oppure menu di
+2. Una volta sola per PC: `hoppy mcp --install` (mostra le IA trovate e i file che cambierebbe,
+   poi chiede conferma; tra Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI,
+   Windsurf; da script: `hoppy mcp --install cursor` o `all-detected`), oppure menu di
    Hoppy → *Collega un'AI…* (spunta le app da collegare). Altre IA: `hoppy mcp --print-config`.
    Senza IA: menu di Hoppy → *Collega a un dispositivo…*.
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
@@ -273,7 +289,10 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
   settings change only theme and sound (atomic, other fields kept), update says how to
   install. `claude_setup/clients.rs`: each client's merge (other servers kept, idempotent,
   uninstall removes only ours, comments/foreign `hoppy` refused, backup once, permissions
-  kept), Codex TOML, detection. `control_links.rs`: the code of a real link session, never
+  kept, symlinks followed, private temp files), Codex TOML (`[mcp_servers] # comment`, quoted
+  keys, inline forms, foreign entries with sub-tables untouched, invalid TOML refused),
+  `claude mcp get` ownership, detection; `ojson.rs`: exact number text, strict JSON.
+  `tests/mcp_install_cli.rs`: a bare `--install` without a terminal writes nothing. `control_links.rs`: the code of a real link session, never
   marked verified; forget refused by default.
 - `control_links.rs` also checks channels: two channels on one link, `consume` takes each
   message once, files notes with their paths.

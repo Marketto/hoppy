@@ -147,15 +147,17 @@ pub fn kde_look(kdeglobals: &str) -> Option<SystemLook> {
     })
 }
 
-/// "r,g,b" (kdeglobals colour) → dark when its luma is below the middle.
+/// "r,g,b" (kdeglobals colour, each 0–255) → dark when its luma is below the middle;
+/// anything else (out of range, missing parts) → `None`.
 pub fn rgb_dark(value: &str) -> Option<bool> {
-    let parts: Vec<u32> = value
+    let parts: Vec<u8> = value
         .split(',')
         .take(3)
         .map(|p| p.trim().parse().ok())
         .collect::<Option<_>>()?;
     let [r, g, b] = parts[..] else { return None };
-    Some(r * 299 + g * 587 + b * 114 < 128 * 1000)
+    let luma = u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114;
+    Some(luma < 128 * 1000)
 }
 
 fn desktop_is(name: &str) -> bool {
@@ -258,6 +260,13 @@ mod tests {
         assert_eq!(kde_look("[KDE]\nSingleClick=false\n"), None);
         assert_eq!(rgb_dark("239,240,241"), Some(false));
         assert_eq!(rgb_dark("bad"), None);
+        // Out of range (was a u32 overflow: a panic in debug builds): not a colour.
+        assert_eq!(rgb_dark("4294967295,4294967295,4294967295"), None);
+        assert_eq!(rgb_dark("256,0,0"), None);
+        assert_eq!(rgb_dark("-1,0,0"), None);
+        assert_eq!(rgb_dark("255,255"), None);
+        assert_eq!(rgb_dark("255, 255, 255"), Some(false));
+        assert_eq!(rgb_dark("0,0,0"), Some(true));
         assert_eq!(ini_value("[A]\nk=1\n[B]\nk=2\n", "B", "k"), Some("2"));
     }
 }

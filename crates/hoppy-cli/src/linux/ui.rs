@@ -229,7 +229,9 @@ fn ask_by_notification(
     let (Some(decline), Some(accept)) = (view.buttons.first(), view.buttons.get(1)) else {
         return None;
     };
-    let can_detail = dialog::tool().is_some();
+    // "Details" opens `show_dialog`, which only uses zenity/kdialog (the "No" default):
+    // qarma or yad alone cannot show it.
+    let can_detail = dialog::question_tool().is_some();
     // Without a dialog program a body click could only decline: no "default" action then.
     let mut actions: Vec<(&str, &str)> = Vec::new();
     if can_detail {

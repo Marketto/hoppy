@@ -699,7 +699,7 @@ impl Ctx {
             let hoppy = claude_setup::hoppy_cli_path().ok();
             let results: Vec<AiResult> = outcomes
                 .iter()
-                .map(|o| AiResult::of(o, hoppy.as_deref()))
+                .map(|o| AiResult::of(s, o, hoppy.as_deref()))
                 .collect();
             host::show_page(&ai_setup_page(s, &results));
         });

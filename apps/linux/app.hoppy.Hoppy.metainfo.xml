@@ -3,7 +3,7 @@
      crates/hoppy-cli/Cargo.toml). App Center, GNOME Software and Discover use it for the app
      page. The launchable must name the packaged .desktop file (apps/linux/); the screenshots
      are rendered by `tools/site.py screenshots` and published with the portal (pages.yml).
-     Validated in CI with appstreamcli (release.yml, job deb-install). -->
+     Validated in CI with appstreamcli (ci.yml, job deb-install). -->
 <component type="desktop-application">
   <id>app.hoppy.Hoppy</id>
   <metadata_license>CC0-1.0</metadata_license>

@@ -328,7 +328,7 @@ pub fn code_ask_dialog(s: &Strings, name: &str, known: bool, sas: &Sas) -> Dialo
 /// One AI app's result of "Connect an AI…" (from `claude_setup::Outcome`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiResult {
-    /// `Outcome::line` (may hold several lines: an error, then what to paste).
+    /// `Outcome::line_with` (may hold several lines: an error, then what to paste).
     pub line: String,
     pub ok: bool,
     /// What to paste by hand (`claude_setup::manual_snippet`), for a failure.
@@ -336,10 +336,10 @@ pub struct AiResult {
 }
 
 impl AiResult {
-    /// `hoppy`: the CLI path (`None`: unknown, no snippet).
-    pub fn of(o: &claude_setup::Outcome, hoppy: Option<&std::path::Path>) -> Self {
+    /// `hoppy`: the CLI path (`None`: unknown, no snippet); the line in `s`'s language.
+    pub fn of(s: &Strings, o: &claude_setup::Outcome, hoppy: Option<&std::path::Path>) -> Self {
         AiResult {
-            line: o.line(),
+            line: o.line_with(&s.ai_words),
             ok: o.ok(),
             snippet: (!o.ok())
                 .then(|| hoppy.map(|h| claude_setup::manual_snippet(o.client, h)))
@@ -759,6 +759,22 @@ impl ControlUi for GuiControlUi {
 
     fn link_opened(&self, link: &Link) {
         self.push(link_opened_notice(self.s, link));
+    }
+
+    fn code_verified(&self, name: &str, result: Result<(), String>) {
+        let (text, error) = match result {
+            Ok(()) => (fill(self.s.code_ask_verified, &[("name", name)]), false),
+            Err(e) => (
+                fill(self.s.code_ask_failed, &[("name", name), ("error", &e)]),
+                true,
+            ),
+        };
+        self.push(Notice {
+            title: "Hoppy".to_owned(),
+            text: display_text(&text, SHOW_TEXT_MAX),
+            error,
+            action: BalloonAction::Nothing,
+        });
     }
 
     fn link_closed(&self, link: &Link) {

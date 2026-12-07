@@ -12,18 +12,22 @@
 //! | Windsurf | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
 //!
 //! `<config>` = `~/.config` (Linux), `~/Library/Application Support` (macOS), `%APPDATA%`
-//! (Windows). Edits are safe: other servers and keys stay (and keep their order); a file
-//! that is not plain JSON (comments) or where the key holds something else is refused with
-//! the snippet to paste; an entry called `hoppy` that is not ours is never replaced or
-//! removed; the original file is copied once to `<file>.bak-hoppy`; the new file is written
-//! next to it and renamed over it (same permissions); nothing is written when nothing
-//! changes.
+//! (Windows). Edits are safe: other servers and keys stay (and keep their order, numbers
+//! their text); a file that is not plain JSON (comments) or where the key holds something
+//! else is refused with the snippet to paste; Codex's TOML goes through `toml_edit`
+//! (comments and layout kept, odd forms refused, the result parsed again); an entry called
+//! `hoppy` that is not ours (command `hoppy`/`hoppy.exe`, args `["mcp"]`; Claude Code: `claude
+//! mcp get`) is never replaced or removed; the original file is copied once to
+//! `<file>.bak-hoppy`; a symlink is followed (the real file replaced, the link kept); the new
+//! file is created private next to the real one, given its permissions and renamed over it;
+//! nothing is written when nothing changes.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
+use toml_edit::{DocumentMut, Item, Table};
 
 use super::ojson::OJson;
 use super::{SERVER_NAME, find_program, setup_claude_code};
@@ -242,7 +246,30 @@ pub enum Change {
     Removed,
     /// Nothing of ours to remove.
     Absent,
+    /// An entry called `hoppy` that is not Hoppy's: left alone.
+    NotOurs,
 }
+
+/// The words of [`Outcome::line_with`]: [`OUTCOME_WORDS_EN`] for the CLI (English, like all
+/// its output); the tray's are in `gui::strings` (Italian + English).
+#[derive(Debug)]
+pub struct OutcomeWords {
+    pub added: &'static str,
+    pub updated: &'static str,
+    pub unchanged: &'static str,
+    pub removed: &'static str,
+    pub absent: &'static str,
+    pub not_ours: &'static str,
+}
+
+pub const OUTCOME_WORDS_EN: OutcomeWords = OutcomeWords {
+    added: "added",
+    updated: "updated",
+    unchanged: "already set up",
+    removed: "removed",
+    absent: "nothing to remove",
+    not_ours: "its \"hoppy\" entry is not Hoppy's: left alone",
+};
 
 /// One client's result, for the CLI and the tray.
 #[derive(Debug)]
@@ -255,19 +282,29 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// One line: `✓ Cursor: added (/home/me/.cursor/mcp.json)`.
+    /// One line in English (the CLI): `✓ Cursor: added (/home/me/.cursor/mcp.json)`.
     pub fn line(&self) -> String {
+        self.line_with(&OUTCOME_WORDS_EN)
+    }
+
+    /// One line with `w`'s words (the tray: its language). Error details stay as they are.
+    pub fn line_with(&self, w: &OutcomeWords) -> String {
         let name = self.client.label();
         match &self.result {
             Ok(c) => {
                 let (mark, word) = match c {
-                    Change::Added => ("✓", "added"),
-                    Change::Updated => ("✓", "updated"),
-                    Change::Unchanged => ("=", "already set up"),
-                    Change::Removed => ("✓", "removed"),
-                    Change::Absent => ("=", "nothing to remove"),
+                    Change::Added => ("✓", w.added),
+                    Change::Updated => ("✓", w.updated),
+                    Change::Unchanged => ("=", w.unchanged),
+                    Change::Removed => ("✓", w.removed),
+                    Change::Absent => ("=", w.absent),
+                    Change::NotOurs => ("!", w.not_ours),
                 };
-                format!("{mark} {name}: {word} ({})", self.place)
+                if self.place.is_empty() {
+                    format!("{mark} {name}: {word}")
+                } else {
+                    format!("{mark} {name}: {word} ({})", self.place)
+                }
             }
             Err(e) => format!("✗ {name}: {e}"),
         }
@@ -300,9 +337,8 @@ fn entry_for(client: Client, hoppy: &Path) -> serde_json::Value {
 /// A `command` that runs Hoppy's CLI (`…/hoppy` or `…\hoppy.exe`) with `args` `["mcp"]`.
 fn is_ours_json(entry: &OJson) -> bool {
     let cmd = entry.get("command").and_then(OJson::as_str).unwrap_or("");
-    let file = cmd.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
     let args_ok = matches!(entry.get("args"), Some(OJson::Arr(a)) if a.len() == 1 && a[0].as_str() == Some("mcp"));
-    (file == "hoppy" || file == "hoppy.exe") && args_ok
+    command_is_hoppy(cmd) && args_ok
 }
 
 fn json_key(client: Client) -> &'static str {
@@ -319,7 +355,7 @@ fn has_ours(client: Client, file: &Path) -> Result<bool> {
     };
     Ok(match client.format() {
         Format::ClaudeCli => false,
-        Format::CodexToml => toml_find(&text).is_some_and(|b| b.ours),
+        Format::CodexToml => matches!(toml_state(&toml_doc(&text)?).0, TomlEntry::Ours { .. }),
         _ => {
             let v = OJson::parse(&text)?;
             v.get(json_key(client))
@@ -402,149 +438,243 @@ fn toml_block(hoppy: &Path) -> String {
     )
 }
 
-/// `[mcp_servers.hoppy]` (spaces and `"hoppy"` quoting allowed) or one of its sub-tables.
-fn is_our_header(line: &str) -> bool {
-    let t = line.trim();
-    let Some(inner) = t.strip_prefix('[').and_then(|r| r.split(']').next()) else {
-        return false;
+/// `command` runs Hoppy's CLI: its file name is `hoppy` or `hoppy.exe` (any folder, any case).
+fn command_is_hoppy(cmd: &str) -> bool {
+    let file = cmd.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    file == "hoppy" || file == "hoppy.exe"
+}
+
+/// A Codex server entry (table or inline table) that is ours: Hoppy's CLI with `args =
+/// ["mcp"]` (the same rule as [`is_ours_json`]).
+fn toml_is_ours(t: &dyn toml_edit::TableLike) -> bool {
+    let cmd = t.get("command").and_then(Item::as_str).unwrap_or("");
+    let args_ok = t.get("args").and_then(Item::as_array).is_some_and(|a| {
+        a.len() == 1 && a.get(0).and_then(toml_edit::Value::as_str) == Some("mcp")
+    });
+    command_is_hoppy(cmd) && args_ok
+}
+
+/// What `mcp_servers.hoppy` is in a Codex `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlEntry {
+    Missing,
+    /// Ours; `table`: written as a `[mcp_servers.hoppy]` table (else inline or dotted keys).
+    Ours {
+        table: bool,
+    },
+    /// Another server called `hoppy`: never changed.
+    Foreign,
+}
+
+/// Where Hoppy stands in a parsed Codex config; `editable`: `mcp_servers` is missing or a
+/// `[mcp_servers…]` table (not `mcp_servers = {…}` or root dotted keys), so a
+/// `[mcp_servers.hoppy]` table can be added or removed without rewriting the user's form.
+fn toml_state(doc: &DocumentMut) -> (TomlEntry, bool) {
+    let Some(servers) = doc.get("mcp_servers") else {
+        return (TomlEntry::Missing, true);
     };
-    if t.starts_with("[[") {
-        return false;
-    }
-    let parts: Vec<String> = inner
-        .split('.')
-        .map(|p| p.trim().trim_matches('"').trim_matches('\'').to_owned())
-        .collect();
-    parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == SERVER_NAME
+    let editable = matches!(servers, Item::Table(t) if !t.is_dotted());
+    let entry = match servers.as_table_like().and_then(|s| s.get(SERVER_NAME)) {
+        None => TomlEntry::Missing,
+        Some(item) => match item.as_table_like() {
+            Some(t) if toml_is_ours(t) => TomlEntry::Ours {
+                table: matches!(item, Item::Table(t) if !t.is_dotted()),
+            },
+            _ => TomlEntry::Foreign,
+        },
+    };
+    (entry, editable)
 }
 
-/// Where our table is in a Codex `config.toml`.
-struct TomlBlock {
-    /// Line range (end exclusive) of `[mcp_servers.hoppy]` and its sub-tables.
-    lines: Vec<(usize, usize)>,
-    text: String,
-    ours: bool,
+fn toml_doc(text: &str) -> Result<DocumentMut> {
+    text.parse::<DocumentMut>()
+        .map_err(|e| anyhow::anyhow!("it is not valid TOML: {}", e.to_string().trim()))
 }
 
-fn toml_find(text: &str) -> Option<TomlBlock> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        if is_our_header(lines[i]) {
-            let start = i;
-            i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with('[') {
-                i += 1;
+/// The command of our `[mcp_servers.hoppy]` (`None`: not there or not ours).
+fn toml_command(doc: &DocumentMut) -> Option<String> {
+    doc.get("mcp_servers")?
+        .as_table_like()?
+        .get(SERVER_NAME)?
+        .as_table_like()
+        .filter(|t| toml_is_ours(*t))?
+        .get("command")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The highest header position in `t` (new tables go after it).
+fn toml_last_position(t: &Table) -> isize {
+    let mut max = t.position().unwrap_or(0);
+    for (_, item) in t.iter() {
+        match item {
+            Item::Table(sub) => max = max.max(toml_last_position(sub)),
+            Item::ArrayOfTables(a) => {
+                for sub in a.iter() {
+                    max = max.max(toml_last_position(sub));
+                }
             }
-            ranges.push((start, i));
-        } else {
-            i += 1;
+            _ => {}
         }
     }
-    if ranges.is_empty() {
-        return None;
-    }
-    let body: Vec<&str> = ranges
-        .iter()
-        .flat_map(|&(a, b)| lines[a..b].iter().copied())
-        .collect();
-    let command = body
-        .iter()
-        .find_map(|l| l.trim().strip_prefix("command").map(str::trim))
-        .and_then(|l| l.strip_prefix('='))
-        .map(|v| v.trim().trim_matches(['"', '\'']).to_lowercase())
-        .unwrap_or_default();
-    let file = command.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
-    let ours = file == "hoppy" || file == "hoppy.exe";
-    Some(TomlBlock {
-        lines: ranges,
-        text: body.join("\n"),
-        ours,
-    })
+    max
 }
 
-/// Our server set another way (`hoppy = {…}` under `[mcp_servers]`, or a dotted key): left to
-/// the user.
-fn toml_other_form(text: &str) -> bool {
-    let mut table = String::new();
-    for l in text.lines() {
-        let t = l.trim();
-        if t.starts_with('[') {
-            table = t.trim_matches(['[', ']']).trim().to_owned();
-            continue;
-        }
-        let key = t.split('=').next().unwrap_or("").trim();
-        if (table == "mcp_servers" && (key == SERVER_NAME || key.starts_with("hoppy.")))
-            || (table.is_empty() && key.starts_with("mcp_servers.hoppy"))
-        {
-            return true;
-        }
-    }
-    false
-}
+const TOML_BY_HAND: &str =
+    "\"mcp_servers\" is not written as [mcp_servers.NAME] tables: edit it by hand";
 
-fn toml_without(text: &str, block: &TomlBlock) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for (i, l) in text.lines().enumerate() {
-        if !block.lines.iter().any(|&(a, b)| (a..b).contains(&i)) {
-            out.push(l);
-        }
-    }
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-    let mut s = out.join("\n");
-    if !s.is_empty() {
-        s.push('\n');
-    }
-    s
-}
-
-/// New `config.toml` text with our table (or `None`: already there).
+/// New `config.toml` text with our table (or `None`: already there). Edited with
+/// `toml_edit`: comments, order and formatting of everything else stay; anything unexpected
+/// (invalid TOML, `mcp_servers` inline or dotted, our entry inline, a foreign `hoppy`) is
+/// refused; the result is parsed again and refused unless it has exactly our entry.
 pub fn toml_install(text: &str, hoppy: &Path) -> Result<Option<(String, Change)>> {
-    if toml_other_form(text) {
-        bail!("it sets \"{SERVER_NAME}\" in another form: edit it by hand");
+    let mut doc = toml_doc(text)?;
+    let want = hoppy.to_string_lossy().into_owned();
+    // Our table as written by the snippet (a literal string keeps Windows paths readable).
+    let block = toml_doc(&toml_block(hoppy))?;
+    let ours = block
+        .get("mcp_servers")
+        .and_then(|s| s.get(SERVER_NAME))
+        .and_then(Item::as_table)
+        .context("internal: the snippet has no table")?;
+    let (entry, editable) = toml_state(&doc);
+    if !editable {
+        bail!("{TOML_BY_HAND}");
     }
-    let block = toml_block(hoppy);
-    let (base, change) = match toml_find(text) {
-        None => (text.to_owned(), Change::Added),
-        Some(b) if !b.ours => bail!(
+    let change = match entry {
+        TomlEntry::Foreign => bail!(
             "it already has a different MCP server called \"{SERVER_NAME}\": rename or remove it first"
         ),
-        Some(b) if b.text.trim() == block.trim() => return Ok(None),
-        Some(b) => (toml_without(text, &b), Change::Updated),
+        TomlEntry::Ours { table: false } => {
+            bail!("it sets \"{SERVER_NAME}\" in another form: edit it by hand")
+        }
+        TomlEntry::Ours { table: true } => {
+            if toml_command(&doc).as_deref() == Some(want.as_str()) {
+                return Ok(None);
+            }
+            let command = ours
+                .get("command")
+                .cloned()
+                .context("internal: no command")?;
+            let t = doc["mcp_servers"][SERVER_NAME]
+                .as_table_mut()
+                .context("internal: not a table")?;
+            // Same key, same place: other keys and sub-tables (env…) stay.
+            t.insert("command", command);
+            Change::Updated
+        }
+        TomlEntry::Missing => {
+            let position = toml_last_position(doc.as_table()) + 1;
+            let mut table = ours.clone();
+            table.set_position(Some(position));
+            if !text.trim().is_empty() {
+                table.decor_mut().set_prefix("\n");
+            }
+            let servers = doc
+                .entry("mcp_servers")
+                .or_insert_with(|| {
+                    let mut t = Table::new();
+                    t.set_implicit(true);
+                    Item::Table(t)
+                })
+                .as_table_mut()
+                .context("internal: not a table")?;
+            servers.insert(SERVER_NAME, Item::Table(table));
+            Change::Added
+        }
     };
-    let mut out = base.trim_end().to_owned();
-    if !out.is_empty() {
-        out.push_str("\n\n");
+    let out = doc.to_string();
+    let check = toml_doc(&out).context("the edited file would not be valid TOML")?;
+    if toml_command(&check).as_deref() != Some(want.as_str()) {
+        bail!("the edited file would not have Hoppy's entry: edit it by hand");
     }
-    out.push_str(&block);
     Ok(Some((out, change)))
 }
 
-/// New `config.toml` text without our table (or `None`).
-pub fn toml_uninstall(text: &str) -> Option<String> {
-    toml_find(text)
-        .filter(|b| b.ours)
-        .map(|b| toml_without(text, &b))
+/// New `config.toml` text without our entry (or `None`: not there, or not ours, which is
+/// never touched). Refused (`Err`) when ours sits in a form it cannot remove cleanly.
+pub fn toml_uninstall(text: &str) -> Result<Option<String>> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut doc = toml_doc(text)?;
+    match toml_state(&doc) {
+        (TomlEntry::Ours { .. }, true) => {}
+        (TomlEntry::Ours { .. }, false) => bail!("{TOML_BY_HAND}"),
+        _ => return Ok(None),
+    }
+    doc["mcp_servers"]
+        .as_table_mut()
+        .context("internal: not a table")?
+        .remove(SERVER_NAME);
+    let out = doc.to_string();
+    let check = toml_doc(&out).context("the edited file would not be valid TOML")?;
+    if toml_state(&check).0 != TomlEntry::Missing {
+        bail!("Hoppy's entry could not be removed: edit it by hand");
+    }
+    Ok(Some(out))
+}
+
+/// The file `file` stands for: a symlink (dotfile managers such as stow or chezmoi) is
+/// followed, so the real file is replaced and the link stays.
+fn resolve_target(file: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(file) {
+        Ok(real) => Ok(real),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(file).is_ok() {
+                bail!(
+                    "{} is a link to a file that does not exist: fix the link first",
+                    file.display()
+                );
+            }
+            Ok(file.to_path_buf())
+        }
+        Err(e) => Err(e).with_context(|| format!("resolving {}", file.display())),
+    }
+}
+
+/// A new file only this user can read until its final permissions are set (unix: created
+/// with `mode`, never with the umask's default; the caller then sets the exact mode).
+fn create_private(path: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    o.open(path)
 }
 
 /// Replaces `file` with `text`: one backup of the original (`<file>.bak-hoppy`, never
-/// overwritten), a temp file next to it with the same permissions, then a rename.
+/// overwritten); a symlinked `file` is followed (the real file is replaced, the link kept);
+/// a temp file next to the real file, created private (unix: the original's mode, else
+/// 0600) and given the original's permissions, then renamed over it.
 pub fn write_safely(file: &Path, text: &str) -> Result<()> {
-    let dir = file.parent().context("no folder")?;
+    use std::io::Write;
+    let target = resolve_target(file)?;
+    let dir = target.parent().context("no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let old = fs::metadata(file).ok();
+    let old = fs::metadata(&target).ok();
     if old.is_some() {
         let mut bak = file.as_os_str().to_owned();
         bak.push(".bak-hoppy");
         let bak = PathBuf::from(bak);
-        if !bak.exists() {
-            fs::copy(file, &bak).with_context(|| format!("backing up to {}", bak.display()))?;
+        if fs::symlink_metadata(&bak).is_err() {
+            fs::copy(&target, &bak).with_context(|| format!("backing up to {}", bak.display()))?;
         }
     }
-    let name = file
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        old.as_ref()
+            .map_or(0o600, |m| m.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = 0;
+    let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -553,15 +683,20 @@ pub fn write_safely(file: &Path, text: &str) -> Result<()> {
         std::process::id(),
         &hoppy_core::protocol::new_token()[..8]
     ));
-    let written = fs::write(&tmp, text)
+    let written = create_private(&tmp, mode)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })
         .and_then(|()| match &old {
+            // The exact mode (the umask may have taken bits off at creation).
             Some(m) => fs::set_permissions(&tmp, m.permissions()),
             None => Ok(()),
         })
-        .and_then(|()| fs::rename(&tmp, file));
+        .and_then(|()| fs::rename(&tmp, &target));
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", file.display()));
+        return Err(e).with_context(|| format!("writing {}", target.display()));
     }
     Ok(())
 }
@@ -599,7 +734,7 @@ pub fn uninstall_file(client: Client, file: &Path) -> Result<Change> {
     let text = read_or_empty(file)?;
     let new = match client.format() {
         Format::ClaudeCli => bail!("Claude Code is set up through its CLI"),
-        Format::CodexToml => toml_uninstall(&text),
+        Format::CodexToml => toml_uninstall(&text)?,
         _ => json_uninstall(&text, json_key(client))?,
     };
     match new {
@@ -710,27 +845,105 @@ fn claude_code(add: bool, hoppy: &Path) -> Outcome {
         None => Err(format!(
             "the `claude` command was not found (run `{command}` where it is)"
         )),
-        Some(claude) => {
-            let args: Vec<std::ffi::OsString> = ["mcp", "remove", "--scope", "user", SERVER_NAME]
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            match super::run_claude(&claude, &args) {
-                Ok((true, _)) => Ok(Change::Removed),
-                Ok((false, text)) if text.to_lowercase().contains("not found") => {
-                    Ok(Change::Absent)
-                }
-                Ok((false, text)) => Err(format!("`{command}` failed: {text}")),
-                Err(e) => Err(format!("{e:#}")),
-            }
-        }
+        Some(claude) => claude_code_remove(&claude, &command),
     };
     let _ = hoppy;
+    let place = match result {
+        Ok(Change::NotOurs) => format!("claude mcp get {SERVER_NAME}"),
+        _ => command,
+    };
     Outcome {
         client,
         result,
-        place: command,
+        place,
     }
+}
+
+/// `claude mcp get hoppy` first: removes the entry only when it is Hoppy's.
+fn claude_code_remove(claude: &Path, command: &str) -> Result<Change, String> {
+    match super::claude_entry(claude) {
+        Ok(None) => return Ok(Change::Absent),
+        Ok(Some(ClaudeEntry::Ours)) => {}
+        Ok(Some(ClaudeEntry::NotOurs(_))) => return Ok(Change::NotOurs),
+        Ok(Some(ClaudeEntry::Unknown)) => {
+            return Err(format!(
+                "could not tell whether Claude Code's \"{SERVER_NAME}\" entry is Hoppy's \
+                 (`claude mcp get {SERVER_NAME}`): if it is, run `{command}`"
+            ));
+        }
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    let args: Vec<std::ffi::OsString> = ["mcp", "remove", "--scope", "user", SERVER_NAME]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    match super::run_claude(claude, &args) {
+        Ok((true, _)) => Ok(Change::Removed),
+        Ok((false, text)) if text.to_lowercase().contains("not found") => Ok(Change::Absent),
+        Ok((false, text)) => Err(format!("`{command}` failed: {text}")),
+        Err(e) => Err(format!("{e:#}")),
+    }
+}
+
+/// What `claude mcp get hoppy` says about the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeEntry {
+    /// User scope, stdio, Hoppy's CLI with the single argument `mcp`.
+    Ours,
+    /// Something else (the reason, for logs): never removed or replaced.
+    NotOurs(String),
+    /// The output could not be read (a newer `claude`?): nothing is changed.
+    Unknown,
+}
+
+/// Reads the text of a successful `claude mcp get hoppy` (`Scope:`, `Type:`, `Command:`,
+/// `Args:` lines).
+pub fn parse_claude_get(text: &str) -> ClaudeEntry {
+    let field = |name: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.trim().split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_owned())
+        })
+    };
+    if let Some(scope) = field("Scope")
+        && !scope.to_lowercase().contains("user")
+    {
+        return ClaudeEntry::NotOurs(format!("scope {scope}"));
+    }
+    if let Some(kind) = field("Type")
+        && !kind.eq_ignore_ascii_case("stdio")
+    {
+        return ClaudeEntry::NotOurs(format!("type {kind}"));
+    }
+    let Some(cmd) = field("Command") else {
+        return ClaudeEntry::Unknown;
+    };
+    let args = field("Args").unwrap_or_default();
+    if command_is_hoppy(&cmd) && args == "mcp" {
+        ClaudeEntry::Ours
+    } else {
+        ClaudeEntry::NotOurs(format!("command {cmd} {args}"))
+    }
+}
+
+/// The plan of a bare `hoppy mcp --install` (shown before asking): one line per client with
+/// the file it changes.
+pub fn install_plan(clients: &[Client]) -> String {
+    let at = Places::current().ok();
+    clients
+        .iter()
+        .map(|&c| {
+            let place = match (c, at.as_ref().and_then(|a| c.config_file(a))) {
+                (Client::ClaudeCode, _) => format!("claude mcp add --scope user {SERVER_NAME}"),
+                (_, Some(f)) => f.display().to_string(),
+                (_, None) => "?".to_owned(),
+            };
+            format!("  {} ({}): {place}", c.label(), c.id())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Parses `--install` / `--uninstall` values: client ids, or none / `all-detected` = every
@@ -969,31 +1182,234 @@ mod tests {
         let text = "model = \"o4\"\n\n[mcp_servers.github]\ncommand = \"gh\"\nargs = []\n\n[profiles.x]\nmodel = \"y\"\n";
         let (once, change) = toml_install(text, h).unwrap().unwrap();
         assert_eq!(change, Change::Added);
-        assert!(once.starts_with(text.trim_end()), "{once}");
-        assert!(once.ends_with("[mcp_servers.hoppy]\ncommand = 'C:\\Program Files\\Hoppy\\hoppy.exe'\nargs = [\"mcp\"]\n"), "{once}");
+        assert!(once.starts_with(text), "{once}");
+        assert!(once.ends_with("\n[mcp_servers.hoppy]\ncommand = 'C:\\Program Files\\Hoppy\\hoppy.exe'\nargs = [\"mcp\"]\n"), "{once}");
         assert!(toml_install(&once, h).unwrap().is_none(), "idempotent");
         let (moved, change) = toml_install(&once, Path::new("/usr/bin/hoppy"))
             .unwrap()
             .unwrap();
         assert_eq!(change, Change::Updated);
         assert_eq!(moved.matches("[mcp_servers.hoppy]").count(), 1);
-        assert!(moved.contains("command = '/usr/bin/hoppy'"));
+        assert!(moved.contains("command = '/usr/bin/hoppy'"), "{moved}");
         assert!(moved.contains("[mcp_servers.github]\ncommand = \"gh\""));
-        let back = toml_uninstall(&moved).unwrap();
+        let back = toml_uninstall(&moved).unwrap().unwrap();
         assert_eq!(back.trim_end(), text.trim_end(), "only ours removed");
-        assert!(toml_uninstall(&back).is_none());
-        // Sub-tables (env) go with it; a foreign "hoppy" and other forms are left alone.
-        let with_env = format!("{once}\n[mcp_servers.hoppy.env]\nA = \"1\"\n\n[other]\nx = 1\n");
-        let back = toml_uninstall(&with_env).unwrap();
+        assert!(toml_uninstall(&back).unwrap().is_none());
+        // Our sub-tables (env) go with it; what follows stays.
+        let with_env =
+            format!("{once}\n[mcp_servers.hoppy.env]\nA = \"1\"\n\n# keep me\n[other]\nx = 1\n");
+        let back = toml_uninstall(&with_env).unwrap().unwrap();
         assert!(
-            !back.contains("hoppy") && back.contains("[other]\nx = 1"),
+            !back.contains("hoppy") && back.contains("# keep me\n[other]\nx = 1"),
             "{back}"
         );
-        let foreign = "[mcp_servers.hoppy]\ncommand = \"npx\"\nargs = [\"hoppy-mcp\"]\n";
-        assert!(toml_install(foreign, h).is_err());
-        assert!(toml_uninstall(foreign).is_none());
-        assert!(toml_install("[mcp_servers]\nhoppy = { command = \"x\" }\n", h).is_err());
+        // An update keeps our other keys and sub-tables.
+        let (moved, _) = toml_install(&with_env, Path::new("/usr/bin/hoppy"))
+            .unwrap()
+            .unwrap();
+        assert!(
+            moved.contains("[mcp_servers.hoppy.env]\nA = \"1\"") && moved.contains("# keep me"),
+            "{moved}"
+        );
         assert_eq!(toml_string("/a'b\"c"), "\"/a'b\\\"c\"");
+    }
+
+    #[test]
+    fn codex_toml_forms() {
+        let h = Path::new("/usr/bin/hoppy");
+        // `[mcp_servers]` with a comment, quoted keys: found as the same table.
+        for text in [
+            "[mcp_servers] # my servers\n\n[mcp_servers.github]\ncommand = \"gh\"\n",
+            "[\"mcp_servers\"]\n[\"mcp_servers\".github]\ncommand = \"gh\"\n",
+            "[mcp_servers]\ngithub = { command = \"gh\" }\n",
+        ] {
+            let (out, _) = toml_install(text, h).unwrap().unwrap();
+            assert!(out.starts_with(text), "{out}");
+            let doc: DocumentMut = out.parse().unwrap();
+            assert_eq!(
+                doc["mcp_servers"]["hoppy"]["command"].as_str(),
+                Some("/usr/bin/hoppy")
+            );
+            assert!(doc["mcp_servers"]["github"].is_table_like());
+            assert!(toml_install(&out, h).unwrap().is_none(), "{out}");
+            assert_eq!(toml_uninstall(&out).unwrap().unwrap(), text);
+        }
+        // Ours, quoted header: recognised (no duplicate table), updated in place.
+        let quoted =
+            "[\"mcp_servers\".'hoppy'] # Hoppy\ncommand = \"/old/hoppy\"\nargs = [\"mcp\"]\n";
+        let (out, change) = toml_install(quoted, h).unwrap().unwrap();
+        assert_eq!(change, Change::Updated);
+        assert!(
+            out.starts_with("[\"mcp_servers\".'hoppy'] # Hoppy\n"),
+            "{out}"
+        );
+        assert!(toml_uninstall(&out).unwrap().unwrap().trim().is_empty());
+        // Ours inline: install refuses (no second table), uninstall removes the key only.
+        let inline = "[mcp_servers]\n# servers\ngithub = { command = \"gh\" }\nhoppy = { command = \"/usr/bin/hoppy\", args = [\"mcp\"] }\n";
+        assert!(toml_install(inline, h).is_err());
+        let back = toml_uninstall(inline).unwrap().unwrap();
+        assert_eq!(
+            back,
+            "[mcp_servers]\n# servers\ngithub = { command = \"gh\" }\n"
+        );
+        // `mcp_servers` inline or as root dotted keys: refused, never rewritten.
+        for odd in [
+            "mcp_servers = { hoppy = { command = \"/usr/bin/hoppy\", args = [\"mcp\"] } }\n",
+            "mcp_servers = { github = { command = \"gh\" } }\n",
+            "mcp_servers.hoppy.command = \"/usr/bin/hoppy\"\nmcp_servers.hoppy.args = [\"mcp\"]\n",
+        ] {
+            assert!(toml_install(odd, h).is_err(), "{odd}");
+        }
+        assert!(
+            toml_uninstall(
+                "mcp_servers = { hoppy = { command = \"/usr/bin/hoppy\", args = [\"mcp\"] } }\n"
+            )
+            .is_err()
+        );
+        assert!(
+            toml_uninstall("mcp_servers = { github = { command = \"gh\" } }\n")
+                .unwrap()
+                .is_none(),
+            "nothing of ours"
+        );
+        // Invalid TOML: refused.
+        assert!(toml_install("[mcp_servers\n", h).is_err());
+        assert!(toml_uninstall("x = = 1\n").is_err());
+    }
+
+    #[test]
+    fn codex_toml_foreign_hoppy_is_never_touched() {
+        let h = Path::new("/usr/bin/hoppy");
+        for foreign in [
+            // Another program.
+            "[mcp_servers.hoppy]\ncommand = \"npx\"\nargs = [\"hoppy-mcp\"]\n\n[mcp_servers.hoppy.env]\nTOKEN = \"x\"\n",
+            // A program called hoppy, other arguments (rule of is_ours_json).
+            "[mcp_servers.hoppy]\ncommand = \"/usr/bin/hoppy\"\nargs = [\"serve\"]\n[mcp_servers.hoppy.env]\nA = \"1\"\n",
+            "[mcp_servers.hoppy]\ncommand = \"/usr/bin/hoppy\"\nargs = [\"mcp\", \"--x\"]\n",
+            "[mcp_servers.hoppy]\ncommand = \"/usr/bin/hoppy\"\n",
+            "[mcp_servers]\nhoppy = { command = \"x\" }\n",
+        ] {
+            assert!(toml_install(foreign, h).is_err(), "{foreign}");
+            assert!(toml_uninstall(foreign).unwrap().is_none(), "{foreign}");
+            let doc: DocumentMut = foreign.parse().unwrap();
+            assert_eq!(toml_state(&doc).0, TomlEntry::Foreign, "{foreign}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_config_is_followed_not_replaced() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let dotfiles = tmp.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let real = dotfiles.join("mcp.json");
+        fs::write(&real, r#"{"apiKey": "k", "mcpServers": {}}"#).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let at = Places::under(&tmp.path().join("home"));
+        let file = Client::Cursor.config_file(&at).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // A relative link, as stow makes them.
+        symlink("../../dotfiles/mcp.json", &file).unwrap();
+        assert_eq!(
+            install_file(Client::Cursor, &file, &hoppy()).unwrap(),
+            Change::Added
+        );
+        assert!(
+            fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link stays"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(
+            v["mcpServers"]["hoppy"]["args"],
+            json!(["mcp"]),
+            "real file edited"
+        );
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names: Vec<String> = fs::read_dir(&dotfiles)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["mcp.json"], "no temp files next to the real one");
+        assert!(
+            file.with_file_name("mcp.json.bak-hoppy").is_file(),
+            "backup by the link"
+        );
+        assert_eq!(
+            uninstall_file(Client::Cursor, &file).unwrap(),
+            Change::Removed
+        );
+        assert!(
+            fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A dangling link: refused, nothing created.
+        let gemini = Client::Gemini.config_file(&at).unwrap();
+        fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+        symlink(tmp.path().join("missing.json"), &gemini).unwrap();
+        assert!(install_file(Client::Gemini, &gemini, &hoppy()).is_err());
+        assert!(!tmp.path().join("missing.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_files_are_never_readable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // Created private whatever the umask: the mode given, never wider.
+        let p = tmp.path().join("t");
+        create_private(&p, 0o600).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
+        assert!(create_private(&p, 0o600).is_err(), "never reuses a file");
+        // A new settings file is 0600; an existing one keeps its mode.
+        let new = tmp.path().join("new.json");
+        write_safely(&new, "{}\n").unwrap();
+        assert_eq!(
+            fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let shared = tmp.path().join("shared.json");
+        fs::write(&shared, "{}").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o644)).unwrap();
+        write_safely(&shared, "{\"a\": 1}\n").unwrap();
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn claude_code_entry_ownership() {
+        let ours = "hoppy:\n  Scope: User config (available in all your projects)\n  Status: ✓ Connected\n  Type: stdio\n  Command: /usr/bin/hoppy\n  Args: mcp\n  Environment:\n\nTo remove this server, run: claude mcp remove \"hoppy\" -s user\n";
+        assert_eq!(parse_claude_get(ours), ClaudeEntry::Ours);
+        let win = "hoppy:\n  Scope: User config\n  Type: stdio\n  Command: C:\\Program Files\\Hoppy\\hoppy.exe\n  Args: mcp\n";
+        assert_eq!(parse_claude_get(win), ClaudeEntry::Ours);
+        for other in [
+            ours.replace("/usr/bin/hoppy", "npx"),
+            ours.replace("Args: mcp", "Args: hoppy-mcp serve"),
+            ours.replace("Args: mcp", "Args: mcp --other"),
+            ours.replace(
+                "User config",
+                "Local config (private to you in this project)",
+            ),
+            "hoppy:\n  Scope: User config\n  Type: http\n  URL: https://example.invalid/mcp\n"
+                .to_owned(),
+        ] {
+            assert!(
+                matches!(parse_claude_get(&other), ClaudeEntry::NotOurs(_)),
+                "{other}"
+            );
+        }
+        assert_eq!(parse_claude_get("something new"), ClaudeEntry::Unknown);
     }
 
     #[test]
@@ -1035,7 +1451,31 @@ mod tests {
             place: "/h/.cursor/mcp.json".into(),
         };
         assert_eq!(o.line(), "✓ Cursor: added (/h/.cursor/mcp.json)");
+        let it = &crate::gui::IT.ai_words;
+        assert_eq!(
+            o.line_with(it),
+            format!("✓ Cursor: {} (/h/.cursor/mcp.json)", it.added)
+        );
+        let not_ours = Outcome {
+            client: Client::ClaudeCode,
+            result: Ok(Change::NotOurs),
+            place: String::new(),
+        };
+        assert!(
+            not_ours
+                .line()
+                .starts_with("! Claude Code: its \"hoppy\" entry is not Hoppy's")
+        );
         assert!(pick_clients(&["emacs".into()], false).is_err());
+        let plan = install_plan(&[Client::ClaudeCode, Client::Cursor]);
+        assert!(
+            plan.contains("Claude Code (claude-code): claude mcp add"),
+            "{plan}"
+        );
+        assert!(
+            plan.contains("Cursor (cursor): ") && plan.contains("mcp.json"),
+            "{plan}"
+        );
         assert_eq!(
             pick_clients(&["cursor".into(), "vscode".into(), "cursor".into()], false).unwrap(),
             [Client::Cursor, Client::VsCode]
