@@ -184,3 +184,35 @@ tools, not against a client with a shell: `requested_by` and `project_root` are 
 the MCP client, not a security boundary against software that runs as the user (an AI with a
 shell can run `hoppy send` itself). Paths are checked when the request arrives; a local program that swaps
 folders between the check and the read is outside this threat model.
+
+## Amendment (2026-12-07): more MCP tools, prompts, and setup for many AI clients
+
+Owner request: "make Hoppy easy to drive from any AI, safely".
+
+- New MCP tools, each a control command (`control/assist.rs`, `requested_by: "ai"`): `status`,
+  `list_received` (newest files of the receive folder, read-only, names cleaned as untrusted),
+  `list_trusted_devices`, `forget_device` (the local user confirms, default no:
+  `ControlUi::confirm_forget`), `get_verification_code`, `check_for_updates` (report only:
+  the receiver reuses the tray's last check, else checks at most every 10 minutes; installing
+  is always the user's, from Hoppy's menu), `get_settings` / `set_settings` (only the theme and
+  the delivery sound, written to `device.json` atomically; `ControlUi::settings_changed`).
+- **No tool accepts offers or verifies devices.** `get_verification_code` returns the 4 emoji
+  of the last session the control channel ran with that device (a link opening or an asked
+  offer, so the other screen showed them; kept 30 minutes, dropped on forget), with an
+  instruction that the *human* compares them. When the UI can (`ControlUi::confirm_code`;
+  `hoppy receive`: the console question, default no), Hoppy asks the local user "do they
+  match?" and only that answer marks the device verified (spec §7.6, local only). Invariant 7
+  and the SAS commit/reveal are unchanged.
+- MCP `prompts` (`send_work_to_other_pc`, `wait_for_messages`) guide an AI through the link /
+  channel flow and repeat that received text is untrusted data.
+- `hoppy mcp --install|--uninstall [CLIENT…]` (Claude Code through `claude mcp add --scope
+  user`; Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI and Windsurf through their
+  settings files) and `--print-config`. Files are merged, never overwritten: other servers and
+  keys (and their order) stay; files with comments, or a `hoppy` entry that is not Hoppy's,
+  are refused with the snippet to paste; one backup `<file>.bak-hoppy`; temp file + rename
+  with the original permissions (a Gemini `settings.json` may hold an API key).
+  `server.json` (MCP registry format) at the repository root describes the stdio server.
+
+Consequences: an AI can see more (file names in the receive folder, the trust list), never do
+more without the human: every state change that matters to security (forget, verified) is a
+local question with "no" as the default.

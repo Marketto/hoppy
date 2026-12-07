@@ -247,12 +247,19 @@ enum Command {
         #[command(subcommand)]
         action: MsgAction,
     },
-    /// MCP server on stdin/stdout for Claude Code and other AI clients (needs the running
-    /// Hoppy). `--install` adds it to Claude Code for this user.
+    /// MCP server on stdin/stdout for AI clients (needs the running Hoppy). `--install`
+    /// adds it to AI clients for this user, `--uninstall` removes it.
     Mcp {
-        /// Run `claude mcp add --scope user hoppy -- <this hoppy> mcp` and exit.
+        /// Add Hoppy to these AI clients and exit: claude-code, claude-desktop, cursor,
+        /// vscode, codex, gemini, windsurf, or all-detected (the default).
+        #[arg(long, num_args = 0.., value_name = "CLIENT", conflicts_with_all = ["uninstall", "print_config"])]
+        install: Option<Vec<String>>,
+        /// Remove Hoppy from these AI clients (default: every detected one that has it).
+        #[arg(long, num_args = 0.., value_name = "CLIENT", conflicts_with = "print_config")]
+        uninstall: Option<Vec<String>>,
+        /// Print the JSON snippet for any other MCP client and exit.
         #[arg(long)]
-        install: bool,
+        print_config: bool,
     },
     /// Devices this one remembers (encryption keys): list, forget, verify.
     Trust {
@@ -387,11 +394,28 @@ fn run(cli: Cli) -> Result<()> {
         } => return cmd_classic_menu(state, restart_explorer),
         Command::Link { action } => return cmd_link(action),
         Command::Msg { action } => return cmd_msg(action),
-        Command::Mcp { install: true } => {
-            println!("{}", hoppy::claude_setup::register_with_claude_code()?);
+        Command::Mcp {
+            install: Some(names),
+            ..
+        } => {
+            println!("{}", hoppy::claude_setup::run_cli(&names, true)?);
             return Ok(());
         }
-        Command::Mcp { install: false } => return Ok(hoppy::mcp::serve_stdio()?),
+        Command::Mcp {
+            uninstall: Some(names),
+            ..
+        } => {
+            println!("{}", hoppy::claude_setup::run_cli(&names, false)?);
+            return Ok(());
+        }
+        Command::Mcp {
+            print_config: true, ..
+        } => {
+            let cli = hoppy::claude_setup::hoppy_cli_path()?;
+            println!("{}", hoppy::claude_setup::generic_config(&cli));
+            return Ok(());
+        }
+        Command::Mcp { .. } => return Ok(hoppy::mcp::serve_stdio()?),
         Command::Send {
             files,
             link: Some(link),
@@ -1157,6 +1181,7 @@ fn cmd_receive(
     let ui = Arc::new(control::PromptUi {
         auto_yes: auto.control_links,
         asking: asking.clone(),
+        receive_dir: Some(dir.clone()),
     });
     let _control = match control::start_for(discovery.clone(), local.clone(), ui) {
         Ok(guard) => Some(guard),
@@ -1586,7 +1611,31 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["mcp", "--install"]),
-            Command::Mcp { install: true }
+            Command::Mcp { install: Some(v), .. } if v.is_empty()
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--install", "cursor", "vscode"]),
+            Command::Mcp { install: Some(v), .. } if v == ["cursor", "vscode"]
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--uninstall", "all-detected"]),
+            Command::Mcp { uninstall: Some(v), .. } if v == ["all-detected"]
+        ));
+        assert!(matches!(
+            parse(&["mcp", "--print-config"]),
+            Command::Mcp {
+                print_config: true,
+                install: None,
+                uninstall: None
+            }
+        ));
+        assert!(matches!(
+            parse(&["mcp"]),
+            Command::Mcp {
+                print_config: false,
+                install: None,
+                uninstall: None
+            }
         ));
         assert!(matches!(
             parse(&["send", "--link", "PC-B", "a.txt"]),

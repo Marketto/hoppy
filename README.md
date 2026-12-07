@@ -119,12 +119,19 @@ cargo run -p hoppy -- receive            # su un dispositivo
 cargo run -p hoppy -- send foto.jpg      # sull'altro: scegli il destinatario dalla lista
 ```
 
-**Collegamenti e Claude Code** — con Hoppy aperto su due PC puoi aprire un collegamento
+**Collegamenti** — con Hoppy aperto su due PC puoi aprire un collegamento
 (`hoppy link open "PC-Ufficio"`, confermato su entrambi), poi inviare file e messaggi senza
-conferme (`hoppy send --link`, `hoppy msg send`, `hoppy msg recv`). `hoppy mcp --install` aggiunge
-Hoppy a Claude Code: Claude può aprire collegamenti (sempre con il tuo consenso), inviare file e
-passare prompt alla sessione sull'altro PC. Dettagli:
-[`docs/platforms/desktop-links-mcp.md`](docs/platforms/desktop-links-mcp.md).
+conferme (`hoppy send --link`, `hoppy msg send`, `hoppy msg recv`).
+
+**Usare Hoppy da qualsiasi IA (MCP)** — `hoppy mcp --install` aggiunge Hoppy alle IA trovate
+sul PC (Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf); per le altre
+`hoppy mcp --print-config` stampa la configurazione. L'IA può aprire collegamenti, inviare file e
+prompt all'altro PC e leggere lo stato, ma ogni passo importante resta tuo: conferme,
+verifica dei 4 emoji, dispositivi da dimenticare, aggiornamenti.
+*EN: `hoppy mcp --install` registers Hoppy's MCP server with the AI clients found on this
+computer (`--print-config` for any other); the AI asks, you confirm.* Dettagli:
+[`docs/platforms/desktop-links-mcp.md`](docs/platforms/desktop-links-mcp.md) ·
+registro MCP: [`server.json`](server.json).
 
 ## Per chi sviluppa (umani e agenti AI)
 

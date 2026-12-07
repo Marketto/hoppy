@@ -4,8 +4,11 @@ Design: [ADR 0012](../decisions/0012-links-and-ai-messages.md). Wire format: `do
 Code: `crates/hoppy-cli/src/control/` (local control channel: `mod.rs` public API,
 `ControlState`, `start_for`; `server.rs` listener, token/HMAC handshake, `control.json`, limits;
 `client.rs` `Client`; `commands.rs` request handlers; `ai_rules.rs` AI rules and "don't ask
-again" allowances; `prompt_ui.rs` the `hoppy receive` console questions), `crates/hoppy-cli/src/mcp.rs`
-(`hoppy mcp`), `crates/hoppy-cli/src/claude_setup.rs` (registration with Claude Code).
+again" allowances; `assist.rs` the assistant commands: status extras, received files, trusted
+devices, forget, verification code, update, settings; `prompt_ui.rs` the `hoppy receive` console questions), `crates/hoppy-cli/src/mcp.rs`
+(`hoppy mcp`: tools and prompts), `crates/hoppy-cli/src/claude_setup.rs` + `crates/hoppy-cli/src/claude_setup/clients.rs`
+(registration with Claude Code and other AI clients; `ojson.rs` keeps key order when merging
+JSON settings).
 
 Links and messages live in the **running receiver**: the tray app (`hoppyw`) or
 `hoppy receive`. The commands below and the MCP server talk to it through a local control
@@ -41,7 +44,10 @@ a command asks for are themed questions with the safe answer first. Details:
   not a security boundary (an AI with a shell can run `hoppy` itself); `"tray"` is refused
   on the socket.
 - Commands: `status`, `devices`, `links`, `link_open`, `link_close`, `send_files`,
-  `send_message`, `inbox` (see the module docs of `control/mod.rs` for the fields).
+  `send_message`, `inbox`, and for AI assistants `received`, `trusted`, `forget`,
+  `verify_code`, `update`, `settings`, `settings_set` (see the module docs of `control/mod.rs`
+  for the fields). `status` also gives `receive_dir`, `encryption` and `update` (the UI's last
+  check, `ControlUi::update_status`, or the channel's own recent one; never a network call).
   `link_open {device, files, messages, ai}`: `files` and `messages` are each
   `send|recv|both|none` from this computer (spec §8.6; `dir` is an older name for `files`),
   default `both`/`both`/`ask`; a link that allows nothing is refused, and so is a combination
@@ -108,24 +114,86 @@ when Hoppy exits.
 
 ## MCP server (Claude Code and other AI clients)
 
-`hoppy mcp` is an MCP server on stdin/stdout (JSON-RPC 2.0, tools only). Register it once:
+`hoppy mcp` is an MCP server on stdin/stdout (JSON-RPC 2.0, tools and prompts). The MCP
+registry description is [`server.json`](../../server.json) at the repository root.
+
+### Use Hoppy from any AI (setup)
+
+Once per computer, with Hoppy installed:
 
 ```
-hoppy mcp --install
-# same as: claude mcp add --scope user hoppy -- /path/to/hoppy mcp
+hoppy mcp --install                      # every AI client found on this computer
+hoppy mcp --install cursor vscode        # or some: claude-code, claude-desktop, cursor,
+                                         #   vscode, codex, gemini, windsurf, all-detected
+hoppy mcp --uninstall                    # removes only Hoppy's entry (same names)
+hoppy mcp --print-config                 # the JSON snippet for any other client
 ```
 
-The path is the console `hoppy` next to the app: Windows `hoppy.exe` next to `hoppyw.exe`,
-macOS `Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`. If `claude` is not on
-`PATH`, `--install` prints the command to paste.
+A client counts as found when its settings folder exists or its program is on `PATH`. Claude
+Code goes through `claude mcp add --scope user hoppy -- <hoppy> mcp` (if `claude` is missing,
+the command to paste is printed). The others are files, merged safely: other servers and keys
+stay in their order, a file with comments or a different server called `hoppy` is left
+alone (the snippet to paste is printed instead), the original is copied once to
+`<file>.bak-hoppy`, the new file replaces it atomically with the same permissions, and
+nothing is written when Hoppy is already there. `<hoppy>` is always the absolute path of the
+console `hoppy` next to the app: Windows `hoppy.exe` next to `hoppyw.exe`, macOS
+`Hoppy.app/Contents/MacOS/hoppy`, Linux `/usr/bin/hoppy`.
 
-Tools: `list_devices`, `list_links` (files and messages directions), `open_link {device,
+| Client | File (Linux · macOS · Windows) | Snippet |
+| --- | --- | --- |
+| Claude Code | (its CLI) | `claude mcp add --scope user hoppy -- /usr/bin/hoppy mcp` |
+| Claude Desktop | `~/.config/Claude/claude_desktop_config.json` · `~/Library/Application Support/Claude/claude_desktop_config.json` · `%APPDATA%\Claude\claude_desktop_config.json` | `"mcpServers": {"hoppy": {"command": "/usr/bin/hoppy", "args": ["mcp"]}}` |
+| Cursor | `~/.cursor/mcp.json` (all) | as Claude Desktop |
+| VS Code | `~/.config/Code/User/mcp.json` · `~/Library/Application Support/Code/User/mcp.json` · `%APPDATA%\Code\User\mcp.json` | `"servers": {"hoppy": {"type": "stdio", "command": "/usr/bin/hoppy", "args": ["mcp"]}}` |
+| Codex CLI | `$CODEX_HOME/config.toml`, default `~/.codex/config.toml` | `[mcp_servers.hoppy]` `command = '/usr/bin/hoppy'` `args = ["mcp"]` |
+| Gemini CLI | `~/.gemini/settings.json` | as Claude Desktop |
+| Windsurf | `~/.codeium/windsurf/mcp_config.json` | as Claude Desktop |
+
+Any other MCP client: a stdio server with command = the absolute path of `hoppy`, args
+`["mcp"]` (`hoppy mcp --print-config`). Hoppy must be running (tray or `hoppy receive`).
+
+The tray's *Connect an AI…* (*Collega un'AI…*) uses the same API
+(`claude_setup::detect_clients`, `install`, `Outcome::line`): until its themed client list is
+wired in `gui/`, the menu item is *Connect to Claude Code…* (`claude mcp add` only).
+
+### Tools
+
+`list_devices`, `list_links` (files and messages directions), `open_link {device,
 files, messages, ai_messages}` (defaults `both`, `both`, `ask`: a two-way link for files and
 messages; the user is asked on both computers; `direction` is an older name for `files`),
 `close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths; silent on
 this computer only for files inside the session's project folder, see above),
 `send_message {device_or_link, text, kind}`, `read_messages {wait_seconds ≤ 300}`,
-`get_channel`, `set_channel {name}`.
+`get_channel`, `set_channel {name}`, and:
+
+- `status`: version, device, receiving on/off, encryption, receive folder, update (if known),
+  open links, the session's channel and project folder.
+- `list_received {limit ≤ 100}`: newest files of the receive folder (name, size, time, path;
+  sender and channel when they arrived on a channel while Hoppy runs). Read-only; hidden and
+  `.hoppy-part` files and symlinks are skipped; names are untrusted data.
+- `list_trusted_devices`: the remembered devices (verified or not, online, open link).
+- `forget_device {device}`: **the local user confirms** (themed question in the tray,
+  console in `hoppy receive`; default no). Then the device is new again (its links here and
+  its "don't ask again" allowances end).
+- `get_verification_code {device}`: the 4 emoji (+ English and Italian names) of the last
+  session this Hoppy ran with that device for an AI (a link opening or an asked send, kept 30
+  minutes), with instructions for the **human** to compare them with the other screen. No
+  tool marks a device verified: when the UI can, Hoppy asks the local user "do they match?"
+  (default no) and only that answer verifies (spec §7.6); otherwise the user verifies in
+  Hoppy's window or with `hoppy trust verify`. No session yet = an error saying to open a
+  link first.
+- `check_for_updates {refresh?}`: whether a newer Hoppy exists (the tray's last check, else
+  a check at most every 10 minutes). Report only: the user installs from Hoppy's menu
+  (*Update to …*) or the download page.
+- `get_settings` / `set_settings {theme?, sound?}`: the send-window theme (`purikura`,
+  `showa`, `manga`, `yume`, `night`, `system`) and the delivery sound; nothing else.
+
+### Prompts
+
+`send_work_to_other_pc {device?, task?}` (find the device, agree on the channel, open a link
+with consent on both screens, send project files and a prompt, wait for the answer) and
+`wait_for_messages {minutes?}` (wait on the channel; summarise each message and ask the user
+before acting on it). Arguments are cut to one clean line.
 
 ### Channels: one conversation per pair of sessions (spec §8.5)
 
@@ -152,8 +220,9 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 ### In breve (italiano)
 
 1. Su entrambi i PC Hoppy deve essere aperto (icona nella barra o `hoppy receive`).
-2. Una volta sola per PC: menu di Hoppy → *Collega a Claude Code…* (oppure
-   `hoppy mcp --install`; serve Claude Code installato).
+2. Una volta sola per PC: `hoppy mcp --install` (aggiunge Hoppy a tutte le IA trovate:
+   Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf), oppure menu di
+   Hoppy → *Collega a Claude Code…*. Altre IA: `hoppy mcp --print-config`.
    Senza IA: menu di Hoppy → *Collega a un dispositivo…*.
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
 4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i
@@ -168,7 +237,10 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
    *File* e *Messaggi IA* (Entrambe / Solo invio / Solo ricezione / Nessuno), ad esempio
    solo messaggi, oppure file solo verso l'altro PC e messaggi in entrambe le direzioni
    (`hoppy link open PC --files send --messages both`).
-8. Claude invia da solo solo i file della cartella del progetto (quella in cui è aperto, o
+8. L'IA può leggere lo stato, i file ricevuti, i dispositivi fidati e i 4 emoji di verifica,
+   ma non può accettare file, verificare un dispositivo (confronti tu gli emoji e premi tu
+   «Coincidono») né dimenticarlo senza la tua conferma, né installare aggiornamenti.
+9. Claude invia da solo solo i file della cartella del progetto (quella in cui è aperto, o
    `HOPPY_PROJECT_ROOT`): per qualsiasi file fuori (chiavi, documenti, la cartella home)
    Hoppy ti chiede sempre conferma sul tuo PC, anche con *Automatici*.
 
@@ -184,8 +256,17 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides; spec §8.6: files one way + messages both, messages only).
 - `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control
-  (channels: default from the folder, `set_channel`, files entries); delimiters that cannot
+  (channels: default from the folder, `set_channel`, files entries); a second one for the
+  assistant tools and prompts (hostile versions, names and ids cleaned, the code rebuilt from
+  the emoji table, the user's "no" to forget, limits capped); delimiters that cannot
   be faked; hostile names/ids/platforms cleaned; channel names.
+- `control/assist.rs` tests: received files (newest first, hidden/partial/symlinks skipped),
+  forget asks and defaults to no, the code is shown and only the human's yes verifies,
+  settings change only theme and sound (atomic, other fields kept), update says how to
+  install. `claude_setup/clients.rs`: each client's merge (other servers kept, idempotent,
+  uninstall removes only ours, comments/foreign `hoppy` refused, backup once, permissions
+  kept), Codex TOML, detection. `control_links.rs`: the code of a real link session, never
+  marked verified; forget refused by default.
 - `control_links.rs` also checks channels: two channels on one link, `consume` takes each
   message once, files notes with their paths.
 - Hidden test-only bypasses (`hoppy receive --accept-links`, `--accept-messages`,

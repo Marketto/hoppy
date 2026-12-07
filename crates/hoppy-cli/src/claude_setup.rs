@@ -1,8 +1,16 @@
-//! Registers `hoppy mcp` with Claude Code (ADR 0012 §5): `hoppy mcp --install`
-//! ([`register_with_claude_code`], English text) and the tray's "Link to Claude Code" item
-//! ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN). Runs `claude mcp add --scope user hoppy -- <hoppy> mcp`,
-//! where `<hoppy>` is the console CLI next to the running binary (Windows: `hoppy.exe`
-//! next to `hoppyw.exe`; macOS: `Hoppy.app/Contents/MacOS/hoppy`; Linux: `/usr/bin/hoppy`).
+//! Registers `hoppy mcp` with AI clients (ADR 0012 §5). Claude Code: `claude mcp add --scope
+//! user hoppy -- <hoppy> mcp` ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN);
+//! Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI and Windsurf: their own settings
+//! files, merged safely (`clients.rs`: [`detect_clients`], [`install`], [`uninstall`],
+//! [`run_cli`] for `hoppy mcp --install|--uninstall [CLIENT…]`, [`generic_config`] for
+//! `--print-config`). `<hoppy>` is the console CLI next to the running binary (Windows:
+//! `hoppy.exe` next to `hoppyw.exe`; macOS: `Hoppy.app/Contents/MacOS/hoppy`; Linux:
+//! `/usr/bin/hoppy`), always as an absolute path.
+
+mod clients;
+mod ojson;
+
+pub use clients::*;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -113,11 +121,31 @@ fn quote_windows(s: &str) -> String {
 /// the places its installer uses (`~/.local/bin`, `~/.claude/local`), or, on macOS, where
 /// Homebrew/npm put it (a menu-bar app gets a minimal `PATH` from launchd).
 pub fn find_claude() -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) {
-        &["claude.exe", "claude.cmd", "claude.bat", "claude"]
-    } else {
-        &["claude"]
-    };
+    find_program(&["claude"])
+}
+
+/// One of `names` (Windows: also with `.exe`, `.cmd`, `.bat`) on `PATH`, in `~/.local/bin`,
+/// `~/.claude/local` or, on macOS, Homebrew's folders.
+pub fn find_program(names: &[&str]) -> Option<PathBuf> {
+    let names: Vec<String> = names
+        .iter()
+        .flat_map(|n| {
+            if cfg!(windows) {
+                ["exe", "cmd", "bat", ""]
+                    .iter()
+                    .map(|ext| {
+                        if ext.is_empty() {
+                            (*n).to_owned()
+                        } else {
+                            format!("{n}.{ext}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![(*n).to_owned()]
+            }
+        })
+        .collect();
     // Empty or relative `PATH` entries would resolve against the current folder: skipped.
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {

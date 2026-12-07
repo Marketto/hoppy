@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.Marketto/hoppy",
+  "title": "Hoppy",
+  "description": "Send files and prompts to your nearby PCs, Macs and phones: local, encrypted, with your consent.",
+  "version": "0.1.0",
+  "websiteUrl": "https://marketto.github.io/hoppy/",
+  "repository": {
+    "url": "https://github.com/Marketto/hoppy",
+    "source": "github"
+  },
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "transport": "stdio",
+      "command": "hoppy",
+      "args": ["mcp"],
+      "install": "Install the Hoppy app (https://marketto.github.io/hoppy/), keep it running (tray icon or `hoppy receive`), then run `hoppy mcp --install` to add it to the AI clients found on this computer, or `hoppy mcp --print-config` for the JSON snippet.",
+      "docs": "https://github.com/Marketto/hoppy/blob/main/docs/platforms/desktop-links-mcp.md"
+    }
+  }
+}

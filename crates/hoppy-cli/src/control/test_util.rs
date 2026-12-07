@@ -8,6 +8,14 @@ use std::sync::Mutex;
 pub(super) struct FakeUi {
     pub(super) answer: Mutex<Consent>,
     pub(super) asked: Mutex<Vec<String>>,
+    /// `receive_dir`.
+    pub(super) dir: Mutex<Option<PathBuf>>,
+    /// `update_status`.
+    pub(super) update: Mutex<Option<UpdateStatus>>,
+    /// `can_confirm_code`.
+    pub(super) codes: AtomicBool,
+    /// `settings_changed` calls.
+    pub(super) settings: AtomicUsize,
 }
 
 impl ControlUi for FakeUi {
@@ -42,6 +50,37 @@ impl ControlUi for FakeUi {
             ask.can_remember
         ));
         *self.answer.lock().unwrap()
+    }
+
+    fn receive_dir(&self) -> Option<PathBuf> {
+        self.dir.lock().unwrap().clone()
+    }
+
+    fn update_status(&self) -> Option<UpdateStatus> {
+        self.update.lock().unwrap().clone()
+    }
+
+    /// `forget:ID:BY`.
+    fn confirm_forget(&self, id: &str, _: &TrustEntry, by: &str) -> Consent {
+        self.asked.lock().unwrap().push(format!("forget:{id}:{by}"));
+        *self.answer.lock().unwrap()
+    }
+
+    fn can_confirm_code(&self) -> bool {
+        self.codes.load(Ordering::SeqCst)
+    }
+
+    /// `code:ID:EMOJI`.
+    fn confirm_code(&self, d: &PeerKey, sas: &Sas) -> Consent {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(format!("code:{}:{}", d.id, sas.text));
+        *self.answer.lock().unwrap()
+    }
+
+    fn settings_changed(&self) {
+        self.settings.fetch_add(1, Ordering::SeqCst);
     }
 }
 
