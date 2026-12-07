@@ -212,6 +212,11 @@ Owner request: "make Hoppy easy to drive from any AI, safely".
   are refused with the snippet to paste; one backup `<file>.bak-hoppy`; temp file + rename
   with the original permissions (a Gemini `settings.json` may hold an API key).
   `server.json` (MCP registry format) at the repository root describes the stdio server.
+- The tray (all desktops): *Connect an AI…* (*Collega un'AI…*, was *Connect to Claude Code…*)
+  lists the detected clients as checkboxes (all ticked), installs into the ticked ones and
+  shows a summary; `GuiControlUi` asks the forget and "do they match?" questions as themed
+  windows (safe answer first, one question at a time), reports the tray's last update check
+  and re-reads `device.json` when an AI changes the theme or sound.
 
 Consequences: an AI can see more (file names in the receive folder, the trust list), never do
 more without the human: every state change that matters to security (forget, verified) is a

@@ -23,7 +23,7 @@ Decision: `docs/decisions/0007-linux-desktop.md`.
 | Verification dialog model (shared) | `crates/hoppy-cli/src/verify.rs` |
 | Self-update (.deb via pkexec, Mac app swap, relaunch helper) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui/update_ui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
-| Links, messages, control channel, MCP, *Connect to Claude Code…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
+| Links, messages, control channel, MCP, *Connect an AI…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
 | Per-user right-click entries, launcher, autostart (+ `check_entry`, the .desktop shape test) | `crates/hoppy-cli/src/linux/integration.rs` |
 | System-wide entries in the .deb: Nautilus extension, elementary contract | `apps/linux/hoppy-nautilus.py`, `apps/linux/hoppy.contract` |
 | Jingle players / curl+wget | `crates/hoppy-cli/src/linux/sound.rs`, `crates/hoppy-cli/src/unix/http.rs` (shared with macOS) |

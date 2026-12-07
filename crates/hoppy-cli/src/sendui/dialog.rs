@@ -13,8 +13,9 @@
 //! `verify::DialogView`: key changed, forget, restart Explorer, errors), [`AboutPage`],
 //! the trusted-devices list, and the link pages of spec §8 / ADR 0012: [`LinkRequest`],
 //! [`LinkOpen`], [`MessagePage`], the active-links list, and the device list of "Link to a
-//! device…" ([`DeviceRow`]). A [`DialogPage`] may carry a `copy` text (shown in a box with a
-//! Copy button: the manual `claude mcp add` command).
+//! device…" ([`DeviceRow`]), and "Connect an AI…" (`Page::AiClients`: one checkbox per AI app
+//! found, [`AiClientRow`]). A [`DialogPage`] may carry a `copy` text (shown in a box with a
+//! Copy button: the manual `claude mcp add` command, a settings snippet to paste).
 
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Action, Badge, Button, CodePanelView, EmojiView, FactView, GroupView, Mascot, MessageView,
-    OptionView, PanelState, RememberView, RowView, Screen, Tone, View,
+    OptionView, PanelState, PicksView, RememberView, RowView, Screen, Tone, View,
 };
 use crate::gui::{
     self, BTN_ACCEPT, BTN_CHECK_UPDATES, BTN_CLOSE, BTN_DECLINE, BTN_DIAGNOSTICS, BTN_GITHUB,
@@ -586,7 +587,26 @@ pub enum Page {
     },
     /// The home window (Linux: Hoppy opened while it runs, or no panel icon).
     Home(HomePage),
+    /// "Connect an AI…": the AI apps found, each a checkbox (all ticked), then Connect.
+    AiClients {
+        rows: Vec<AiClientRow>,
+    },
 }
+
+/// An AI app of "Connect an AI…" (`claude_setup::Detected`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiClientRow {
+    /// The product name ("Claude Code", "Cursor"…).
+    pub label: String,
+    /// Hoppy is in its settings already ("already connected" under the name).
+    pub linked: bool,
+}
+
+/// Most AI apps listed (the answer is a bit mask).
+pub const MAX_AI_CLIENTS: usize = 32;
+/// Buttons of "Connect an AI…".
+pub const AI_CANCEL: u32 = 161;
+pub const AI_CONNECT: u32 = 162;
 
 /// The home window: what the tray menu offers, as big buttons. Its buttons report at once
 /// ([`Step::Emit`]: the window stays open) except Quit; the theme radio group re-themes the
@@ -674,6 +694,7 @@ impl Page {
             Page::Links { rows } => rows.len() <= MAX_ROWS,
             Page::Devices { rows } => rows.len() <= MAX_ROWS,
             Page::Home(p) => Theme::from_id(&p.theme).is_some(),
+            Page::AiClients { rows } => !rows.is_empty() && rows.len() <= MAX_AI_CLIENTS,
             Page::Message(p) => {
                 p.text.chars().count() <= MESSAGE_SHOWN_MAX
                     && p.remember.as_ref().is_none_or(|r| {
@@ -710,6 +731,8 @@ pub enum Reply {
     },
     /// The button of row `i` (unlink: the window stays open; trusted: closes).
     Row { i: u32 },
+    /// "Connect" on `Page::AiClients`: bit `i` set = row `i` ticked (never 0).
+    Picks { mask: u32 },
 }
 
 /// What the window must do after an action.
@@ -752,6 +775,8 @@ pub struct DialogFlow {
     done: Vec<bool>,
     /// The home window's theme (index in `Theme::ALL`).
     theme: usize,
+    /// The ticked boxes of `Page::AiClients` (all at first).
+    picked: Vec<bool>,
 }
 
 impl DialogFlow {
@@ -769,7 +794,12 @@ impl DialogFlow {
             Page::Home(p) => Theme::ALL.iter().position(|t| t.id() == p.theme),
             _ => None,
         };
+        let picked = match &page {
+            Page::AiClients { rows } => vec![true; rows.len().min(MAX_AI_CLIENTS)],
+            _ => Vec::new(),
+        };
         DialogFlow {
+            picked,
             theme: theme.unwrap_or(0),
             armed: !page.unrequested(),
             page,
@@ -827,6 +857,7 @@ impl DialogFlow {
             Page::Links { .. } => format!("Hoppy — {}", t.links_title),
             Page::Devices { .. } => format!("Hoppy — {}", t.pick_title),
             Page::Home(_) => "Hoppy".to_owned(),
+            Page::AiClients { .. } => format!("Hoppy — {}", t.ai_title),
         }
     }
 
@@ -918,7 +949,20 @@ impl DialogFlow {
                 ]);
                 b.into_iter().map(|b| (b, false)).collect()
             }
+            Page::AiClients { .. } => vec![
+                (choose(AI_CANCEL, s.cancel, false), false),
+                (choose(AI_CONNECT, t.ai_connect, true), false),
+            ],
         }
+    }
+
+    /// The ticked boxes of `Page::AiClients` as a bit mask (0 = none).
+    fn picked_mask(&self) -> u32 {
+        self.picked
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .fold(0, |m, (i, _)| m | 1 << i)
     }
 
     /// A message from the page (already validated by `parse_action`).
@@ -931,6 +975,9 @@ impl DialogFlow {
                     return Vec::new();
                 };
                 if guarded && !self.armed || i == LINK_OPEN && self.allows_nothing() {
+                    return Vec::new();
+                }
+                if i == AI_CONNECT && self.picked_mask() == 0 {
                     return Vec::new();
                 }
                 if matches!(self.page, Page::Home(_)) && i != HOME_QUIT {
@@ -993,6 +1040,12 @@ impl DialogFlow {
                 }
                 Vec::new()
             }
+            Action::Toggle { i, on } => {
+                if let Some(box_on) = self.picked.get_mut(i as usize) {
+                    *box_on = on;
+                }
+                Vec::new()
+            }
             _ => Vec::new(),
         }
     }
@@ -1004,7 +1057,11 @@ impl DialogFlow {
                 msg: self.msg,
                 ai: self.ai,
             }),
-            (Page::LinkOpen(_) | Page::Devices { .. }, _) | (_, LIST_DONE) => None,
+            (Page::AiClients { .. }, AI_CONNECT) => Some(Reply::Picks {
+                mask: self.picked_mask(),
+            }),
+            (Page::LinkOpen(_) | Page::Devices { .. } | Page::AiClients { .. }, _)
+            | (_, LIST_DONE) => None,
             _ => match self.remember_box() {
                 Some(r) if self.remember && id == r.accept => Some(Reply::Choice { id: r.always }),
                 _ => Some(Reply::Choice { id }),
@@ -1020,8 +1077,9 @@ impl DialogFlow {
         v.buttons = buttons
             .into_iter()
             .map(|(mut b, guarded)| {
-                b.disabled =
-                    guarded && !self.armed || b.i == Some(LINK_OPEN) && self.allows_nothing();
+                b.disabled = guarded && !self.armed
+                    || b.i == Some(LINK_OPEN) && self.allows_nothing()
+                    || b.i == Some(AI_CONNECT) && self.picked_mask() == 0;
                 b
             })
             .collect();
@@ -1382,6 +1440,35 @@ impl DialogFlow {
                 }];
                 v.focus = Button::choose(HOME_SEND, "", true).key();
             }
+            Page::AiClients { rows } => {
+                v.screen = Screen::Dialog;
+                v.decor = "つなごう！";
+                v.title = t.ai_title.to_owned();
+                v.text = t.ai_text.to_owned();
+                v.picks = Some(PicksView {
+                    label: t.ai_list_label.to_owned(),
+                    items: rows
+                        .iter()
+                        .zip(&self.picked)
+                        .map(|(r, &on)| OptionView {
+                            label: r.label.clone(),
+                            hint: if r.linked {
+                                t.ai_linked.to_owned()
+                            } else {
+                                String::new()
+                            },
+                            on,
+                        })
+                        .collect(),
+                });
+                v.footnote = t.ai_footnote.to_owned();
+                if self.picked_mask() == 0 {
+                    v.note = t.ai_none_picked.to_owned();
+                    v.focus = Button::choose(AI_CANCEL, "", false).key();
+                } else {
+                    v.focus = Button::choose(AI_CONNECT, "", true).key();
+                }
+            }
         }
         v
     }
@@ -1643,6 +1730,38 @@ pub fn devices_fallback(s: &Strings, rows: &[DeviceRow]) -> DialogView {
     }
 }
 
+/// "Connect an AI…" without the webview: the apps listed, Cancel (the default) or Connect
+/// (all of them).
+pub fn ai_clients_fallback(s: &Strings, rows: &[AiClientRow]) -> DialogView {
+    let t = texts(s.italian);
+    let mut text = t.ai_text.to_owned();
+    for r in rows.iter().take(MAX_AI_CLIENTS) {
+        text.push_str("\n• ");
+        text.push_str(&r.label);
+        if r.linked {
+            text.push_str(&format!(" ({})", t.ai_linked));
+        }
+    }
+    DialogView {
+        title: format!("Hoppy — {}", t.ai_title),
+        text,
+        note: t.ai_footnote.to_owned(),
+        buttons: vec![
+            (AI_CANCEL, s.cancel.to_owned()),
+            (AI_CONNECT, t.ai_connect.to_owned()),
+        ],
+        kind: DialogKind::Confirm,
+        ..Default::default()
+    }
+}
+
+/// The rows ticked in a [`Reply::Picks`] mask (indices below `len`).
+pub fn picked_rows(mask: u32, len: usize) -> Vec<usize> {
+    (0..len.min(MAX_AI_CLIENTS))
+        .filter(|i| mask & (1 << i) != 0)
+        .collect()
+}
+
 /// Native fallback button ids of list rows: `FALLBACK_ROW_FIRST + index`.
 pub const FALLBACK_ROW_FIRST: u32 = 1000;
 
@@ -1755,6 +1874,14 @@ pub struct Texts {
     pub home_hint_other: &'static str,
     pub home_quit: &'static str,
     pub panel_note_title: &'static str,
+    /// "Connect an AI…" (`Page::AiClients`).
+    pub ai_title: &'static str,
+    pub ai_text: &'static str,
+    pub ai_list_label: &'static str,
+    pub ai_linked: &'static str,
+    pub ai_connect: &'static str,
+    pub ai_none_picked: &'static str,
+    pub ai_footnote: &'static str,
 }
 
 pub const IT: Texts = Texts {
@@ -1860,6 +1987,13 @@ pub const IT: Texts = Texts {
     home_hint_other: "Il pannello non mostra l'icona di Hoppy: aggiungi al pannello l'area di notifica (vassoio di sistema / Status Notifier). Fino ad allora apri Hoppy dalle applicazioni per ritrovare questa finestra.",
     home_quit: "Esci da Hoppy",
     panel_note_title: "Hoppy è attivo, ma senza icona nel pannello",
+    ai_title: "Collega un'AI",
+    ai_text: "Queste app di IA sono su questo computer. Quelle spuntate potranno usare Hoppy: inviare file e messaggi ai tuoi dispositivi, sempre con la tua conferma qui.",
+    ai_list_label: "App di IA trovate",
+    ai_linked: "già collegato",
+    ai_connect: "Collega",
+    ai_none_picked: "Spunta almeno un'app da collegare.",
+    ai_footnote: "Hoppy aggiunge solo la propria voce alle impostazioni di ogni app (e ne tiene una copia di sicurezza).",
 };
 
 pub const EN: Texts = Texts {
@@ -1965,6 +2099,13 @@ pub const EN: Texts = Texts {
     home_hint_other: "Your panel does not show Hoppy's icon: add the notification area (system tray / Status Notifier) to the panel. Until then, open Hoppy from the apps to get back to this window.",
     home_quit: "Quit Hoppy",
     panel_note_title: "Hoppy is running, without a panel icon",
+    ai_title: "Connect an AI",
+    ai_text: "These AI apps are on this computer. The ticked ones will be able to use Hoppy: send files and messages to your devices, always with your confirmation here.",
+    ai_list_label: "AI apps found",
+    ai_linked: "already connected",
+    ai_connect: "Connect",
+    ai_none_picked: "Tick at least one app to connect.",
+    ai_footnote: "Hoppy only adds its own entry to each app's settings (and keeps a backup copy).",
 };
 
 pub fn texts(italian: bool) -> &'static Texts {
@@ -2228,6 +2369,59 @@ pub fn sample_pages(s: &Strings) -> Vec<(&'static str, Page)> {
                     command: "claude mcp add --scope user hoppy -- \"C:\\Program Files\\Hoppy\\hoppy.exe\" mcp".into(),
                 },
             )),
+        ),
+        (
+            "ai_clients",
+            Page::AiClients {
+                rows: vec![
+                    AiClientRow {
+                        label: "Claude Code".into(),
+                        linked: false,
+                    },
+                    AiClientRow {
+                        label: "Cursor".into(),
+                        linked: true,
+                    },
+                    AiClientRow {
+                        label: "VS Code".into(),
+                        linked: false,
+                    },
+                ],
+            },
+        ),
+        (
+            "ai_summary",
+            Page::Dialog(gui::ai_setup_page(
+                s,
+                &[
+                    gui::AiResult {
+                        line: "✓ Claude Code: added (claude mcp add → /usr/bin/hoppy)".into(),
+                        ok: true,
+                        snippet: None,
+                    },
+                    gui::AiResult {
+                        line: "✗ Cursor: /home/marco/.cursor/mcp.json: not plain JSON. Add this by hand:\n{…}".into(),
+                        ok: false,
+                        snippet: Some("{\n  \"mcpServers\": {\n    \"hoppy\": {\n      \"command\": \"/usr/bin/hoppy\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}".into()),
+                    },
+                ],
+            )),
+        ),
+        (
+            "forget_ai",
+            Page::Dialog((&gui::forget_ask_dialog(s, "MacBook Air", "ai")).into()),
+        ),
+        (
+            "verify_ai",
+            Page::Dialog(
+                (&gui::code_ask_dialog(
+                    s,
+                    "PC-Studio",
+                    false,
+                    &hoppy_core::Sas::from_value(0x05_1234),
+                ))
+                    .into(),
+            ),
         ),
         (
             "home",
@@ -2827,12 +3021,18 @@ mod tests {
                     Page::Message(p) => message_fallback(s, p),
                     Page::Links { rows } => links_fallback(s, rows, &[]),
                     Page::Devices { rows } => devices_fallback(s, rows),
+                    Page::AiClients { rows } => ai_clients_fallback(s, rows),
                     _ => continue,
                 };
                 assert!(
                     matches!(
                         view.default_id(),
-                        LINK_DECLINE | LINK_CANCEL | MSG_CLOSE | MSG_DECLINE | LIST_DONE
+                        LINK_DECLINE
+                            | LINK_CANCEL
+                            | MSG_CLOSE
+                            | MSG_DECLINE
+                            | LIST_DONE
+                            | AI_CANCEL
                     ),
                     "{name}"
                 );
@@ -2878,6 +3078,56 @@ mod tests {
         let native = devices_fallback(s, &rows);
         assert_eq!(native.default_id(), LINK_CANCEL);
         assert_eq!(native.buttons[2].0, FALLBACK_ROW_FIRST + 1);
+    }
+
+    #[test]
+    fn ai_clients_are_checkboxes_all_ticked() {
+        let s = &EN;
+        let rows = vec![
+            AiClientRow {
+                label: "Claude Code".into(),
+                linked: false,
+            },
+            AiClientRow {
+                label: "Cursor".into(),
+                linked: true,
+            },
+        ];
+        let page = Page::AiClients { rows: rows.clone() };
+        assert!(page.valid() && !page.unrequested() && page.timeout().is_none());
+        assert!(!Page::AiClients { rows: Vec::new() }.valid());
+        let mut f = DialogFlow::new(page.clone());
+        let v = f.view(s);
+        assert_eq!(f.title(s), "Hoppy — Connect an AI");
+        let picks = v.picks.unwrap();
+        assert!(picks.items.iter().all(|o| o.on), "all ticked by default");
+        assert_eq!(picks.items[1].hint, "already connected");
+        assert_eq!(picks.items[0].hint, "");
+        assert_eq!(v.focus, "btn:choose:162");
+        // Untick Cursor: only Claude Code is connected.
+        assert!(f.action(Action::Toggle { i: 1, on: false }, s).is_empty());
+        assert!(f.action(Action::Toggle { i: 9, on: false }, s).is_empty());
+        assert_eq!(
+            f.action(choose(AI_CONNECT), s),
+            [Step::Finish(Some(Reply::Picks { mask: 0b01 }))]
+        );
+        assert_eq!(picked_rows(0b01, rows.len()), [0]);
+        assert_eq!(picked_rows(u32::MAX, 2), [0, 1]);
+        // Nothing ticked: Connect is disabled and does nothing.
+        let mut f = DialogFlow::new(page.clone());
+        f.action(Action::Toggle { i: 0, on: false }, s);
+        f.action(Action::Toggle { i: 1, on: false }, s);
+        let v = f.view(s);
+        let connect = v.buttons.iter().find(|b| b.i == Some(AI_CONNECT)).unwrap();
+        assert!(connect.disabled && !v.note.is_empty());
+        assert!(f.action(choose(AI_CONNECT), s).is_empty());
+        // Cancel and Esc: no answer.
+        assert_eq!(f.action(choose(AI_CANCEL), s), [Step::Finish(None)]);
+        let mut f = DialogFlow::new(page);
+        assert_eq!(f.action(Action::Escape, s), [Step::Finish(None)]);
+        let native = ai_clients_fallback(&IT, &rows);
+        assert_eq!(native.default_id(), AI_CANCEL);
+        assert!(native.text.contains("• Cursor (già collegato)"));
     }
 
     #[test]

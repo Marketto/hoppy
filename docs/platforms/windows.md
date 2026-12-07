@@ -26,7 +26,7 @@
   there are some; see [Links and messages](#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check mark = on),
   *Theme* ▸ (the send window's look; check mark = in use), on
   Windows 11 *"Send with Hoppy" directly on right-click (classic menu)* (check mark = on),
-  *Connect to Claude Code…*, *Trusted devices…* (themed list, *Forget…* per device), *About…* (themed window: mascot, version X.Y.Z (+ " · development" in dev builds), author Marco Ricupero, github.com/Marketto/hoppy, "Legal: Terms · Privacy · Licences"; buttons *Check for updates* (the main one; not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences), *Diagnostics* = the log, *Close*; the native fallback keeps *Close* as default), *Quit*. When an update
+  *Connect an AI…*, *Trusted devices…* (themed list, *Forget…* per device), *About…* (themed window: mascot, version X.Y.Z (+ " · development" in dev builds), author Marco Ricupero, github.com/Marketto/hoppy, "Legal: Terms · Privacy · Licences"; buttons *Check for updates* (the main one; not in dev builds), *GitHub page*, *Legal…* (the terms in the browser, linking to privacy and licences), *Diagnostics* = the log, *Close*; the native fallback keeps *Close* as default), *Quit*. When an update
   is available, a bold
   *Update to X.Y.Z…* comes first.
 - The tray's UI thread never does file, registry or network I/O: `device.json` (roaming
@@ -300,9 +300,18 @@ then `bye`), restarts or the PC shuts down. How-to for the CLI and AI side:
   until Hoppy closes" checkbox (native: *Sì, e non chiedere più*), bound to the device's key
   (for links, also to the same options; for outside files, to those folders; no checkbox for
   a device whose key is not known).
-- **Connect to Claude Code…**: runs `claude mcp add --scope user hoppy -- <hoppy.exe> mcp`
-  (`claude_setup.rs`; a worker, no console window). Done → a notice; `claude` not found or
-  failing → the command to paste, in a box with *Copy*.
+- **AI questions** (`GuiControlUi`, same one-question guard as offers): an AI or a command
+  asking to forget a device gets a themed "Forget “X”?" warning (*No* first and on timeout,
+  not activated); `get_verification_code` shows the 4 emoji in a themed window (*Not now*
+  first, *They match* → verified here, then a balloon). Theme and sound changed through
+  `set_settings` are re-read at once (menu, open home window). `check_for_updates` reports
+  the tray's last answered check.
+- **Connect an AI…** (*Collega un'AI…*): the AI apps found (`claude_setup::detect_clients`:
+  Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI, Windsurf) as
+  checkboxes, all ticked, "already connected" under those with Hoppy; *Connect* →
+  `claude_setup::install` on a worker (no console window) → a summary line per app, the first
+  failure's snippet in a box with *Copy*. Nothing found → `claude mcp add --scope user hoppy
+  -- <hoppy.exe> mcp`; `claude` not found or failing → that command, with *Copy*.
 
 ## Device verification
 
@@ -361,15 +370,18 @@ Developer notes for `crates/hoppy-cli` and `apps/windows/` (the agent skill
   §4): `127.0.0.1:0` + `control.json` (port, token, pid; 0600 / user-only folder) next to
   `device.json`; JSON lines; `start_for(discovery, local_with_links, Arc<dyn ControlUi>)` returns
   the guard (keep it alive). `hoppy receive` wires it with `PromptUi`; `hoppyw` with
-  `gui::GuiControlUi` (themed "an AI wants to link" warning, No first; `link_opened`/
-  `link_closed` balloons). `Client` is used by `hoppy link
+  `gui::GuiControlUi` (themed "an AI wants to link" / "forget X?" warnings and the 4-emoji
+  comparison, safe answer first; `link_opened`/`link_closed` balloons; `update_status` from
+  the tray's `Updates::status`; `settings_changed` → `Ctx::settings_changed`). `Client` is used by `hoppy link
   open|list|close|devices`, `hoppy msg send|recv`, `hoppy send --link` (all handled before
   `config::load_or_create`). Link openings asked through it ALWAYS get a local question.
 - `crates/hoppy-cli/src/mcp.rs` — `hoppy mcp`: MCP server on stdio (JSON-RPC 2.0, tools
   only) over the control client (`requested_by: "ai"`); stdout is JSON-RPC only.
-  `claude_setup.rs` — `hoppy mcp --install` / `register_with_claude_code()` (tray: the
-  structured `setup_claude_code()` → `gui::claude_setup_page`, Copy box) runs
-  `claude mcp add --scope user hoppy -- <hoppy CLI next to this exe> mcp`. Hidden consent
+  `claude_setup.rs` (+ `clients.rs`) — `hoppy mcp --install [CLIENT…]` (`run_cli`) and the
+  tray's *Connect an AI…* (`detect_clients` → `host::pick_ai_clients` (`Page::AiClients`,
+  checkboxes) → `install` → `gui::ai_setup_page`, Copy box; nothing detected →
+  `setup_claude_code()` → `gui::claude_setup_page`) register `<hoppy CLI next to this exe>
+  mcp` with each client (Claude Code: `claude mcp add --scope user hoppy -- … mcp`). Hidden consent
   bypasses of `hoppy receive` (`--accept-links`, `--accept-messages`, `--accept-control-links`)
   need `HOPPY_TEST=1`. How-to: `docs/platforms/desktop-links-mcp.md`.
 - Tray links (spec §8, `gui/links_ui.rs` + `gui/tray.rs`): `tray_mode` builds `Local::with_links`, announces links
@@ -377,7 +389,7 @@ Developer notes for `crates/hoppy-cli` and `apps/windows/` (the agent skill
   `LinkCtx` (counts in atomics refreshed by a 2 s poller: the UI thread never takes the link
   table/inbox locks), `GuiReceiver::{link_request, link_opened, message_request,
   message_received}` (shared `asking` guard with offers and `GuiControlUi`), menu items
-  `ID_LINK`/`ID_LINKS`/`ID_MESSAGES`/`ID_CLAUDE`, tooltip `tip_text`, `end_links_on_exit`
+  `ID_LINK`/`ID_LINKS`/`ID_MESSAGES`/`ID_AI`, tooltip `tip_text`, `end_links_on_exit`
   (parallel `close`, 1.5 s, then `set_transfer_port(0)` = bye: the `Arc<Discovery>` is not
   dropped). Pages: `host::pick_device` (`Page::Devices`), `host::show_page` (a `DialogPage`
   with `copy`).
@@ -608,5 +620,8 @@ send window's own list is in [Send window](#send-window)):
   device…* with code, unlink, messages + Copy, tooltip count, AI confirmation via
   `hoppy link open`, AI files from outside the project (`hoppy mcp` `send_files` with a path
   outside its folder: themed warning listing only those files; "don't ask again" then covers
-  the same folder only), *Connect to Claude Code…* with/without `claude`, Quit ends links on
-  the other side.
+  the same folder only), *Connect an AI…* (list of the AI apps installed, untick one,
+  summary; with no AI app: the `claude mcp add` command with Copy), an AI's
+  `forget_device` (No is the default) and `get_verification_code` (the emoji window, *They
+  match* verifies), `set_settings` theme change shows at once, Quit ends links on the other
+  side.

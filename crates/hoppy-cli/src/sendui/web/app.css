@@ -502,8 +502,9 @@ html, body {
 }
 .items li::before { content: "•"; position: absolute; left: 4px; color: var(--accent); }
 
-/* Radio groups (open a link). */
+/* Radio groups (open a link) and checkbox lists (connect an AI: `.picks`). */
 .groups { display: grid; gap: 10px; margin: 0 0 6px; }
+.picks { margin: 0 0 6px; }
 .group { margin: 0; padding: 0; border: 0; min-width: 0; }
 .group legend {
   padding: 0;

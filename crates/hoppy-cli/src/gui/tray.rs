@@ -16,7 +16,7 @@ pub(super) const ID_TRUSTED: u32 = 10;
 pub(super) const ID_LINK: u32 = 11;
 pub(super) const ID_LINKS: u32 = 12;
 pub(super) const ID_MESSAGES: u32 = 13;
-pub(super) const ID_CLAUDE: u32 = 14;
+pub(super) const ID_AI: u32 = 14;
 /// Entries of the "Theme" submenu: `ID_THEME_FIRST + index` in `Theme::ALL`.
 pub(super) const ID_THEME_FIRST: u32 = 20;
 /// Entries of the trusted-devices menu: `ID_TRUSTED_FIRST + index`.
@@ -240,6 +240,26 @@ impl Ctx {
     fn notify(&self, notice: Notice) {
         lock(&self.notices).push_back(notice);
         self.waker.wake();
+    }
+
+    /// device.json changed outside the tray (the control channel's `settings_set`: theme,
+    /// sound): re-read it on a worker, republish the menu, and redraw the home window if it
+    /// is open, so the change shows at once.
+    pub(super) fn settings_changed(&self) {
+        let ctx = self.clone();
+        thread::spawn(move || {
+            let io = lock(&CONFIG_IO);
+            match config::load_or_create() {
+                Ok(identity) => lock(&ctx.prefs).identity = identity,
+                Err(e) => diag::log(format!("settings: reading device.json failed: {e:#}")),
+            }
+            drop(io);
+            ctx.waker.wake();
+            let home_open = lock(&ctx.home).live.is_some();
+            if home_open {
+                ctx.show_home();
+            }
+        });
     }
 
     /// The home window (Linux; worker): device name, "Ready to receive", the menu's main
@@ -635,33 +655,76 @@ impl Ctx {
         });
     }
 
-    /// "Connect to Claude Code…" (worker): `claude mcp add` for this user, then a themed
-    /// notice (or the command to paste, with Copy).
-    fn connect_claude(&self) {
+    /// "Connect an AI…" (worker): the AI apps found on this computer as checkboxes (all
+    /// ticked; those with Hoppy already marked), `claude_setup::install` for the ticked ones,
+    /// then a themed summary (with the first failure's text to paste, Copy). None found:
+    /// Claude Code's `claude mcp add` (or the command to paste, with Copy).
+    fn connect_ai(&self) {
         static BUSY: AtomicBool = AtomicBool::new(false);
         let s = self.s;
         thread::spawn(move || {
             let Some(_busy) = DialogGuard::try_take(&BUSY) else {
                 return;
             };
-            match claude_setup::setup_claude_code() {
-                Ok(setup) => {
-                    diag::log(format!(
-                        "claude: {}",
-                        match &setup {
-                            Setup::Added { .. } => "registered",
-                            Setup::NoClaude { .. } => "claude not found",
-                            Setup::Failed { .. } => "claude mcp add failed",
-                        }
-                    ));
-                    host::show_page(&claude_setup_page(s, &setup));
-                }
-                Err(e) => {
-                    diag::log(format!("claude: {}", diag::error_chain(&e)));
-                    host::show_error(s.claude_title, &display_text(&format!("{e:#}"), 2000));
-                }
+            let found = claude_setup::detect_clients();
+            if found.is_empty() {
+                diag::log("ai setup: no AI app found, trying Claude Code");
+                connect_claude_code(s);
+                return;
             }
+            let rows: Vec<pages::AiClientRow> = found
+                .iter()
+                .map(|d| pages::AiClientRow {
+                    label: d.client.label().to_owned(),
+                    linked: d.has_hoppy,
+                })
+                .collect();
+            let Some(picked) = host::pick_ai_clients(&rows) else {
+                return;
+            };
+            let clients: Vec<claude_setup::Client> = picked
+                .iter()
+                .filter_map(|&i| found.get(i).map(|d| d.client))
+                .collect();
+            let outcomes = claude_setup::install(&clients);
+            // Ids and results only: the lines hold local paths.
+            diag::log(format!(
+                "ai setup: {}",
+                outcomes
+                    .iter()
+                    .map(|o| format!("{} {}", o.client.id(), if o.ok() { "ok" } else { "failed" }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            let hoppy = claude_setup::hoppy_cli_path().ok();
+            let results: Vec<AiResult> = outcomes
+                .iter()
+                .map(|o| AiResult::of(o, hoppy.as_deref()))
+                .collect();
+            host::show_page(&ai_setup_page(s, &results));
         });
+    }
+}
+
+/// "Connect an AI…" with no AI app found: `claude mcp add` for this user, then a themed
+/// notice (or the command to paste, with Copy). Worker threads only.
+fn connect_claude_code(s: &'static Strings) {
+    match claude_setup::setup_claude_code() {
+        Ok(setup) => {
+            diag::log(format!(
+                "claude: {}",
+                match &setup {
+                    Setup::Added { .. } => "registered",
+                    Setup::NoClaude { .. } => "claude not found",
+                    Setup::Failed { .. } => "claude mcp add failed",
+                }
+            ));
+            host::show_page(&claude_setup_page(s, &setup));
+        }
+        Err(e) => {
+            diag::log(format!("claude: {}", diag::error_chain(&e)));
+            host::show_error(s.claude_title, &display_text(&format!("{e:#}"), 2000));
+        }
     }
 }
 
@@ -797,7 +860,7 @@ impl TrayMenu {
         }
         items.extend([
             MenuItem::Separator,
-            MenuItem::Action(ID_CLAUDE, s.menu_claude),
+            MenuItem::Action(ID_AI, s.menu_ai),
             MenuItem::Action(ID_TRUSTED, s.menu_trusted),
             MenuItem::Action(ID_ABOUT, s.menu_about),
             MenuItem::Action(ID_QUIT, s.menu_quit),
@@ -910,6 +973,7 @@ pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()>
         );
     }
     let asking = Arc::new(AtomicBool::new(false));
+    let updates = Arc::new(Mutex::new(Updates::default()));
     let handler = Arc::new(GuiReceiver {
         s,
         waker: tray.waker(),
@@ -929,6 +993,8 @@ pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()>
         notices: Arc::clone(&notices),
         link: Arc::clone(&link),
         asking,
+        updates: Arc::clone(&updates),
+        ctx: ctx.clone(),
     });
     let _control = control::start_for(Arc::clone(&discovery), local.clone(), control_ui)
         .map_err(|e| diag::log(format!("control channel: {e}")))
@@ -938,7 +1004,6 @@ pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()>
     let serve_dir = dir.clone();
     thread::spawn(move || serve(listener, serve_dir, local, handler));
 
-    let updates = Arc::new(Mutex::new(Updates::default()));
     let mode = update_mode();
     // Installers of earlier updates (their folder could not be removed while they ran), and
     // what an interrupted Mac update left next to the app.
@@ -1013,7 +1078,7 @@ pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()>
             ID_LINK => ctx.link_to_device(),
             ID_LINKS => ctx.show_links(),
             ID_MESSAGES => ctx.show_messages(None),
-            ID_CLAUDE => ctx.connect_claude(),
+            ID_AI => ctx.connect_ai(),
             ID_ABOUT => ctx.show_about(mode, &updates),
             ID_QUIT => return false,
             id => {
@@ -1342,7 +1407,7 @@ mod tests {
             ID_LINK,
             ID_LINKS,
             ID_MESSAGES,
-            ID_CLAUDE,
+            ID_AI,
         ] {
             assert_eq!(theme_of_id(id), None);
         }
@@ -1350,7 +1415,7 @@ mod tests {
 
     #[test]
     fn link_menu_entries_and_tooltip() {
-        // Nothing open: only "Link to a device…" and "Connect to Claude Code…".
+        // Nothing open: only "Link to a device…" and "Connect an AI…".
         let (links, messages) = TrayMenu::link_texts(&IT, 0, 0, 0);
         assert_eq!((links.as_deref(), messages.as_deref()), (None, None));
         let mut menu = TrayMenu {
@@ -1373,7 +1438,7 @@ mod tests {
                 .collect()
         };
         let plain = ids(&menu);
-        assert!(plain.contains(&ID_LINK) && plain.contains(&ID_CLAUDE));
+        assert!(plain.contains(&ID_LINK) && plain.contains(&ID_AI));
         assert!(!plain.contains(&ID_LINKS) && !plain.contains(&ID_MESSAGES));
         // Right after "Send files…".
         assert_eq!(&plain[..2], [ID_SEND, ID_LINK]);

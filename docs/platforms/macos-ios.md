@@ -70,8 +70,8 @@ in Applications.
   menu lists remembered devices and forgets one. Dialogs can nest (a warning over an accept
   question); each closes only itself on timeout.
 - **Links and messages** (ADR 0012): the menu has *Collega a un dispositivo…*, *Collegamenti
-  attivi (N)…* / *Messaggi (N)…* (while there are some) and *Collega a Claude Code…* (looks
-  for `claude` also in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`: the menu-bar
+  attivi (N)…* / *Messaggi (N)…* (while there are some) and *Collega un'AI…* (the AI apps
+  found, as checkboxes; looks for `claude` also in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`: the menu-bar
   app gets launchd's minimal `PATH`). Same behaviour as Windows:
   [windows.md "Links and messages"](windows.md#links-and-messages).
 - **Send**: Finder → select files → right-click → **Services → Invia con Hoppy** (Finder

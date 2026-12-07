@@ -141,6 +141,27 @@
     return wrap;
   }
 
+  // A labelled group of real checkboxes ("Connect an AI…": the apps found, all ticked at
+  // first); Rust keeps their state and disables the primary button when none is ticked.
+  function picks(p) {
+    const set = el('fieldset', 'group picks');
+    set.append(el('legend', null, p.label));
+    p.items.forEach((o, i) => {
+      const label = el('label', 'option');
+      const box = el('input');
+      box.type = 'checkbox';
+      box.checked = !!o.on;
+      box.dataset.key = 'pick:' + i;
+      box.addEventListener('change', () => send({ t: 'toggle', i, on: box.checked }));
+      const text = el('span', 'option-text');
+      text.append(el('span', 'option-label', o.label));
+      if (o.hint) text.append(el('span', 'option-hint', o.hint));
+      label.append(box, text);
+      set.append(label);
+    });
+    return set;
+  }
+
   // The text is network data: textContent only, selectable, scrollable. Copy uses the
   // async clipboard (a user gesture), else the old selection + copy command; when both
   // fail the text stays selected and the hint says how to copy it by hand.
@@ -327,6 +348,7 @@
     if (v.items && v.items.length) parts.push(itemList(v));
     if (v.legal) parts.push(legalBlock(v.legal));
     if (v.groups && v.groups.length) parts.push(groups(v));
+    if (v.picks) parts.push(picks(v.picks));
     if (v.message) parts.push(messageBox(v.message));
     if (v.rows && v.rows.length) parts.push(rows(v));
     if (v.remember) parts.push(rememberBox(v.remember));

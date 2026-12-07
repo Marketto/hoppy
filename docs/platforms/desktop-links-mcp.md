@@ -19,9 +19,13 @@ channel; if nothing is running they say so ("Hoppy is not running").
 No command needed: the tray menu has *Link to a device…* (pick → *Files* and *AI messages*,
 each *Both ways* / *Send only* / *Receive only* / *None*, plus the AI mode *Ask* / *Automatic
 (no confirmation)*; defaults both / both / ask → the other device is asked), *Active links (N)…* (with *Unlink*), *Messages (N)…* (each with
-*Copy*) and *Connect to Claude Code…* (runs the `claude mcp add` below, or shows it with a
-Copy button when `claude` is not found). Requests from other devices and every link an AI or
-a command asks for are themed questions with the safe answer first. Details:
+*Copy*) and *Connect an AI…* / *Collega un'AI…* (the AI apps found on this computer as
+checkboxes, all ticked, those already set up marked "already connected"; *Connect* adds Hoppy
+to the ticked ones, then a summary line per app, with the first failure's snippet in a Copy
+box; no app found: Claude Code's `claude mcp add` below, or that command with a Copy button
+when `claude` is not found). Requests from other devices, every link an AI or a command asks
+for, forgetting a device and the 4-emoji comparison an AI asks for are themed questions with
+the safe answer first; theme and sound changed by an AI apply at once (home window too). Details:
 [windows.md "Links and messages"](windows.md#links-and-messages) (`crates/hoppy-cli/src/gui/links_ui.rs`).
 
 ## Control channel (local plumbing, not wire protocol)
@@ -152,9 +156,11 @@ console `hoppy` next to the app: Windows `hoppy.exe` next to `hoppyw.exe`, macOS
 Any other MCP client: a stdio server with command = the absolute path of `hoppy`, args
 `["mcp"]` (`hoppy mcp --print-config`). Hoppy must be running (tray or `hoppy receive`).
 
-The tray's *Connect an AI…* (*Collega un'AI…*) uses the same API
-(`claude_setup::detect_clients`, `install`, `Outcome::line`): until its themed client list is
-wired in `gui/`, the menu item is *Connect to Claude Code…* (`claude mcp add` only).
+The tray's *Connect an AI…* (*Collega un'AI…*) uses the same API: `claude_setup::detect_clients`
+→ a themed checkbox list (`sendui::dialog` `Page::AiClients`; native fallback: all or
+nothing) → `install(&[Client])` on a worker → a themed summary of `Outcome::line` (with
+`manual_snippet` of the first failure to copy). Nothing detected → `setup_claude_code` (the
+`claude mcp add` command to paste, with Copy, when `claude` is missing).
 
 ### Tools
 
@@ -172,21 +178,23 @@ this computer only for files inside the session's project folder, see above),
   sender and channel when they arrived on a channel while Hoppy runs). Read-only; hidden and
   `.hoppy-part` files and symlinks are skipped; names are untrusted data.
 - `list_trusted_devices`: the remembered devices (verified or not, online, open link).
-- `forget_device {device}`: **the local user confirms** (themed question in the tray,
-  console in `hoppy receive`; default no). Then the device is new again (its links here and
+- `forget_device {device}`: **the local user confirms** (themed question in the tray, "No"
+  first, one question at a time; console in `hoppy receive`; default no). Then the device is new again (its links here and
   its "don't ask again" allowances end).
 - `get_verification_code {device}`: the 4 emoji (+ English and Italian names) of the last
   session this Hoppy ran with that device for an AI (a link opening or an asked send, kept 30
   minutes), with instructions for the **human** to compare them with the other screen. No
-  tool marks a device verified: when the UI can, Hoppy asks the local user "do they match?"
-  (default no) and only that answer verifies (spec §7.6); otherwise the user verifies in
+  tool marks a device verified: when the UI can (the tray: a themed window with the 4 emoji,
+  *Not now* first, *They match*), Hoppy asks the local user "do they match?" (default no) and
+  only that answer verifies (spec §7.6), then a notification; otherwise the user verifies in
   Hoppy's window or with `hoppy trust verify`. No session yet = an error saying to open a
   link first.
-- `check_for_updates {refresh?}`: whether a newer Hoppy exists (the tray's last check, else
-  a check at most every 10 minutes). Report only: the user installs from Hoppy's menu
+- `check_for_updates {refresh?}`: whether a newer Hoppy exists (the tray's last answered
+  check, else a check at most every 10 minutes). Report only: the user installs from Hoppy's menu
   (*Update to …*) or the download page.
 - `get_settings` / `set_settings {theme?, sound?}`: the send-window theme (`purikura`,
-  `showa`, `manga`, `yume`, `night`, `system`) and the delivery sound; nothing else.
+  `showa`, `manga`, `yume`, `night`, `system`) and the delivery sound; nothing else. The
+  tray re-reads them at once (menu, and the home window if open).
 
 ### Prompts
 
@@ -222,7 +230,7 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 1. Su entrambi i PC Hoppy deve essere aperto (icona nella barra o `hoppy receive`).
 2. Una volta sola per PC: `hoppy mcp --install` (aggiunge Hoppy a tutte le IA trovate:
    Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, Windsurf), oppure menu di
-   Hoppy → *Collega a Claude Code…*. Altre IA: `hoppy mcp --print-config`.
+   Hoppy → *Collega un'AI…* (spunta le app da collegare). Altre IA: `hoppy mcp --print-config`.
    Senza IA: menu di Hoppy → *Collega a un dispositivo…*.
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
 4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i

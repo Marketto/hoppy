@@ -40,9 +40,11 @@
 //!   on Quit each peer gets a best-effort `close`): the tray announces `"links":2`, asks
 //!   about link requests and messages with the themed pages (`GuiReceiver`), runs the local
 //!   control channel for `hoppy link|msg` and `hoppy mcp` (`control/`, `GuiControlUi`:
-//!   every link asked by an AI or a command is confirmed here first), and offers "Link to a
-//!   device…", "Active links (N)…", "Messages (N)…" and "Connect to Claude Code…"
-//!   (`claude_setup.rs`) in its menu; the tooltip counts the open links.
+//!   every link asked by an AI or a command is confirmed here first, so are forgetting a
+//!   device and the 4-emoji comparison an AI asks for; theme/sound changes apply at once),
+//!   and offers "Link to a device…", "Active links (N)…", "Messages (N)…" and "Connect an
+//!   AI…" (`claude_setup.rs`: the AI apps found, ticked, then a summary) in its menu; the
+//!   tooltip counts the open links.
 //! - Firewall (`firewall.rs`): the tray checks at start whether other devices can reach it;
 //!   if not, a balloon (once per version) and a menu item offer to add the rules (UAC →
 //!   `hoppyw firewall --apply`) or to set a Public network to Private.
@@ -76,13 +78,13 @@ use hoppy_core::protocol::{DISCOVERY_PORT, TRANSFER_PORT};
 use hoppy_core::transfer::serve;
 use hoppy_core::{
     Discovery, Error, InboxEntry, Link, LinkAi, LinkDir, LinkEnd, LinkOpenOutcome, Links, Local,
-    Message, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, SendOutcome,
+    Message, MessageAnswer, Offer, Peer, PeerKey, Progress, ReceiveHandler, Sas, SendOutcome,
     SessionInfo, TextKind, Trust, TrustEntry, TrustState, TrustStore, Warning, accept_callbacks,
     close_link, open_link_split, send_to_peer,
 };
 
 use crate::claude_setup::{self, Setup};
-use crate::control::{self, AiFiles, Consent, ControlUi, LinkTerms, shown_path};
+use crate::control::{self, AiFiles, Consent, ControlUi, LinkTerms, UpdateStatus, shown_path};
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};

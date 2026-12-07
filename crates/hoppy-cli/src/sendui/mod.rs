@@ -166,6 +166,11 @@ pub enum Action {
     Remember {
         on: bool,
     },
+    /// Checkbox `i` of a dialog's list of choices ([`View::picks`]) changed.
+    Toggle {
+        i: u32,
+        on: bool,
+    },
 }
 
 /// The legal screen's checkboxes (docs/legal/README.md).
@@ -211,7 +216,7 @@ pub fn parse_action(raw: &str) -> Option<Action> {
     };
     let fields = match map.get("t")?.as_str()? {
         "pick" | "choose" | "row" | "remember" => 2,
-        "tick" | "opt" => 3,
+        "tick" | "opt" | "toggle" => 3,
         _ => 1,
     };
     if map.len() != fields {
@@ -1098,7 +1103,17 @@ pub struct View {
     pub footnote: String,
     /// "Don't ask again until Hoppy closes" ([`Action::Remember`]), above the buttons.
     pub remember: Option<RememberView>,
+    /// A list of checkboxes ([`Action::Toggle`]): the AI apps to connect.
+    pub picks: Option<PicksView>,
     pub buttons: Vec<Button>,
+}
+
+/// Checkboxes in a labelled group (real `<input type=checkbox>`, each with its label).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PicksView {
+    /// The group's legend.
+    pub label: String,
+    pub items: Vec<OptionView>,
 }
 
 /// The single checkbox of a dialog (a real `<input type=checkbox>` with its label).
@@ -1138,6 +1153,7 @@ impl Default for View {
             rows_label: String::new(),
             footnote: String::new(),
             remember: None,
+            picks: None,
             buttons: Vec::new(),
         }
     }
@@ -1421,6 +1437,17 @@ mod tests {
                 on: true
             })
         );
+        assert_eq!(
+            parse_action(r#"{"t":"toggle","i":2,"on":false}"#),
+            Some(Action::Toggle { i: 2, on: false })
+        );
+        for bad in [
+            r#"{"t":"toggle","i":2}"#,
+            r#"{"t":"toggle","i":2,"on":1}"#,
+            r#"{"t":"toggle","i":2,"on":true,"x":0}"#,
+        ] {
+            assert_eq!(parse_action(bad), None, "{bad}");
+        }
         for bad in [
             "",
             "null",

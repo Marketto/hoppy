@@ -1,5 +1,6 @@
-//! Registers `hoppy mcp` with AI clients (ADR 0012 §5). Claude Code: `claude mcp add --scope
-//! user hoppy -- <hoppy> mcp` ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN);
+//! Registers `hoppy mcp` with AI clients (ADR 0012 §5; the tray's *Connect an AI…* and
+//! `hoppy mcp --install`). Claude Code: `claude mcp add --scope user hoppy -- <hoppy> mcp`
+//! ([`setup_claude_code`], a [`Setup`] the tray words in IT/EN);
 //! Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI and Windsurf: their own settings
 //! files, merged safely (`clients.rs`: [`detect_clients`], [`install`], [`uninstall`],
 //! [`run_cli`] for `hoppy mcp --install|--uninstall [CLIENT…]`, [`generic_config`] for
@@ -239,25 +240,6 @@ pub fn setup_claude_code() -> Result<Setup> {
             command,
         }
     })
-}
-
-/// [`setup_claude_code`] for `hoppy mcp --install`. `Ok` carries a message for the user,
-/// also when `claude` is not installed (then it says what to paste).
-pub fn register_with_claude_code() -> Result<String> {
-    match setup_claude_code()? {
-        Setup::Added { cli } => Ok(format!(
-            "Hoppy is now available in Claude Code (MCP server \"{SERVER_NAME}\": {} mcp). \
-             Start a new Claude Code session to use it; Hoppy must be running (tray or \
-             `hoppy receive`).",
-            cli.display()
-        )),
-        Setup::NoClaude { command } => Ok(format!(
-            "Claude Code (the `claude` command) was not found. After installing it, run:\n  {command}"
-        )),
-        Setup::Failed { detail, command } => {
-            bail!("`claude mcp add` failed: {detail}\nRun it by hand:\n  {command}")
-        }
-    }
 }
 
 #[cfg(test)]

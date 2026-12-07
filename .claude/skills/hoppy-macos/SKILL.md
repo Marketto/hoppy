@@ -17,7 +17,7 @@ UX, files, first launch, test plan: `docs/platforms/macos-ios.md`. Decision:
 | Pure helpers + Info.plist consistency test (run on Linux) | `crates/hoppy-cli/src/macos/mod.rs` |
 | curl update transport (shared with Linux) | `crates/hoppy-cli/src/unix/http.rs` |
 | Update check cadence (shared, all desktops) | `crates/hoppy-cli/src/update.rs` (`Cadence`, `check_due`; timings in `docs/release.md` "When the desktop trays check for updates") + `gui/update_ui.rs` (`request_update_check`; *About…* dialog `about_dialog` with *Check for updates*) |
-| Links, messages, control channel, MCP, *Connect to Claude Code…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
+| Links, messages, control channel, MCP, *Connect an AI…* (shared, all desktops; ADR 0012) | read `docs/platforms/desktop-links-mcp.md` first; tray side `crates/hoppy-cli/src/gui/links_ui.rs` (`LinkCtx`, `GuiControlUi`) + `gui/receiver.rs` (`GuiReceiver` link hooks) |
 | Self-update (download .dmg, hdiutil/ditto/codesign/PlistBuddy, swap, relaunch) | `crates/hoppy-cli/src/unix/selfupdate.rs` |
 | Verification dialogs: themed `hoppyw dialog` child processes first (`sendui::host`, WKWebView, ADR 0011 amendment; one tao/AppKit setup per process, so never in the tray process); fallback `show_dialog`: NSAlert + accessory view with the 4 emoji and their names only; the smoke test checks its 8 labels | `crates/hoppy-cli/src/sendui/host.rs`, `crates/hoppy-cli/src/macos/ui.rs`, model in `crates/hoppy-cli/src/verify.rs` |
 | Bundle metadata, Finder service, privacy texts | `apps/macos/Info.plist`, `apps/macos/it.lproj/`, `apps/macos/en.lproj/` |

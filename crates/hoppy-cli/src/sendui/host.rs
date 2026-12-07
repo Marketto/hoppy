@@ -31,6 +31,8 @@
 //! let i = host::pick_device(&rows)?;
 //! // A notice with a text to copy (the manual `claude mcp add` command).
 //! host::show_page(&DialogPage { copy: Some(cmd), .. });
+//! // "Connect an AI…": the rows ticked (all of them by default), `None` = cancelled.
+//! let picked: Vec<usize> = host::pick_ai_clients(&rows)?;
 //! ```
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -44,9 +46,10 @@ use hoppy_core::{MessageAnswer, Offer, SessionInfo};
 
 use super::Init;
 use super::dialog::{
-    self, AboutPage, ActiveLink, AiMode, DeviceRow, DialogFlow, DialogPage, FALLBACK_ROW_FIRST,
-    LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest, LinkWay, MSG_ACCEPT,
-    MSG_ACCEPT_ALWAYS, MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step, TrustedRow,
+    self, AboutPage, ActiveLink, AiClientRow, AiMode, DeviceRow, DialogFlow, DialogPage,
+    FALLBACK_ROW_FIRST, LINK_ACCEPT, LINK_MATCH, LINK_OPEN, LIST_DONE, LinkOpen, LinkRequest,
+    LinkWay, MSG_ACCEPT, MSG_ACCEPT_ALWAYS, MessagePage, OfferPage, Page, REQUEST_MAX, Reply, Step,
+    TrustedRow,
 };
 use super::window::{self, Input, Options};
 use crate::diag;
@@ -206,6 +209,28 @@ pub fn pick_device(rows: &[DeviceRow]) -> Option<usize> {
             (i < rows.len()).then_some(i)
         }
     }
+}
+
+/// "Connect an AI…": the rows the user left ticked (never empty), `None` = cancelled. Without
+/// the webview the native question offers all of them or nothing.
+pub fn pick_ai_clients(rows: &[AiClientRow]) -> Option<Vec<usize>> {
+    let rows: Vec<AiClientRow> = rows.iter().take(dialog::MAX_AI_CLIENTS).cloned().collect();
+    let picked = match present(
+        &Page::AiClients { rows: rows.clone() },
+        &DialogLive::new(),
+        |_| {},
+    ) {
+        Ran::Answered(Some(Reply::Picks { mask })) => dialog::picked_rows(mask, rows.len()),
+        Ran::Answered(_) => return None,
+        Ran::Unavailable { .. } => {
+            let native = dialog::ai_clients_fallback(gui::strings(), &rows);
+            if ui::show_dialog(&native, &DialogLive::new()) != Some(dialog::AI_CONNECT) {
+                return None;
+            }
+            (0..rows.len()).collect()
+        }
+    };
+    (!picked.is_empty()).then_some(picked)
 }
 
 /// The trusted-devices list: the index of the device to forget (then ask with
