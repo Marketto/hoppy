@@ -4,7 +4,7 @@
 //! `SHA256SUMS.txt` parsing, install-location check, and a download that hashes while it
 //! writes. The HTTP transport is the `Http` trait (WinHTTP in `platform::win::http_get`,
 //! curl/wget on Linux and macOS). The release workflow must keep the asset names
-//! `Hoppy-Setup-x64.exe`, `Hoppy-linux-amd64.deb`, `Hoppy-macos-universal.dmg` and
+//! `Hoppy-Setup-x64.exe`, `Hoppy-linux-{amd64,arm64}.deb`, `Hoppy-macos-universal.dmg` and
 //! `SHA256SUMS.txt` stable (docs/release.md).
 //!
 //! Installing: Windows runs the downloaded installer (`INSTALLER_ARGS`); macOS replaces
@@ -30,8 +30,28 @@ pub const LATEST_API: &str = "https://api.github.com/repos/Marketto/hoppy/releas
 pub const DOWNLOAD_BASE: &str = "https://github.com/Marketto/hoppy/releases/download";
 pub const PORTAL_URL: &str = "https://marketto.github.io/hoppy/";
 pub const INSTALLER_ASSET: &str = "Hoppy-Setup-x64.exe";
-/// Ubuntu/Debian package (release.yml `linux` job).
-pub const DEB_ASSET: &str = "Hoppy-linux-amd64.deb";
+/// Ubuntu/Debian packages, one per CPU architecture (release.yml `linux` job matrix).
+pub const DEB_ASSET_AMD64: &str = "Hoppy-linux-amd64.deb";
+pub const DEB_ASSET_ARM64: &str = "Hoppy-linux-arm64.deb";
+/// The .deb for the architecture this binary was built for (`deb_asset_name`). Other
+/// architectures get no package: they keep the amd64 name, never installed by self-update
+/// (`unix::selfupdate::deb_installed` needs the packaged `/usr/bin/hoppyw`, and dpkg refuses
+/// a foreign-architecture package anyway).
+pub const DEB_ASSET: &str = if cfg!(target_arch = "aarch64") {
+    DEB_ASSET_ARM64
+} else {
+    DEB_ASSET_AMD64
+};
+
+/// Release asset of the .deb for a Rust `std::env::consts::ARCH` value; `None` when no
+/// package is published for it.
+pub fn deb_asset_name(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" => Some(DEB_ASSET_AMD64),
+        "aarch64" => Some(DEB_ASSET_ARM64),
+        _ => None,
+    }
+}
 /// macOS universal disk image (release.yml `macos` job).
 pub const MACOS_ASSET: &str = "Hoppy-macos-universal.dmg";
 /// A release is offered only once this platform's package is attached.
@@ -641,6 +661,24 @@ mod tests {
             .map(|n| serde_json::json!({ "name": n, "size": 1 }))
             .collect();
         serde_json::to_vec(&serde_json::json!({ "tag_name": tag, "assets": assets })).unwrap()
+    }
+
+    #[test]
+    fn deb_asset_follows_the_cpu_architecture() {
+        assert_eq!(deb_asset_name("x86_64"), Some("Hoppy-linux-amd64.deb"));
+        assert_eq!(deb_asset_name("aarch64"), Some("Hoppy-linux-arm64.deb"));
+        assert_eq!(deb_asset_name("arm"), None);
+        assert_eq!(deb_asset_name("riscv64"), None);
+        assert_eq!(deb_asset_name("x86"), None);
+        // The constant used by the tray agrees with the runtime architecture.
+        let here = deb_asset_name(std::env::consts::ARCH).unwrap_or(DEB_ASSET_AMD64);
+        assert_eq!(DEB_ASSET, here);
+        // An arm64 machine is not offered a release that only carries the amd64 package.
+        let amd = [DEB_ASSET_AMD64, SUMS_ASSET];
+        let arm = [DEB_ASSET_ARM64, SUMS_ASSET];
+        assert!(parse_latest_for(&release_json("v0.2.0", &amd), DEB_ASSET_ARM64).is_none());
+        assert!(parse_latest_for(&release_json("v0.2.0", &arm), DEB_ASSET_ARM64).is_some());
+        assert!(parse_latest_for(&release_json("v0.2.0", &arm), DEB_ASSET_AMD64).is_none());
     }
 
     #[test]

@@ -252,39 +252,56 @@ jobs:
           retention-days: 14
 
   linux:
-    name: Ubuntu · .deb (22.04+)
+    name: Ubuntu · .deb ${{ matrix.arch }} (22.04+)
     needs: meta
     # The oldest supported Ubuntu: the binaries then need glibc ≤ 2.35 and run on 22.04+.
-    runs-on: ubuntu-22.04
+    # arm64 builds natively on GitHub's free arm runner (public repositories).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-22.04 }
+          - { arch: arm64, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Set version
-        run: sed -i 's/^version = ".*"/version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
+        run: |
+          sed -i 's/^version = ".*"/version = "${{ needs.meta.outputs.version }}"/' Cargo.toml
+          # AppStream release entry (App Center / Software show the version and date).
+          sed -i "s|^  <content_rating|  <releases>\n    <release version=\"${{ needs.meta.outputs.version }}\" date=\"$(date -u +%F)\"/>\n  </releases>\n\n  <content_rating|" apps/linux/app.hoppy.Hoppy.metainfo.xml
+          grep -A2 '<releases>' apps/linux/app.hoppy.Hoppy.metainfo.xml
       - run: cargo install cargo-deb --locked
       # The send window (wry/tao): WebKitGTK 4.1 + GTK 3 headers (ADR 0011).
       - name: WebKitGTK
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
       - name: Build
         shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           cargo build --release -p hoppy --message-format=short 2>&1 | tee build.log ||
-            { bash tools/ci-annotate.sh "cargo build (Linux release)" build.log; exit 1; }
-          cargo deb -p hoppy --no-build
+            { bash tools/ci-annotate.sh "cargo build (Linux $ARCH release)" build.log; exit 1; }
+          cargo deb -p hoppy --no-build 2>&1 | tee deb.log ||
+            { bash tools/ci-annotate.sh "cargo deb (Linux $ARCH)" deb.log; exit 1; }
           mkdir -p dist
-          # Stable name: the portal and the Linux update check rely on it (docs/release.md).
-          cp target/debian/*.deb dist/Hoppy-linux-amd64.deb
-          dpkg-deb --info dist/Hoppy-linux-amd64.deb
-          dpkg-deb --contents dist/Hoppy-linux-amd64.deb
-      - name: Delete previous copies of pkg-linux
+          # Stable names: the portal and the Linux update check rely on them (docs/release.md).
+          deb="dist/Hoppy-linux-$ARCH.deb"
+          cp target/debian/*.deb "$deb"
+          got=$(dpkg-deb -f "$deb" Architecture)
+          [ "$got" = "$ARCH" ] || { echo "::error title=Linux $ARCH package::built for '$got', expected '$ARCH'"; exit 1; }
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+      - name: Delete previous copies of pkg-linux-${{ matrix.arch }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash tools/ci-clean-artifacts.sh pkg-linux
+        run: bash tools/ci-clean-artifacts.sh pkg-linux-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
-          name: pkg-linux
+          name: pkg-linux-${{ matrix.arch }}
           path: dist/*
           retention-days: 14
 
@@ -358,7 +375,7 @@ jobs:
           | --- | --- |
           | Windows 10/11 (64-bit) | \`Hoppy-Setup-x64.exe\` (installer) · \`Hoppy-windows-x64.zip\` (portable) |
           | Android 10+ (phone and tablet) | \`Hoppy-android.apk\` |
-          | Ubuntu 22.04+ (64-bit) | \`Hoppy-linux-amd64.deb\` (open it with App Center / Software Install) |
+          | Ubuntu 22.04+ and flavours, Linux Mint, elementary OS, Pop!_OS (64-bit) | \`Hoppy-linux-amd64.deb\` (Intel/AMD) · \`Hoppy-linux-arm64.deb\` (ARM) — open it with App Center / Software Install |
           | macOS 12+ (Intel Macs from 2015 and Apple silicon) | \`Hoppy-macos-universal.dmg\` (drag Hoppy to Applications) |
           | iPhone / iPad, iOS/iPadOS 15+ | \`Hoppy-ios-unsigned.ipa\` (install with Sideloadly from a PC or Mac, free Apple ID) |
 

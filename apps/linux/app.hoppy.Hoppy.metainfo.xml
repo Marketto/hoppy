@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata of the Hoppy .deb (installed to /usr/share/metainfo/ by cargo-deb,
+     crates/hoppy-cli/Cargo.toml). App Center, GNOME Software and Discover use it for the app
+     page. The launchable must name the packaged .desktop file (apps/linux/); the screenshots
+     are rendered by `tools/site.py screenshots` and published with the portal (pages.yml).
+     Validated in CI with appstreamcli (release.yml, job deb-install). -->
+<component type="desktop-application">
+  <id>app.hoppy.Hoppy</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Hoppy</name>
+  <summary>Send files to nearby devices</summary>
+  <summary xml:lang="it">Invia file ai dispositivi vicini</summary>
+
+  <developer id="io.github.marketto">
+    <name>Marco Ricupero</name>
+  </developer>
+
+  <description>
+    <p>
+      Hoppy sends files between nearby computers and phones on the same Wi-Fi or network:
+      right-click the files, choose “Send with Hoppy”, pick the device. Done.
+      It works with Windows, macOS, Linux, Android, iPhone and iPad.
+    </p>
+    <p xml:lang="it">
+      Hoppy invia file tra computer e telefoni vicini sulla stessa Wi-Fi o rete: tasto destro
+      sui file, «Invia con Hoppy», scegli il dispositivo. Fatto. Funziona con Windows, macOS,
+      Linux, Android, iPhone e iPad.
+    </p>
+    <ul>
+      <li>“Send with Hoppy” in the right-click menu of the file manager (Files, Nemo, Dolphin and others)</li>
+      <li>A panel icon that keeps you visible to nearby devices and receives files</li>
+      <li>Asks before every transfer: nothing is saved unless you accept</li>
+      <li>End-to-end encrypted, with a short emoji check to confirm a new device</li>
+      <li>Local network only: no account, no cloud, no internet server</li>
+    </ul>
+    <ul xml:lang="it">
+      <li>«Invia con Hoppy» nel menu del tasto destro del gestore di file (File, Nemo, Dolphin e altri)</li>
+      <li>Un'icona nel pannello che ti rende visibile ai dispositivi vicini e riceve i file</li>
+      <li>Chiede prima di ogni trasferimento: nulla viene salvato se non accetti</li>
+      <li>Cifrato end-to-end, con un breve controllo a emoji per confermare un nuovo dispositivo</li>
+      <li>Solo rete locale: nessun account, nessun cloud, nessun server su internet</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">hoppy.desktop</launchable>
+  <icon type="stock">hoppy</icon>
+
+  <url type="homepage">https://marketto.github.io/hoppy/</url>
+  <url type="bugtracker">https://github.com/Marketto/hoppy/issues</url>
+  <url type="vcs-browser">https://github.com/Marketto/hoppy</url>
+
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+  <keywords>
+    <keyword>send</keyword>
+    <keyword>share</keyword>
+    <keyword>transfer</keyword>
+    <keyword>phone</keyword>
+    <keyword>android</keyword>
+    <keyword xml:lang="it">invia</keyword>
+    <keyword xml:lang="it">condividi</keyword>
+    <keyword xml:lang="it">trasferisci</keyword>
+    <keyword xml:lang="it">telefono</keyword>
+  </keywords>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Sending: right-click the files, “Send with Hoppy”, pick a device</caption>
+      <caption xml:lang="it">Invio: tasto destro sui file, «Invia con Hoppy», scegli il dispositivo</caption>
+      <image type="source" width="2028" height="780">https://marketto.github.io/hoppy/screenshots/linux-send.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Receiving: Hoppy asks first, then opens the folder</caption>
+      <caption xml:lang="it">Ricezione: Hoppy chiede prima, poi apre la cartella</caption>
+      <image type="source" width="2028" height="780">https://marketto.github.io/hoppy/screenshots/linux-receive.png</image>
+    </screenshot>
+  </screenshots>
+
+  <provides>
+    <binary>hoppy</binary>
+    <binary>hoppyw</binary>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <content_rating type="oars-1.1" />
+</component>
