@@ -47,7 +47,8 @@ Se qualcosa non va, *Informazioni… → Diagnostica* nel menu dell'icona apre i
 (`%LOCALAPPDATA%\Hoppy\hoppy.log`, su Linux `~/.local/share/hoppy/hoppy.log`, su Mac
 `~/Library/Logs/Hoppy/hoppy.log`; da terminale: `hoppy log`).
 
-**Ubuntu** (22.04 o successivo) — scarica `Hoppy-linux-amd64.deb` dalla pagina Release e aprilo
+**Ubuntu** (22.04 o successivo, anche Kubuntu, Xubuntu, Linux Mint, elementary OS, Pop!_OS…) — scarica
+`Hoppy-linux-amd64.deb` (PC Intel/AMD) o `Hoppy-linux-arm64.deb` (ARM) dalla pagina Release e aprilo
 con *App Center* (o `sudo apt install ./Hoppy-linux-amd64.deb`). Avvia **Hoppy** dalle
 applicazioni una volta: compare l'icona nella barra in alto (si riavvia da sola a ogni accesso)
 e il tasto destro sui file in *File* offre **Script → Invia con Hoppy**. Scegli il dispositivo

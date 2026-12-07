@@ -27,7 +27,9 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
 | Package launcher (kept equal to `integration::launcher_entry` by a test) | `apps/linux/hoppy.desktop` |
 | Icons (generated: `python3 tools/gen_icons.py --linux`) | `assets/brand/linux/` |
 | .deb metadata | `crates/hoppy-cli/Cargo.toml` (`[package.metadata.deb]`) |
-| Release job (`Hoppy-linux-amd64.deb`, ubuntu-22.04) | `.github/workflows/release.yml` |
+| Release job (`Hoppy-linux-{amd64,arm64}.deb`, ubuntu-22.04 + ubuntu-22.04-arm) | `.github/workflows/release.yml` |
+| AppStream metainfo (App Center / Software / Discover page) | `apps/linux/app.hoppy.Hoppy.metainfo.xml` |
+| .deb install test (clean 22.04/24.04 containers) | `ci.yml` jobs `deb` + `deb-install`, `tools/ci-deb-check.sh` |
 
 ## Rules
 
@@ -63,7 +65,8 @@ UX, files and test plan: `docs/platforms/linux.md`. Decision: `docs/decisions/00
   re-hashed in a root-only folder. Programs by absolute path, never `which`/`PATH`; never
   sudo or a setuid helper; values to `/bin/sh` only as positional parameters.
 - Integration files carry `integration::MARKER`; never overwrite or delete a file without it.
-- Asset names are a contract (`docs/release.md`): `Hoppy-linux-amd64.deb`, `SHA256SUMS.txt`.
+- Asset names are a contract (`docs/release.md`): `Hoppy-linux-amd64.deb`, `Hoppy-linux-arm64.deb`
+  (self-update picks by CPU: `update::DEB_ASSET`), `SHA256SUMS.txt`.
 
 ## Verify
 
