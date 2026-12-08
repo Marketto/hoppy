@@ -31,7 +31,7 @@ uses the page too, see the amendment at the end; tray menus stay native.)*
 - **One page** (`crates/hoppy-cli/src/sendui/web/`: `index.html`, `app.css`, `app.js`, WOFF2
   font subsets) embedded with `include_str!`/`include_bytes!` and served by a custom protocol
   (`hoppy://localhost/`, `http://hoppy.localhost/` on Windows). The mascots are the
-  generated `assets/brand/mascot-*.svg`, inlined so CSS animates ears, eyes and glint.
+  generated `assets/brand/mascot-live.svg` (+ `mascot-live.css`), inlined so CSS animates the mascot and app.js sets its mood.
 - **Rust owns the logic and every string**: `sendui::Flow` (pure, unit-tested on Linux) is
   the state machine (searching → devices | nobody found → sending with the inline
   verification panel → delivered | declined | failed | key changed); `Flow::view` builds a
