@@ -82,14 +82,14 @@ object ShareShortcuts {
         Prefs.recentTargets(ctx).firstOrNull { it.peerId == peerId }?.name
 
     /**
-     * Adaptive bitmap identical to the launcher icon: its generated background and
-     * foreground layers (108dp each, tools/gen_mascots.py) stacked; the OS applies its mask.
+     * Adaptive bitmap identical to the launcher icon: its background layer and its full-bleed
+     * PNG foreground (108dp each, tools/gen_icons.py --android) stacked; the OS applies its mask.
      */
     private fun icon(ctx: Context): IconCompat {
         val px = (108 * ctx.resources.displayMetrics.density).toInt().coerceIn(108, 432)
         val bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-        for (layer in intArrayOf(R.drawable.ic_launcher_background, R.drawable.ic_launcher_foreground)) {
+        for (layer in intArrayOf(R.drawable.ic_launcher_background, R.mipmap.ic_launcher_foreground)) {
             AppCompatResources.getDrawable(ctx, layer)?.run {
                 setBounds(0, 0, px, px)
                 draw(canvas)

@@ -461,7 +461,12 @@ def main():
     for name, items in (("background", ICON_BACKGROUND), ("foreground", ICON_FOREGROUND),
                         ("monochrome", ICON_MONOCHROME)):
         (drawable / f"ic_launcher_{name}.xml").write_text(to_vector(items, size=108, dp=108))
-    (brand / "hoppy-icon.svg").write_text(to_svg(ICON_BACKGROUND + ICON_FOREGROUND, size=108))
+    # The launcher icon composed with app-forge (R04, Ottoteca model, owner's choice on 2026-12-08: outlined and
+    # shaded bunny, original background, sparkles in the corners) is kept: SVG filters cannot become vector
+    # drawables, so Android uses its PNG foreground (mipmap-*/ic_launcher_foreground.png, tools/gen_icons.py --android).
+    icon_svg = brand / "hoppy-icon.svg"
+    if not (icon_svg.exists() and "data-app-forge=" in icon_svg.read_text()):
+        icon_svg.write_text(to_svg(ICON_BACKGROUND + ICON_FOREGROUND, size=108))
     print("wrote ic_launcher_{background,foreground,monochrome} + assets/brand/hoppy-icon.svg")
 
 

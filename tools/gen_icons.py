@@ -12,6 +12,9 @@ icon is embedded from hoppy-48.png / hoppy-128.png): PNGs resized from hoppy-512
 scalable hoppy.svg with the same crop and rounded corners.
 `python3 tools/gen_icons.py --linux` redoes only that part (Pillow only, no browser).
 
+`--android` writes the Android launcher foreground PNGs (mipmap-*/ic_launcher_foreground.png, used by
+mipmap-anydpi-v26/ic_launcher.xml), also run by the default (full) mode.
+
 `--macos` writes assets/brand/macos/ (Playwright + Pillow): hoppy-1024.png (the app icon on
 Apple's 1024 grid: an 824 px rounded square with a soft shadow), Hoppy.icns (every size,
 packaged by apps/macos/build-app.sh) and menubar-template.png (36 px = 18 pt @2x: the bunny
@@ -106,6 +109,26 @@ def write_macos_icons(page) -> None:
     print("wrote assets/brand/macos/hoppy-1024.png, Hoppy.icns, menubar-template.png")
 
 
+ANDROID_RES = ROOT / "apps" / "android" / "app" / "src" / "main" / "res"
+ANDROID_DENSITIES = {"mdpi": 108, "hdpi": 162, "xhdpi": 216, "xxhdpi": 324, "xxxhdpi": 432}
+
+
+def write_android_icons(page) -> None:
+    """Android launcher foreground as PNGs (108 dp, every density): the icon composed with app-forge uses SVG
+    filters (outline, shading), which vector drawables cannot express. Full bleed: the launcher mask crops it."""
+    svg = (BRAND / "hoppy-icon.svg").read_text()
+    assert SVG_HEADER in svg, "unexpected hoppy-icon.svg header"
+    for dens, px in ANDROID_DENSITIES.items():
+        page.set_viewport_size({"width": px, "height": px})
+        page.set_content('<body style="margin:0;background:transparent">'
+                         + svg.replace(SVG_HEADER, f'viewBox="0 0 108 108" width="{px}" height="{px}"') + "</body>")
+        out = ANDROID_RES / f"mipmap-{dens}" / "ic_launcher_foreground.png"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(out), omit_background=True)
+        Image.open(out).save(out, optimize=True)
+    print("wrote mipmap-*/ic_launcher_foreground.png")
+
+
 IOS_ASSETS = ROOT / "apps" / "ios" / "Hoppy" / "Assets.xcassets"  # app only (icon)
 IOS_SHARED = ROOT / "apps" / "ios" / "Shared" / "Mascots.xcassets"  # app + Share extension
 # In-app mascots (points): idle on the home screen, happy after a delivery.
@@ -166,6 +189,14 @@ def main() -> None:
             write_ios_assets(browser.new_page())
             browser.close()
         return
+    if "--android" in args:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            write_android_icons(browser.new_page())
+            browser.close()
+        return
     if "--macos" in args:
         from playwright.sync_api import sync_playwright
 
@@ -190,6 +221,7 @@ def main() -> None:
             page.screenshot(path=str(png), omit_background=True)
             write_macos_icons(page)
             write_ios_assets(page)
+            write_android_icons(page)
             browser.close()
         Image.open(png).save(BRAND / "hoppy.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
         print("wrote assets/brand/hoppy-512.png, assets/brand/hoppy.ico")

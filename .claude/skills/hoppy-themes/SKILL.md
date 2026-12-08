@@ -16,7 +16,7 @@ Spec and palettes: `docs/design/themes.md`. Decision: `docs/decisions/0005-five-
 | First-run picker | `ui/ThemePickerActivity.kt`, `res/layout/activity_theme_picker.xml`, `item_theme_card.xml` |
 | Animated views | `ui/theme/ThemeBackgroundView.kt`, `MascotStageView.kt`, `MascotView.kt`, `HoppyButton.kt`, `ShineDrawable.kt`, `ButtonFx.kt`, `HomeDecor.kt`, `Motion.kt` |
 | Mascots + animations (generated) | `tools/gen_mascots.py` → `res/drawable/mascot_*.xml`, `res/animator/mascot_*.xml`, `assets/brand/` |
-| App icon (generated) | `tools/gen_mascots.py` (`ICON_*`) → `res/drawable/ic_launcher_{background,foreground,monochrome}.xml`, `assets/brand/hoppy-icon.svg`; then `tools/gen_icons.py` → `assets/brand/hoppy.ico`, `hoppy-512.png`. Spec: `docs/design/themes.md` "App icon" |
+| App icon | `assets/brand/hoppy-icon.svg` composed with app-forge (R04, kept by `tools/gen_mascots.py`); `tools/gen_icons.py` → Android `mipmap-*/ic_launcher_foreground.png`, `assets/brand/hoppy.ico`, `hoppy-512.png`, macOS, iOS, Linux. Vector layers `res/drawable/ic_launcher_{background,monochrome}.xml` still from `tools/gen_mascots.py` (`ICON_*`). Spec: `docs/design/themes.md` "App icon" |
 | Japanese decor copy | `res/values/decor.xml` |
 | Desktop send window (5 themes as CSS, motion, WOFF2 fonts) | `crates/hoppy-cli/src/sendui/web/` (`app.css` palettes checked by `tools/contrast.py`; fonts by `tools/fonts.py --desktop`), choice in `crates/hoppy-cli/src/theme.rs`; spec `docs/design/themes.md` "Desktop send window" |
 | Music (generated) | `tools/gen_music.py` → `res/raw/music_<theme>_<idle\|transfer\|done>.ogg`, `assets/music/desktop_*.wav`, `assets/music/manifest.json` |
