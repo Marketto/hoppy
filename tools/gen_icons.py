@@ -30,6 +30,9 @@ from pathlib import Path
 
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gen_mascots import ADAPTIVE_R  # noqa: E402  (shared icon: outline radius in the 108dp canvas)
+
 ROOT = Path(__file__).resolve().parent.parent
 BRAND = ROOT / "assets" / "brand"
 LINUX = BRAND / "linux"
@@ -92,6 +95,21 @@ ANDROID_RES = ROOT / "apps" / "android" / "app" / "src" / "main" / "res"
 ANDROID_DENSITIES = {"mdpi": 108, "hdpi": 162, "xhdpi": 216, "xxhdpi": 324, "xxxhdpi": 432}
 
 
+# The launcher foreground (Android only) keeps more air than the shared icon: launchers crop the central 72dp to a
+# circle, squircle or teardrop, so the mascot outline goes from ADAPTIVE_R (34dp, sized for the desktop crop) to
+# ANDROID_R, well inside the 66dp safe zone (app-forge R04, CERCHIO.adattiva). Scaled about the centre (54, 54),
+# where adaptive_fit() centres the outline; the background stays full bleed.
+ANDROID_R = 31.0
+SHRINK = """(s) => {
+  const g = document.querySelector('svg g[filter]'), terra = [...g.parentNode.children].find(e => e.tagName === 'ellipse');
+  const w = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  w.setAttribute('transform', `translate(54 54) scale(${s}) translate(-54 -54)`);
+  g.parentNode.insertBefore(w, terra || g);
+  if (terra) w.appendChild(terra);
+  w.appendChild(g);
+}"""
+
+
 def write_android_icons(page) -> None:
     """Android launcher foreground as PNGs (108 dp, every density): the R04 finish uses SVG filters (ink outline,
     shading), which vector drawables cannot express. Full bleed: the launcher mask crops it (the mascot fits the
@@ -102,6 +120,7 @@ def write_android_icons(page) -> None:
         page.set_viewport_size({"width": px, "height": px})
         page.set_content('<body style="margin:0;background:transparent">'
                          + svg.replace(SVG_HEADER, f'viewBox="0 0 108 108" width="{px}" height="{px}"') + "</body>")
+        page.evaluate(SHRINK, ANDROID_R / ADAPTIVE_R)
         out = ANDROID_RES / f"mipmap-{dens}" / "ic_launcher_foreground.png"
         out.parent.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(out), omit_background=True)
