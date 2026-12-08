@@ -75,7 +75,8 @@
                     android:layout_width="140dp"
                     android:layout_height="140dp"
                     android:layout_gravity="center"
-                    android:contentDescription="@string/mascot_description" />
+                    android:accessibilityLiveRegion="polite"
+                    android:contentDescription="@string/mascot_mood_happy" />
             </app.hoppy.ui.theme.MascotStageView>
 
             <!-- Manga: speech bubble "だれかいる？" -->

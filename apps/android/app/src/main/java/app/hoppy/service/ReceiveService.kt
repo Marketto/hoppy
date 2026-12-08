@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -247,7 +248,10 @@ class ReceiveService : Service() {
             receiveStarted()
         }
 
-        override fun onMessage(from: InetAddress, message: InboxMessage) = notifyMessage(message)
+        override fun onMessage(from: InetAddress, message: InboxMessage) {
+            notifyMessage(message)
+            arrived()
+        }
 
         override fun onBlocked(from: InetAddress, offer: Offer, session: SessionInfo, reason: String) {
             val name = SafeText.label(offer.sender.name)
@@ -286,6 +290,7 @@ class ReceiveService : Service() {
         override fun onFinished(from: InetAddress, offer: Offer, saved: List<String>, error: String?) {
             notify(NOTIF_RECEIVER, receiverNotification())
             notifyFinished(offer, saved, error)
+            if (error == null && saved.isNotEmpty()) arrived()
         }
     }
 
@@ -550,6 +555,23 @@ class ReceiveService : Service() {
         fun addStateListener(l: () -> Unit) { stateListeners += l }
         fun removeStateListener(l: () -> Unit) { stateListeners -= l }
         private fun notifyState() = stateListeners.forEach { it() }
+
+        /**
+         * `SystemClock.elapsedRealtime()` of the last successful receive (files, also on a
+         * link) or received message; 0 = none yet. The home mascot shows WOW for it, live or
+         * when the home opens within 30 s (`MoodClock`).
+         */
+        @Volatile var lastArrival = 0L
+            private set
+        private val arrivalListeners = CopyOnWriteArraySet<() -> Unit>()
+
+        /** Called on the receiving thread: listeners hop to the main thread themselves. */
+        fun addArrivalListener(l: () -> Unit) { arrivalListeners += l }
+        fun removeArrivalListener(l: () -> Unit) { arrivalListeners -= l }
+        private fun arrived() {
+            lastArrival = SystemClock.elapsedRealtime()
+            arrivalListeners.forEach { it() }
+        }
 
         /** No-op until the terms are accepted (`Legal`); the service checks again itself. */
         fun start(ctx: Context) {

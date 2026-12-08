@@ -13,14 +13,15 @@ import android.view.View
 import android.view.animation.LinearInterpolator
 import androidx.annotation.DrawableRes
 import androidx.appcompat.widget.AppCompatImageView
-import app.hoppy.R
 
 /**
  * Hoppy himself: the AnimatedVectorDrawable of the current [Mood] (breathing, ears, blink,
  * looking around, tail; colours from the theme) plus whole-body motion per theme (hop / bob /
  * sway / nod). [show] changes the mood, [pet] shows love for a moment, [celebrate] shows joy
  * and does a few big hops. Everything stops when hidden, detached, after Activity.onStop
- * ([HostAware]) and when system animations are off.
+ * ([HostAware]) and when system animations are off (then the plain vector of the mood is
+ * shown: the mood still changes). The content description follows the mood (only set when
+ * its text changes; the home layout makes it a polite live region).
  */
 class MascotView @JvmOverloads constructor(
     context: Context,
@@ -34,11 +35,34 @@ class MascotView @JvmOverloads constructor(
     private val restore = Runnable { endCelebration() }
     private var mood = Mood.HAPPY
     private var beforePet = Mood.HAPPY
-    private val unpet = Runnable { if (mood == Mood.LOVE) show(beforePet) }
+    /** Love from a tap is showing; ambient mood changes wait for it ([show] `interrupt = false`). */
+    private var petting = false
+    private val unpet = Runnable {
+        petting = false
+        if (mood == Mood.LOVE) show(beforePet)
+    }
+    @DrawableRes private var shownRes = 0
 
     init {
-        setImageResource(hoppyTheme.mascotAnim)
-        if (contentDescription == null) contentDescription = context.getString(R.string.mascot_description)
+        setDrawable(moodRes(Mood.HAPPY))
+        describe()
+    }
+
+    /** Animated drawable when system animations are on, the plain vector otherwise. */
+    @DrawableRes
+    private fun moodRes(m: Mood): Int = if (Motion.enabled()) m.anim else m.still
+
+    private fun setDrawable(@DrawableRes res: Int) {
+        if (res == shownRes) return
+        (drawable as? Animatable)?.stop()
+        setImageResource(res)
+        shownRes = res
+    }
+
+    /** Accessible text of the mood; unchanged text is not set again (no repeated announcements). */
+    private fun describe() {
+        val text = context.getString(mood.description)
+        if (contentDescription?.toString() != text) contentDescription = text
     }
 
     override fun setHostStarted(started: Boolean) {
@@ -47,6 +71,8 @@ class MascotView @JvmOverloads constructor(
     }
 
     private fun sync() {
+        // "Remove animations" may have been toggled while we were away.
+        if (!celebrating) setDrawable(moodRes(mood))
         val run = hostStarted && shouldAnimate()
         val avd = drawable as? Animatable
         if (run) {
@@ -67,6 +93,11 @@ class MascotView @JvmOverloads constructor(
     override fun onDetachedFromWindow() {
         removeCallbacks(restore)
         removeCallbacks(unpet)
+        if (petting) { // the pending unpet was just dropped: settle on the mood behind the love
+            petting = false
+            mood = beforePet
+            describe()
+        }
         (drawable as? Animatable)?.stop()
         stopIdle()
         celebration?.cancel()
@@ -154,27 +185,33 @@ class MascotView @JvmOverloads constructor(
 
     // --- moods ---------------------------------------------------------------------------
 
-    /** Switches to [m] (kept after a celebration ends). */
-    fun show(m: Mood) {
-        if (m != Mood.LOVE) removeCallbacks(unpet)
+    /**
+     * Switches to [m] (kept after a celebration ends). With [interrupt] false (ambient changes:
+     * idle, sleep, waking up) a love moment from [pet] finishes first and then shows [m].
+     */
+    fun show(m: Mood, interrupt: Boolean = true) {
+        if (petting && m != Mood.LOVE) {
+            if (!interrupt) {
+                beforePet = m
+                return
+            }
+            petting = false
+            removeCallbacks(unpet)
+        }
         if (m == mood) return
         mood = m
-        if (!celebrating) swap(m.anim)
+        describe()
+        if (!celebrating) sync()
     }
 
     /** Tap on Hoppy: love for a moment, then back to the mood he was in. */
     fun pet() {
         if (celebrating) return
-        if (mood != Mood.LOVE) beforePet = mood
+        if (!petting) beforePet = mood
+        petting = true
         show(Mood.LOVE)
         removeCallbacks(unpet)
         postDelayed(unpet, 2400L)
-    }
-
-    private fun swap(@DrawableRes res: Int) {
-        (drawable as? Animatable)?.stop()
-        setImageResource(res)
-        sync()
     }
 
     // --- celebration -------------------------------------------------------------------
@@ -186,8 +223,10 @@ class MascotView @JvmOverloads constructor(
         celebration?.cancel() // its end listener posts [restore]: remove it afterwards
         removeCallbacks(restore)
         removeCallbacks(unpet)
+        petting = false
         mood = Mood.HAPPY // after the hops: back to idle
-        setImageResource(hoppyTheme.happyAnim)
+        describe()
+        setDrawable(if (Motion.enabled()) hoppyTheme.happyAnim else Mood.JOY.still)
         val run = hostStarted && shouldAnimate()
         if (run) (drawable as? Animatable)?.start()
         if (!run) {
@@ -209,8 +248,6 @@ class MascotView @JvmOverloads constructor(
     private fun endCelebration() {
         if (!celebrating) return
         celebrating = false
-        (drawable as? Animatable)?.stop()
-        setImageResource(mood.anim)
         sync()
     }
 }

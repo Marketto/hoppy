@@ -85,13 +85,13 @@ truth — never edit the outputs.
 
 | Mood | Used for | Android | Desktop (`sendui::Mascot`) |
 | --- | --- | --- | --- |
-| `happy` | idle | default | `idle` |
+| `happy` | idle | default (home: back after WOW / waking up) | `idle` |
 | `joy` | sending, delivered | `Mood.JOY` while sending; `celebrate()` | `sending`, `happy` (with big hops) |
-| `wow` | received | `Mood.WOW` (available) | `wow`: incoming files, link request, message |
+| `wow` | received | home, ~3 s: files received (also on a link), message received; or once when the home opens ≤ 30 s later (`ReceiveService` arrival event → `MoodClock`) | `wow`: incoming files, link request, message |
 | `oops` | error | send failed | `oops`: failed, key changed, error dialog |
 | `sad` | waiting, nobody found, declined | declined | `look`: nobody found, declined |
 | `think` | verify (4 emoji) | `VerifyActivity` | `think`: code panel open, warning dialog |
-| `sleep` | sleep | (available) | after 2 idle minutes |
+| `sleep` | sleep | home only: after 2 minutes without touch, key, transfer or new device (`MoodClock`); any of them wakes him with a short `joy`; never on the send screen | after 2 idle minutes |
 | `love` | petted | tap on the mascot (`pet()`) | click on the mascot |
 
 Outputs (`python3 tools/dev.py mascots`):
@@ -102,7 +102,10 @@ Outputs (`python3 tools/dev.py mascots`):
   each `Theme.Hoppy.<Theme>` has it as parent. Named groups animate natively: body breathing,
   head tilt, ears, blink (`eyes`), look-around (`look`), tail, tuft, parcel, blush, twinkles,
   z's, hearts. Whole-body motion (hop, bob, sway, nod, celebrate) stays in `MascotView`;
-  `Mood.kt` maps moods to drawables.
+  `Mood.kt` maps moods to drawables (`anim`, `still` when system animations are off: the mood
+  still changes) and to the accessible text (`mascot_mood_*`, EN + IT; the home mascot is a
+  polite live region, set only when the text changes). Home timing is the pure
+  `ui/theme/MoodClock.kt` (+ `MoodClockTest`).
 - Desktop window: `assets/brand/mascot-live.svg` (every mood, `data-mood` on the `<svg>`) +
   `mascot-live.css` (served as `mascot.css`: moods, colours per `[data-theme]`, pivots; no
   inline styles because of the CSP).

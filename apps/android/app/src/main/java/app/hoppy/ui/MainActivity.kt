@@ -9,10 +9,13 @@ import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
+import android.view.MotionEvent
 import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.Toast
@@ -33,6 +36,8 @@ import app.hoppy.legal.Legal
 import app.hoppy.security.Security
 import app.hoppy.service.ReceiveService
 import app.hoppy.ui.theme.HomeDecor
+import app.hoppy.ui.theme.Mood
+import app.hoppy.ui.theme.MoodClock
 import app.hoppy.ui.theme.Motion
 import app.hoppy.update.Updater
 import kotlin.concurrent.thread
@@ -40,7 +45,8 @@ import kotlin.concurrent.thread
 /**
  * Home: mascot, receive switch, nearby devices, "send files". Deliberately minimal. Active
  * links (docs/protocol.md §8) appear in a card with Close, plus the received messages; a
- * long press on a device (or the menu) opens the link screen.
+ * long press on a device (or the menu) opens the link screen. The mascot's mood follows
+ * [MoodClock]: WOW when something arrives, SLEEP after 2 idle minutes, a touch wakes him.
  */
 class MainActivity : ThemedActivity() {
     private lateinit var b: ActivityMainBinding
@@ -51,7 +57,23 @@ class MainActivity : ThemedActivity() {
     private var targetPeerId: String? = null
 
     private val peersListener: (List<Peer>) -> Unit = { peers -> runOnUiThread { showPeers(peers) } }
-    private val stateListener: () -> Unit = { runOnUiThread { syncSwitch() } }
+    private val stateListener: () -> Unit = {
+        runOnUiThread {
+            syncSwitch()
+            wake() // switch toggled, a transfer started or ended
+        }
+    }
+    private val arrivalListener: () -> Unit = {
+        runOnUiThread { if (visible) applyMood(clock.arrival(now(), ReceiveService.lastArrival)) }
+    }
+
+    /** Home mascot timing (WOW / SLEEP); main thread only. */
+    private val clock = MoodClock()
+    private val moodTick = Runnable { if (visible) applyMood(clock.tick(now())) }
+    /** Between onStart and onStop (listeners may still post after removal). */
+    private var visible = false
+    /** Devices in the list, to notice a new one (it wakes Hoppy). */
+    private var knownPeers: Set<String> = emptySet()
     private val updateListener: () -> Unit = { runOnUiThread { syncUpdate() } }
     private val linksListener: () -> Unit = { runOnUiThread { showLinks() } }
 
@@ -238,6 +260,10 @@ class MainActivity : ThemedActivity() {
         super.onStart()
         if (!::b.isInitialized) return // first run: finishing towards the theme picker
         b.deviceName.text = Prefs.deviceName(this)
+        visible = true
+        ReceiveService.addArrivalListener(arrivalListener)
+        // Something arrived while we were away (≤ 30 s ago, not shown yet): WOW once.
+        applyMood(clock.start(now(), ReceiveService.lastArrival, seenArrival))
         Node.addListener(peersListener)
         ReceiveService.addStateListener(stateListener)
         Updater.addListener(updateListener)
@@ -258,6 +284,9 @@ class MainActivity : ThemedActivity() {
     override fun onStop() {
         if (!::b.isInitialized) return super.onStop()
         decor.stop()
+        visible = false
+        ReceiveService.removeArrivalListener(arrivalListener)
+        b.root.removeCallbacks(moodTick)
         Node.removeListener(peersListener)
         ReceiveService.removeStateListener(stateListener)
         Updater.removeListener(updateListener)
@@ -270,9 +299,45 @@ class MainActivity : ThemedActivity() {
     }
 
     private fun showPeers(peers: List<Peer>) {
+        val ids = peers.map { it.device.id }.toSet()
+        if (ids.any { it !in knownPeers }) wake()
+        knownPeers = ids
         adapter.submitList(peers)
         b.empty.isVisible = peers.isEmpty()
         refreshTrustBadges(this, adapter)
+    }
+
+    // --- mascot mood (MoodClock) ------------------------------------------------------------
+
+    private fun now(): Long = SystemClock.elapsedRealtime()
+
+    /** Shows [state] on the mascot and schedules the next timed change. */
+    private fun applyMood(state: MoodClock.State) {
+        if (clock.shownArrival > seenArrival) seenArrival = clock.shownArrival
+        when (state) {
+            MoodClock.State.WOW -> b.mascot.show(Mood.WOW)
+            // Ambient changes let a love moment (tap on Hoppy) finish first.
+            MoodClock.State.AWAKE -> b.mascot.show(Mood.HAPPY, interrupt = false)
+            MoodClock.State.WAKING -> b.mascot.show(Mood.JOY, interrupt = false)
+            MoodClock.State.SLEEP -> b.mascot.show(Mood.SLEEP, interrupt = false)
+        }
+        b.root.removeCallbacks(moodTick)
+        clock.nextChangeAt()?.let { at -> b.root.postDelayed(moodTick, (at - now()).coerceAtLeast(0L)) }
+    }
+
+    /** Any interaction: restarts the sleep countdown, wakes a sleeping Hoppy. */
+    private fun wake() {
+        if (visible) applyMood(clock.interact(now()))
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) wake()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) wake()
+        return super.dispatchKeyEvent(event)
     }
 
     /** A damaged list of known devices was set aside at startup: say so once. */
@@ -415,6 +480,9 @@ class MainActivity : ThemedActivity() {
         private const val ACTION_SEND_FILES = "app.hoppy.action.SEND_FILES"
         private const val ACTION_MESSAGES = "app.hoppy.action.MESSAGES"
         private const val EXTRA_PEER = "app.hoppy.PEER_ID"
+
+        /** Latest arrival already shown as WOW on the home (process-wide: shown once). */
+        private var seenArrival = 0L
 
         /** Home with the received-messages list open (message notifications). */
         fun messagesIntent(ctx: Context): Intent =
