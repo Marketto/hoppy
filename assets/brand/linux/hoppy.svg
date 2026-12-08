@@ -1,41 +1,105 @@
-<svg data-app-forge="R04 icona 2026-12-08" xmlns="http://www.w3.org/2000/svg" viewBox="14 14 80 80" width="256" height="256"><defs><clipPath id="hoppy-round"><rect x="14" y="14" width="80" height="80" rx="17.5"/></clipPath></defs><g clip-path="url(#hoppy-round)"><defs><filter id="irif" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="1.73" result="d"/><feFlood flood-color="#3f2318"/><feComposite in2="d" operator="in" result="ink"/><feOffset in="SourceAlpha" dx="-3.78" dy="-1.13" result="o1"/><feComposite in="SourceAlpha" in2="o1" operator="out" result="b1"/><feFlood flood-color="#3f2318" flood-opacity=".16"/><feComposite in2="b1" operator="in" result="ombra"/><feOffset in="SourceAlpha" dx="2.16" dy="2.16" result="o2"/><feComposite in="SourceAlpha" in2="o2" operator="out" result="b2"/><feFlood flood-color="#fff" flood-opacity=".28"/><feComposite in2="b2" operator="in" result="lucido"/><feMerge><feMergeNode in="ink"/><feMergeNode in="SourceGraphic"/><feMergeNode in="ombra"/><feMergeNode in="lucido"/></feMerge></filter><linearGradient id="g97c67b35" gradientUnits="userSpaceOnUse" x1="18" y1="18" x2="90" y2="90"><stop offset="0" stop-color="#F27A9B"></stop><stop offset="1" stop-color="#B994E8"></stop></linearGradient></defs><clipPath id="iclip"><rect width="108" height="108"/></clipPath><g clip-path="url(#iclip)"><path d="M0,0 H108 V108 H0 Z" fill="url(#g97c67b35)"></path><path d="M-6,30 a40,30 0 1,0 80,0 a40,30 0 1,0 -80,0 Z" fill="#FFFFFF" opacity="0.16"></path><path transform="translate(-2.2 -3.7)" d="M27,28.5 Q27.99,32.01 31.5,33 Q27.99,33.99 27,37.5 Q26.01,33.99 22.5,33 Q26.01,32.01 27,28.5 Z" fill="#FFFFFF" opacity="0.9"></path><path transform="translate(1.2 -2.0)" d="M82,26.8 Q82.704,29.296 85.2,30 Q82.704,30.704 82,33.2 Q81.296,30.704 78.8,30 Q81.296,29.296 82,26.8 Z" fill="#FFFFFF" opacity="0.8"></path><path transform="translate(-0.8 13.2)" d="M84,70 Q84.88,73.12 88,74 Q84.88,74.88 84,78 Q83.12,74.88 80,74 Q83.12,73.12 84,70 Z" fill="#FFFFFF" opacity="0.75"></path><path transform="translate(2.4 13.2)" d="M22.4,70 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 Z" fill="#FFFFFF" opacity="0.8"></path><path transform="translate(-17.7 -2.6)" d="M71.7,21 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#FFFFFF" opacity="0.7"></path></g><ellipse cx="54" cy="88.1" rx="22.8" ry="3.0" fill="#3f2318" opacity=".16"/><g filter="url(#irif)"><g transform="translate(-3.53 -2.75) scale(1.0719)">
-  <defs><linearGradient id="g97c67b35" gradientUnits="userSpaceOnUse" x1="18" y1="18" x2="90" y2="90"><stop offset="0" stop-color="#F27A9B"></stop><stop offset="1" stop-color="#B994E8"></stop></linearGradient></defs>
-  
-  
-  
-  
-  
-  
-  
-  <g transform="translate(17 10.735) scale(0.37)">
-    <g transform="translate(0 6) scale(1)">
-      <path d="M20,136 C20,88 62,74 100,74 C138,74 180,88 180,136 C180,176 142,190 100,190 C58,190 20,176 20,136 Z M45.13,76.89 A25,46 -10 1,1 94.37,68.21 A25,46 -10 1,1 45.13,76.89 Z M105.37,75.41 A25,38 12 1,1 154.28,85.81 A25,38 12 1,1 105.37,75.41 Z M59.00,176.00 A21,16.5 0 1,1 101.00,176.00 A21,16.5 0 1,1 59.00,176.00 Z M99.00,176.00 A21,16.5 0 1,1 141.00,176.00 A21,16.5 0 1,1 99.00,176.00 Z M117.37,51.35 A28,20.5 18 1,1 170.63,68.65 A28,20.5 18 1,1 117.37,51.35 Z" fill="#5B2A6E" opacity="0.1"></path>
-      <path d="M22,136 C22,90 62,76 100,76 C138,76 178,90 178,136 C178,174 142,188 100,188 C58,188 22,174 22,136 Z M47.10,76.54 A23,44 -10 1,1 92.40,68.55 A23,44 -10 1,1 47.10,76.54 Z M107.32,75.83 A23,36 12 1,1 152.32,85.39 A23,36 12 1,1 107.32,75.83 Z M61.00,176.00 A19,14.5 0 1,1 99.00,176.00 A19,14.5 0 1,1 61.00,176.00 Z M101.00,176.00 A19,14.5 0 1,1 139.00,176.00 A19,14.5 0 1,1 101.00,176.00 Z M119.27,51.97 A26,18.5 18 1,1 168.73,68.03 A26,18.5 18 1,1 119.27,51.97 Z" fill="#5B2A6E" opacity="0.16"></path>
-    </g>
-    <path d="M23,136 C23,91 62,77 100,77 C138,77 177,91 177,136 C177,173 142,187 100,187 C58,187 23,173 23,136 Z M48.08,76.37 A22,43 -10 1,1 91.41,68.73 A22,43 -10 1,1 48.08,76.37 Z M108.30,76.04 A22,35 12 1,1 151.34,85.19 A22,35 12 1,1 108.30,76.04 Z M62.00,176.00 A18,13.5 0 1,1 98.00,176.00 A18,13.5 0 1,1 62.00,176.00 Z M102.00,176.00 A18,13.5 0 1,1 138.00,176.00 A18,13.5 0 1,1 102.00,176.00 Z M120.22,52.27 A25,17.5 18 1,1 167.78,67.73 A25,17.5 18 1,1 120.22,52.27 Z" fill="#FFFFFF"></path>
-    <g class="ear_l">
-      <path d="M61,72 a15,36 0 1,0 30,0 a15,36 0 1,0 -30,0 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" transform="rotate(-10 76 108)"></path>
-      <path d="M69.5,76 a6.5,24 0 1,0 13,0 a6.5,24 0 1,0 -13,0 Z" fill="#FFD3DC" transform="rotate(-10 76 108)"></path>
-    </g>
-    <g class="ear_r">
-      <path d="M109,80 a15,28 0 1,0 30,0 a15,28 0 1,0 -30,0 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" transform="rotate(12 124 108)"></path>
-      <path d="M117.5,84 a6.5,17 0 1,0 13,0 a6.5,17 0 1,0 -13,0 Z" fill="#FFD3DC" transform="rotate(12 124 108)"></path>
-      <path d="M127,60 C129,47 149,45 158,62 C161,70 154,74 149,69 C144,64 136,63 127,60 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"></path>
-      <path d="M133,58 C138,52 148,53 153,62" fill="none" stroke="#FFD3DC" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"></path>
-    </g>
-    <path d="M30,136 C30,98 62,84 100,84 C138,84 170,98 170,136 C170,166 142,180 100,180 C58,180 30,166 30,136 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"></path>
-    <path d="M69,176 a11,6.5 0 1,0 22,0 a11,6.5 0 1,0 -22,0 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"></path>
-    <path d="M109,176 a11,6.5 0 1,0 22,0 a11,6.5 0 1,0 -22,0 Z" fill="#FFFDF8" stroke="#6B4E45" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"></path>
-    <path d="M49,144 a11,6 0 1,0 22,0 a11,6 0 1,0 -22,0 Z" fill="#FFB3C1" opacity="0.85" class="cheek_l"></path>
-    <path d="M129,144 a11,6 0 1,0 22,0 a11,6 0 1,0 -22,0 Z" fill="#FFB3C1" opacity="0.85" class="cheek_r"></path>
-    <path d="M54,147 l4,-6 M60,147 l4,-6 M66,147 l4,-6" fill="none" stroke="#F28CA0" stroke-width="2.52" stroke-linecap="round" stroke-linejoin="round"></path>
-    <path d="M134,147 l4,-6 M140,147 l4,-6 M146,147 l4,-6" fill="none" stroke="#F28CA0" stroke-width="2.52" stroke-linecap="round" stroke-linejoin="round"></path>
-    <g class="eyes">
-      <path d="M68.8,131 a5.2,5.2 0 1,0 10.4,0 a5.2,5.2 0 1,0 -10.4,0 Z" fill="#3A2A26"></path>
-      <path d="M120.8,131 a5.2,5.2 0 1,0 10.4,0 a5.2,5.2 0 1,0 -10.4,0 Z" fill="#3A2A26"></path>
-      <path d="M74.3,129.2 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0 Z" fill="#FFFFFF"></path>
-      <path d="M126.3,129.2 a1.5,1.5 0 1,0 3,0 a1.5,1.5 0 1,0 -3,0 Z" fill="#FFFFFF"></path>
-    </g>
-    <path d="M93,145 Q98,143 100,137 Q102,143 107,145" fill="none" stroke="#6B4E45" stroke-width="3.64" stroke-linecap="round" stroke-linejoin="round"></path>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="14 14 80 80" width="256" height="256"><defs><clipPath id="hoppy-round"><rect x="14" y="14" width="80" height="80" rx="17.5"/></clipPath></defs><g clip-path="url(#hoppy-round)"><defs><linearGradient id="ibg" gradientUnits="userSpaceOnUse" x1="14" y1="14" x2="94" y2="94"><stop offset="0" stop-color="#b9eedb"/><stop offset="0.5" stop-color="#bfe0fa"/><stop offset="1" stop-color="#d5c6fb"/></linearGradient><filter id="irif" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="dilate" radius="1.25" result="d"/><feFlood flood-color="#5b3a3a"/><feComposite in2="d" operator="in" result="ink"/><feOffset in="SourceAlpha" dx="-2.74" dy="-0.82" result="o1"/><feComposite in="SourceAlpha" in2="o1" operator="out" result="b1"/><feFlood flood-color="#5b3a3a" flood-opacity=".16"/><feComposite in2="b1" operator="in" result="ombra"/><feOffset in="SourceAlpha" dx="1.57" dy="1.57" result="o2"/><feComposite in="SourceAlpha" in2="o2" operator="out" result="b2"/><feFlood flood-color="#fff" flood-opacity=".28"/><feComposite in2="b2" operator="in" result="lucido"/><feMerge><feMergeNode in="ink"/><feMergeNode in="SourceGraphic"/><feMergeNode in="ombra"/><feMergeNode in="lucido"/></feMerge></filter></defs><rect width="108" height="108" fill="url(#ibg)"/><g fill="#fff" opacity=".55"><circle cx="28.1" cy="29.0" r="1.6"/><circle cx="81.2" cy="35.8" r="1.1"/><circle cx="79.6" cy="79.6" r="1.7"/><circle cx="25.0" cy="76.5" r="1.0"/></g><ellipse cx="54" cy="84.7" rx="13.3" ry="1.8" fill="#5b3a3a" opacity=".16"/><g filter="url(#irif)"><g transform="translate(23.26 25.06) scale(0.5123)">
+<g class="m-body" style="transform-origin:60px 112px">
+  <g class="m-tail" style="transform-origin:80px 102px">
+    <path d="M77.5,100 a8.5,8.5 0 1,0 17,0 a8.5,8.5 0 1,0 -17,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M81,97.5 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z" fill="#ffffff" opacity="0.35"/>
   </g>
+  <path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z" fill="#fff3e6"/>
+  <clipPath id="ic-c1"><path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z"/></clipPath>
+  <g clip-path="url(#ic-c1)">
+    <path d="M46,104 a28,24 0 1,0 56,0 a28,24 0 1,0 -56,0 Z" fill="#c7beb3"/>
+  </g>
+  <path d="M42,99 a17,14 0 1,0 34,0 a17,14 0 1,0 -34,0 Z" fill="#fffaf6"/>
+  <path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z" fill="none" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="m-ol"/>
+  <g class="m-feet" style="transform-origin:60px 111px">
+    <path d="M38,111 a9,5.2 0 1,0 18,0 a9,5.2 0 1,0 -18,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M43.4,112 a3.6,2.2 0 1,0 7.2,0 a3.6,2.2 0 1,0 -7.2,0 Z" fill="#ffc0c8"/>
+    <path d="M41.3,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+    <path d="M45.7,108.6 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+    <path d="M50.1,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+    <path d="M64,111 a9,5.2 0 1,0 18,0 a9,5.2 0 1,0 -18,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69.4,112 a3.6,2.2 0 1,0 7.2,0 a3.6,2.2 0 1,0 -7.2,0 Z" fill="#ffc0c8"/>
+    <path d="M67.3,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+    <path d="M71.7,108.6 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+    <path d="M76.1,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8"/>
+  </g>
+  <g class="m-acc" style="transform-origin:90px 104px">
+    <g transform="rotate(-8 90 92)">
+      <path d="M77,84 h24 v19 h-24 Z" fill="#ffc98f" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M91,84 h10 v19 h-10 Z" fill="#d1a575"/>
+      <path d="M75.5,79 h27 v6 h-27 Z" fill="#ffd7ab" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M86,79 v24" fill="none" stroke="#ff9fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M86,79 c-5,-6 -10,-3 -6,0 Z M86,79 c5,-6 10,-3 6,0 Z" fill="#ff9fb2" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M91.1,89 h6.8 a1.6,1.6 0 0,1 1.6,1.6 v4.8 a1.6,1.6 0 0,1 -1.6,1.6 h-6.8 a1.6,1.6 0 0,1 -1.6,-1.6 v-4.8 a1.6,1.6 0 0,1 1.6,-1.6 Z" fill="#ffffff" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M91.6,93 h5.4 m-2,-2.2 l2.2,2.2 l-2.2,2.2" fill="none" stroke="#1f8a84" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M77,84 h24 v19 h-24 Z M75.5,79 h27 v6 h-27 Z" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+  <g class="m-paws" style="transform-origin:60px 94px">
+    <path d="M42,94 a6,5.2 0 1,0 12,0 a6,5.2 0 1,0 -12,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" transform="rotate(-18 48 94)"/>
+    <path d="M46,90.6 v2 M49.4,90.8 v2" fill="none" stroke="#5b3a3a" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M66,94 a6,5.2 0 1,0 12,0 a6,5.2 0 1,0 -12,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" transform="rotate(18 72 94)"/>
+    <path d="M70,90.6 v2 M73.4,90.8 v2" fill="none" stroke="#5b3a3a" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g class="m-head" style="transform-origin:60px 80px">
+    <g class="m-ear l" style="transform-origin:38px 26px">
+      <path d="M37,28 C26,20 21,6 27.5,3 C31,1.5 33,4.5 33.2,6.8 C34.4,6 36.5,6.6 37.6,8.4 C42,14 44.5,20 45,25 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M38.2,22.5 C32,17 28.5,10 30.6,8.2 C33,6.5 37,12.5 40.5,21.5 Z" fill="#ffc0c8"/>
+    </g>
+    <g class="m-ear r" style="transform-origin:82px 26px">
+      <path d="M75,25 C75.5,20 78,14 82.4,8.4 C87,2.5 93.5,1.5 93,7.5 C92.5,14 88,21 83,28 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M79.5,21.5 C82,14 86,8.5 88.8,8.4 C91,8.5 88.5,15 81.8,22.5 Z" fill="#ffc0c8"/>
+    </g>
+    <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="#fff3e6"/>
+    <clipPath id="ic-c2"><path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z"/></clipPath>
+    <g clip-path="url(#ic-c2)">
+      <path d="M28,66 a44,34 0 1,0 88,0 a44,34 0 1,0 -88,0 Z" fill="#c7beb3"/>
+      <path d="M16,47 a41,31 0 1,0 82,0 a41,31 0 1,0 -82,0 Z" fill="#fff3e6"/>
+      <path d="M30,34 c9,-11 25,-15 39,-12 -15,1 -28,7 -35,17 Z" fill="#fff7ef"/>
+    </g>
+    <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="none" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="m-ol"/>
+    <g class="m-tuft" style="transform-origin:60px 20px">
+      <path d="M52,21 c-2,-7 4,-10 7,-5 1,-7 9,-6 8,0 4,-3 8,1 5,5" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M24.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_l"/>
+    <path d="M29,66 l2,-3.4 M33,66 l2,-3.4 M37,66 l2,-3.4" fill="none" stroke="#bf7786" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>
+    <path d="M78.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_r"/>
+    <path d="M83,66 l2,-3.4 M87,66 l2,-3.4 M91,66 l2,-3.4" fill="none" stroke="#bf7786" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.8"/>
+    <g class="m-look" style="transform-origin:60px 54px">
+      <g class="m-eyes-open m-lids" style="transform-origin:60px 54px">
+        <path d="M35.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f"/>
+        <clipPath id="ic-c3"><path d="M35.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z"/></clipPath>
+        <g clip-path="url(#ic-c3)">
+          <path d="M35,63 a9,6.5 0 1,0 18,0 a9,6.5 0 1,0 -18,0 Z" fill="#1f8a84"/>
+          <path d="M38,65 a6,3.2 0 1,0 12,0 a6,3.2 0 1,0 -12,0 Z" fill="#a8ece4"/>
+        </g>
+        <g class="m-shine" style="transform-origin:44px 54px">
+          <path d="M43.5,49.8 a3.3,4 0 1,0 6.6,0 a3.3,4 0 1,0 -6.6,0 Z" fill="#ffffff"/>
+          <path d="M38.9,58.4 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0 Z" fill="#ffffff"/>
+          <path d="M47.1,57.4 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0 Z" fill="#ffffff" opacity="0.9"/>
+          <path d="M40.2,47.1 Q40.2,48.8 41.9,48.8 Q40.2,48.8 40.2,50.5 Q40.2,48.8 38.5,48.8 Q40.2,48.8 40.2,47.1 Z" fill="#ffffff" opacity="0.85"/>
+        </g>
+        <path d="M35.2,53 C36,41 52,41 52.8,53" fill="none" stroke="#24123f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-lid"/>
+        <path d="M36.8,47 l-3.4,-2.4 M35.4,50.4 l-3.8,-0.9" fill="none" stroke="#24123f" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M67.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f"/>
+        <clipPath id="ic-c4"><path d="M67.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z"/></clipPath>
+        <g clip-path="url(#ic-c4)">
+          <path d="M67,63 a9,6.5 0 1,0 18,0 a9,6.5 0 1,0 -18,0 Z" fill="#1f8a84"/>
+          <path d="M70,65 a6,3.2 0 1,0 12,0 a6,3.2 0 1,0 -12,0 Z" fill="#a8ece4"/>
+        </g>
+        <g class="m-shine" style="transform-origin:76px 54px">
+          <path d="M75.5,49.8 a3.3,4 0 1,0 6.6,0 a3.3,4 0 1,0 -6.6,0 Z" fill="#ffffff"/>
+          <path d="M70.9,58.4 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0 Z" fill="#ffffff"/>
+          <path d="M79.1,57.4 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0 Z" fill="#ffffff" opacity="0.9"/>
+          <path d="M72.2,47.1 Q72.2,48.8 73.9,48.8 Q72.2,48.8 72.2,50.5 Q72.2,48.8 70.5,48.8 Q72.2,48.8 72.2,47.1 Z" fill="#ffffff" opacity="0.85"/>
+        </g>
+        <path d="M67.2,53 C68,41 84,41 84.8,53" fill="none" stroke="#24123f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-lid"/>
+        <path d="M83.2,47 l3.4,-2.4 M84.6,50.4 l3.8,-0.9" fill="none" stroke="#24123f" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+    </g>
+    <path d="M56.7,61.5 a3.3,2.4 0 1,0 6.6,0 a3.3,2.4 0 1,0 -6.6,0 Z" fill="#4d4945"/>
+    <path d="M57.7,60.8 a1.1,0.6 0 1,0 2.2,0 a1.1,0.6 0 1,0 -2.2,0 Z" fill="#ffffff" opacity="0.85"/>
+    <path d="M54,65.5 q3,3.2 6,0 q3,3.2 6,0" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-mouth"/>
+  </g>
+</g>
 </g></g></g></svg>

@@ -3,10 +3,10 @@
 <objectAnimator xmlns:android="http://schemas.android.com/apk/res/android"
     android:duration="2400"
     android:repeatCount="infinite"
-    android:interpolator="@android:interpolator/linear">
+    android:interpolator="@android:interpolator/accelerate_decelerate">
     <propertyValuesHolder android:propertyName="fillAlpha" android:valueType="floatType">
-        <keyframe android:fraction="0" android:value="0.85" />
-        <keyframe android:fraction="0.5" android:value="0.45" />
-        <keyframe android:fraction="1" android:value="0.85" />
+        <keyframe android:fraction="0" android:value="0.55" />
+        <keyframe android:fraction="0.5" android:value="0.3" />
+        <keyframe android:fraction="1" android:value="0.55" />
     </propertyValuesHolder>
 </objectAnimator>

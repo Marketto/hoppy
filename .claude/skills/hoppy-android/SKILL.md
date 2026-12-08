@@ -21,7 +21,8 @@ Two modules in `apps/android/`:
     actions (`DecisionReceiver`), 60 s timeout = decline; `onTimeout` stops it (Android 15).
     `ReceiveService.receiving` is true from offer accepted to connection closed (state
     listeners fire); each finished receive posts its own notification (channel `done`,
-    "Received files"; tap opens the single file or Downloads).
+    "Received files"; tap opens the single file or Downloads). `ReceiveService.lastArrival` +
+    arrival listeners (successful receive or message) drive the home mascot's WOW.
   - `service/MediaStoreSink.kt` — saves to `Download/Hoppy`, `IS_PENDING` until hash OK;
     `takeUri(location)` maps a committed file to its MediaStore item.
     Callback (protocol §6): `ReceiveService` sets `Node.callbackHandler` →
@@ -34,7 +35,10 @@ Two modules in `apps/android/`:
     holds bar lengths and fade curves. Hooks: `SendActivity` (`transferStarted/Ended`),
     `ThemePickerActivity` (`preview`), menu item *Music*. Rules in `docs/design/themes.md`.
   - `ui/MainActivity.kt` (home), `ui/SendActivity.kt` (share target + picker), `ui/Common.kt`
-    (`ThemedActivity`, `PeerAdapter`, `UriSource`, `Format`).
+    (`ThemedActivity`, `PeerAdapter`, `UriSource`, `Format`). Home mascot moods via the pure
+    `ui/theme/MoodClock.kt` (+ test): WOW ~3 s on an arrival (or once if the home opens ≤ 30 s
+    later), SLEEP after 2 idle minutes (touch, key, transfer, new device wake him); no sleep on
+    the send screen. Table in `docs/design/themes.md` "Moods".
   - `ui/ShareShortcuts.kt` + `res/xml/shortcuts.xml` — sharing shortcuts (Direct Share):
     generic "Hoppy · nearby" at app start, one per recent device after a delivered send
     (max 4); `SendActivity` reads `Intent.EXTRA_SHORTCUT_ID` and **preselects** that device

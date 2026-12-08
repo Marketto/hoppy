@@ -40,6 +40,7 @@ import app.hoppy.legal.Legal
 import app.hoppy.security.Security
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import app.hoppy.ui.theme.ButtonFx
+import app.hoppy.ui.theme.Mood
 import app.hoppy.ui.theme.Motion
 import app.hoppy.ui.theme.ThemeFonts
 import java.net.ConnectException
@@ -329,6 +330,7 @@ class SendActivity : ThemedActivity() {
         b.status.isVisible = true
         b.status.text = waiting
         b.security.isVisible = false
+        b.mascot.show(Mood.JOY)
         val app = applicationContext
         // Keep the discovery node (UDP 47470) alive for the callback even if this screen stops.
         val held = Node.acquire(app)
@@ -412,6 +414,7 @@ class SendActivity : ThemedActivity() {
         val error = result.exceptionOrNull()
         if (error != null) Log.w(TAG, "send to ${peer.address.hostAddress}:${peer.port} failed", error)
         val name = SafeText.label(peer.device.name)
+        b.mascot.show(if (outcome is SendOutcome.Declined) Mood.SAD else Mood.OOPS)
         b.status.text = when {
             outcome is SendOutcome.Declined && outcome.reason == "busy" && kind == Kind.LINK -> getString(R.string.link_too_many)
             outcome is SendOutcome.Declined && outcome.reason == "link_unknown" -> getString(R.string.link_ended_send, name)

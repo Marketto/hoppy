@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="200" height="200" class="m-svg m-cel" data-mood="happy" aria-hidden="true" focusable="false">
+<path d="M29,114.5 a31,4.6 0 1,0 62,0 a31,4.6 0 1,0 -62,0 Z" fill="#5b3a3a" opacity="0.12" class="m-ground f-line"/>
+<path d="M39,114.5 a21,3.1 0 1,0 42,0 a21,3.1 0 1,0 -42,0 Z" fill="#5b3a3a" opacity="0.12" class="f-line"/>
+<g class="m-body">
+  <g class="m-tail">
+    <path d="M77.5,100 a8.5,8.5 0 1,0 17,0 a8.5,8.5 0 1,0 -17,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+    <path d="M81,97.5 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z" fill="#ffffff" opacity="0.35"/>
+  </g>
+  <path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z" fill="#fff3e6" class="f-body"/>
+  <clipPath id="hm-c1"><path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z"/></clipPath>
+  <g clip-path="url(#hm-c1)">
+    <path d="M46,104 a28,24 0 1,0 56,0 a28,24 0 1,0 -56,0 Z" fill="#c7beb3" class="f-dark"/>
+  </g>
+  <path d="M42,99 a17,14 0 1,0 34,0 a17,14 0 1,0 -34,0 Z" fill="#fffaf6" class="f-belly"/>
+  <path d="M33,94 a27,21 0 1,0 54,0 a27,21 0 1,0 -54,0 Z" fill="none" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="m-ol s-line"/>
+  <g class="m-feet">
+    <path d="M38,111 a9,5.2 0 1,0 18,0 a9,5.2 0 1,0 -18,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+    <path d="M43.4,112 a3.6,2.2 0 1,0 7.2,0 a3.6,2.2 0 1,0 -7.2,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M41.3,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M45.7,108.6 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M50.1,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M64,111 a9,5.2 0 1,0 18,0 a9,5.2 0 1,0 -18,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+    <path d="M69.4,112 a3.6,2.2 0 1,0 7.2,0 a3.6,2.2 0 1,0 -7.2,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M67.3,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M71.7,108.6 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+    <path d="M76.1,109.33 a1.3,1.3 0 1,0 2.6,0 a1.3,1.3 0 1,0 -2.6,0 Z" fill="#ffc0c8" class="f-pad"/>
+  </g>
+  <g class="m-acc">
+    <g transform="rotate(-8 90 92)">
+      <path d="M77,84 h24 v19 h-24 Z" fill="#ffc98f" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="f-accent s-line"/>
+      <path d="M91,84 h10 v19 h-10 Z" fill="#d1a575" class="f-accent-side"/>
+      <path d="M75.5,79 h27 v6 h-27 Z" fill="#ffd7ab" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="f-accent-lid s-line"/>
+      <path d="M86,79 v24" fill="none" stroke="#ff9fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="s-cheek"/>
+      <path d="M86,79 c-5,-6 -10,-3 -6,0 Z M86,79 c5,-6 10,-3 6,0 Z" fill="#ff9fb2" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="f-cheek s-line"/>
+      <path d="M91.1,89 h6.8 a1.6,1.6 0 0,1 1.6,1.6 v4.8 a1.6,1.6 0 0,1 -1.6,1.6 h-6.8 a1.6,1.6 0 0,1 -1.6,-1.6 v-4.8 a1.6,1.6 0 0,1 1.6,-1.6 Z" fill="#ffffff" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+      <path d="M91.6,93 h5.4 m-2,-2.2 l2.2,2.2 l-2.2,2.2" fill="none" stroke="#1f8a84" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="s-iris"/>
+      <path d="M77,84 h24 v19 h-24 Z M75.5,79 h27 v6 h-27 Z" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+  </g>
+  <g class="m-paws">
+    <path d="M42,94 a6,5.2 0 1,0 12,0 a6,5.2 0 1,0 -12,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" transform="rotate(-18 48 94)" class="f-body s-line"/>
+    <path d="M46,90.6 v2 M49.4,90.8 v2" fill="none" stroke="#5b3a3a" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    <path d="M66,94 a6,5.2 0 1,0 12,0 a6,5.2 0 1,0 -12,0 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" transform="rotate(18 72 94)" class="f-body s-line"/>
+    <path d="M70,90.6 v2 M73.4,90.8 v2" fill="none" stroke="#5b3a3a" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+  </g>
+  <g class="m-head">
+    <g class="m-ear l">
+      <path d="M37,28 C26,20 21,6 27.5,3 C31,1.5 33,4.5 33.2,6.8 C34.4,6 36.5,6.6 37.6,8.4 C42,14 44.5,20 45,25 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+      <path d="M38.2,22.5 C32,17 28.5,10 30.6,8.2 C33,6.5 37,12.5 40.5,21.5 Z" fill="#ffc0c8" class="f-pad"/>
+    </g>
+    <g class="m-ear r">
+      <path d="M75,25 C75.5,20 78,14 82.4,8.4 C87,2.5 93.5,1.5 93,7.5 C92.5,14 88,21 83,28 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+      <path d="M79.5,21.5 C82,14 86,8.5 88.8,8.4 C91,8.5 88.5,15 81.8,22.5 Z" fill="#ffc0c8" class="f-pad"/>
+    </g>
+    <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="#fff3e6" class="f-body"/>
+    <clipPath id="hm-c2"><path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z"/></clipPath>
+    <g clip-path="url(#hm-c2)">
+      <path d="M28,66 a44,34 0 1,0 88,0 a44,34 0 1,0 -88,0 Z" fill="#c7beb3" class="f-dark"/>
+      <path d="M16,47 a41,31 0 1,0 82,0 a41,31 0 1,0 -82,0 Z" fill="#fff3e6" class="f-body"/>
+      <path d="M30,34 c9,-11 25,-15 39,-12 -15,1 -28,7 -35,17 Z" fill="#fff7ef" class="f-light"/>
+    </g>
+    <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="none" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="m-ol s-line"/>
+    <g class="m-tuft">
+      <path d="M52,21 c-2,-7 4,-10 7,-5 1,-7 9,-6 8,0 4,-3 8,1 5,5" fill="#fff3e6" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="f-body s-line"/>
+    </g>
+    <path d="M24.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_l f-cheek"/>
+    <path d="M29,66 l2,-3.4 M33,66 l2,-3.4 M37,66 l2,-3.4" fill="none" stroke="#bf7786" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.8" class="s-cheek-dash"/>
+    <path d="M78.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_r f-cheek"/>
+    <path d="M83,66 l2,-3.4 M87,66 l2,-3.4 M91,66 l2,-3.4" fill="none" stroke="#bf7786" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" opacity="0.8" class="s-cheek-dash"/>
+    <g class="m-look">
+      <g class="m-st m-st-happy m-st-wow m-st-oops m-st-sad m-st-think">
+        <g class="m-eyes-open m-lids">
+          <path d="M35.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f" class="f-eye"/>
+          <clipPath id="hm-c3"><path d="M35.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z"/></clipPath>
+          <g clip-path="url(#hm-c3)">
+            <path d="M35,63 a9,6.5 0 1,0 18,0 a9,6.5 0 1,0 -18,0 Z" fill="#1f8a84" class="f-iris"/>
+            <path d="M38,65 a6,3.2 0 1,0 12,0 a6,3.2 0 1,0 -12,0 Z" fill="#a8ece4" class="f-iris-light"/>
+          </g>
+          <g class="m-shine">
+            <path d="M43.5,49.8 a3.3,4 0 1,0 6.6,0 a3.3,4 0 1,0 -6.6,0 Z" fill="#ffffff"/>
+            <path d="M38.9,58.4 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0 Z" fill="#ffffff"/>
+            <path d="M47.1,57.4 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0 Z" fill="#ffffff" opacity="0.9"/>
+            <path d="M40.2,47.1 Q40.2,48.8 41.9,48.8 Q40.2,48.8 40.2,50.5 Q40.2,48.8 38.5,48.8 Q40.2,48.8 40.2,47.1 Z" fill="#ffffff" opacity="0.85"/>
+          </g>
+          <path d="M35.2,53 C36,41 52,41 52.8,53" fill="none" stroke="#24123f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-lid s-eye"/>
+          <path d="M36.8,47 l-3.4,-2.4 M35.4,50.4 l-3.8,-0.9" fill="none" stroke="#24123f" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" class="s-eye"/>
+          <path d="M67.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f" class="f-eye"/>
+          <clipPath id="hm-c4"><path d="M67.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z"/></clipPath>
+          <g clip-path="url(#hm-c4)">
+            <path d="M67,63 a9,6.5 0 1,0 18,0 a9,6.5 0 1,0 -18,0 Z" fill="#1f8a84" class="f-iris"/>
+            <path d="M70,65 a6,3.2 0 1,0 12,0 a6,3.2 0 1,0 -12,0 Z" fill="#a8ece4" class="f-iris-light"/>
+          </g>
+          <g class="m-shine">
+            <path d="M75.5,49.8 a3.3,4 0 1,0 6.6,0 a3.3,4 0 1,0 -6.6,0 Z" fill="#ffffff"/>
+            <path d="M70.9,58.4 a1.7,1.7 0 1,0 3.4,0 a1.7,1.7 0 1,0 -3.4,0 Z" fill="#ffffff"/>
+            <path d="M79.1,57.4 a0.9,0.9 0 1,0 1.8,0 a0.9,0.9 0 1,0 -1.8,0 Z" fill="#ffffff" opacity="0.9"/>
+            <path d="M72.2,47.1 Q72.2,48.8 73.9,48.8 Q72.2,48.8 72.2,50.5 Q72.2,48.8 70.5,48.8 Q72.2,48.8 72.2,47.1 Z" fill="#ffffff" opacity="0.85"/>
+          </g>
+          <path d="M67.2,53 C68,41 84,41 84.8,53" fill="none" stroke="#24123f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-lid s-eye"/>
+          <path d="M83.2,47 l3.4,-2.4 M84.6,50.4 l3.8,-0.9" fill="none" stroke="#24123f" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" class="s-eye"/>
+        </g>
+      </g>
+    </g>
+    <path d="M56.7,61.5 a3.3,2.4 0 1,0 6.6,0 a3.3,2.4 0 1,0 -6.6,0 Z" fill="#4d4945" class="f-nose"/>
+    <path d="M57.7,60.8 a1.1,0.6 0 1,0 2.2,0 a1.1,0.6 0 1,0 -2.2,0 Z" fill="#ffffff" opacity="0.85"/>
+    <g class="m-st m-st-happy m-st-love">
+      <path d="M54,65.5 q3,3.2 6,0 q3,3.2 6,0" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="m-mouth s-line"/>
+    </g>
+    <g class="m-st m-st-joy m-st-love">
+      <path d="M37,56 q7,-8 14,0 M69,56 q7,-8 14,0" fill="none" stroke="#24123f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="s-eye"/>
+    </g>
+    <g class="m-st m-st-joy">
+      <path d="M53.5,65 q6.5,9 13,0 Z" fill="#b84358" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-joy">
+      <path d="M57.2,68.4 a2.8,1.5 0 1,0 5.6,0 a2.8,1.5 0 1,0 -5.6,0 Z" fill="#ff9fb2"/>
+    </g>
+    <g class="m-st m-st-wow">
+      <path d="M57,68 a3,3.6 0 1,0 6,0 a3,3.6 0 1,0 -6,0 Z" fill="#7a2140" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-wow">
+      <path d="M52,43.6 Q52,46 54.4,46 Q52,46 52,48.4 Q52,46 49.6,46 Q52,46 52,43.6 Z M84,43.6 Q84,46 86.4,46 Q84,46 84,48.4 Q84,46 81.6,46 Q84,46 84,43.6 Z" fill="#ffffff"/>
+    </g>
+    <g class="m-st m-st-think">
+      <path d="M56,67 q4,-1.5 8,0" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-think">
+      <path d="M92,30 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0 Z" fill="#5b3a3a" opacity="0.5" class="f-line"/>
+    </g>
+    <g class="m-st m-st-think">
+      <path d="M96.2,24 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0 Z" fill="#5b3a3a" opacity="0.4" class="f-line"/>
+    </g>
+    <g class="m-st m-st-sleep">
+      <path d="M37,55 q7,6 14,0 M69,55 q7,6 14,0" fill="none" stroke="#24123f" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="s-eye"/>
+    </g>
+    <g class="m-st m-st-sleep">
+      <path d="M57,67 q3,1.6 6,0" fill="none" stroke="#24123f" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="s-eye"/>
+    </g>
+    <g class="m-st m-st-sleep">
+      <g class="m-fx m-zzz">
+        <path d="M103,29.6 h5.44 l-5.44,6.4 h5.44" fill="none" stroke="#1f8a84" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" class="z_1 s-iris"/>
+        <path d="M110,22.4 h3.91 l-3.91,4.6 h3.91" fill="none" stroke="#1f8a84" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="z_2 s-iris"/>
+      </g>
+    </g>
+    <g class="m-st m-st-oops">
+      <path d="M55,67.5 q2.5,-2 5,0 t5,0" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-oops">
+      <path d="M92,30 C95,35 97,38 92,41 C87,38 89,35 92,30 Z" fill="#a8dcff" stroke="#5aa6d6" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g class="m-st m-st-sad">
+      <path d="M55,68 q5,-4 10,0" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-sad">
+      <path d="M37,40 l9,-3 M83,40 l-9,-3" fill="none" stroke="#5b3a3a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+    </g>
+    <g class="m-st m-st-sad">
+      <path d="M36,63 C34,67 34,70 37,71 C40,70 40,67 36,63 Z" fill="#a8dcff" stroke="#5aa6d6" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <g class="m-st m-st-love">
+      <g class="m-fx m-hearts">
+        <path d="M22,25.6 C15.6,21.6 19.2,16.8 22,20.4 C24.8,16.8 28.4,21.6 22,25.6 Z" fill="#ff5c8a" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+        <path d="M100,21.06 C94.56,17.66 97.62,13.58 100,16.64 C102.38,13.58 105.44,17.66 100,21.06 Z" fill="#ff5c8a" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+        <path d="M104,42.52 C99.52,39.72 102.04,36.36 104,38.88 C105.96,36.36 108.48,39.72 104,42.52 Z" fill="#ff5c8a" stroke="#5b3a3a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" class="s-line"/>
+      </g>
+    </g>
+  </g>
+  <g class="m-fx m-twinkles">
+    <path d="M14,42 Q14,46 18,46 Q14,46 14,50 Q14,46 10,46 Q14,46 14,42 Z" fill="#ffd36e" class="m-twinkle tw_1"/>
+    <path d="M108,60.8 Q108,64 111.2,64 Q108,64 108,67.2 Q108,64 104.8,64 Q108,64 108,60.8 Z" fill="#ffb3c9" class="m-twinkle tw_2"/>
+    <path d="M104,93.4 Q104,96 106.6,96 Q104,96 104,98.6 Q104,96 101.4,96 Q104,96 104,93.4 Z" fill="#9fdcff" class="m-twinkle tw_3"/>
+  </g>
+</g>
+</svg>

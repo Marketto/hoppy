@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mascot_description">Hoppy il coniglietto</string>
+    <string name="mascot_mood_happy">Hoppy il coniglietto è contento</string>
+    <string name="mascot_mood_wow">Hoppy il coniglietto ha ricevuto qualcosa</string>
+    <string name="mascot_mood_oops">Hoppy il coniglietto: qualcosa è andato storto</string>
+    <string name="mascot_mood_sad">Hoppy il coniglietto aspetta</string>
+    <string name="mascot_mood_think">Hoppy il coniglietto ci pensa</string>
+    <string name="mascot_mood_sleep">Hoppy il coniglietto dorme</string>
     <string name="receive_switch">Pronto a ricevere</string>
     <string name="receive_on_hint">I dispositivi vicini ti vedono e possono inviarti file.</string>
     <string name="receive_off_hint">Attiva per farti trovare dai dispositivi vicini.</string>

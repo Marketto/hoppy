@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- Hoppy send window (crates/hoppy-cli/src/sendui, ADR 0011). Served from the binary by the
-     `hoppy:` custom protocol; the MASCOT comments are replaced with assets/brand SVGs. -->
+     `hoppy:` custom protocol; the MASCOT comment is replaced with assets/brand/mascot-live.svg
+     (every mood; colours per theme from mascot.css = assets/brand/mascot-live.css). -->
 <html lang="it" data-theme="purikura" data-screen="searching">
 <head>
 <meta charset="utf-8">
@@ -9,6 +10,7 @@
 <meta name="color-scheme" content="light dark">
 <title>Hoppy</title>
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="mascot.css">
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -24,9 +26,7 @@
     <div class="ring"></div>
     <div class="radar"><i></i><i></i><i></i></div>
     <div class="mascot" id="mascot" data-kind="idle">
-      <div class="m m-kawaii"><!--MASCOT:kawaii--></div>
-      <div class="m m-pro"><!--MASCOT:pro--></div>
-      <div class="m m-happy"><!--MASCOT:happy--></div>
+      <div class="m"><!--MASCOT:live--></div>
     </div>
     <div class="sparkles"><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <span class="decor" id="decor"></span>

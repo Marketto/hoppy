@@ -3,6 +3,12 @@
     <string name="app_name" translatable="false">Hoppy</string>
     <string name="share_label" translatable="false">Hoppy</string>
     <string name="mascot_description">Hoppy the bunny</string>
+    <string name="mascot_mood_happy">Hoppy the bunny is happy</string>
+    <string name="mascot_mood_wow">Hoppy the bunny received something</string>
+    <string name="mascot_mood_oops">Hoppy the bunny: something went wrong</string>
+    <string name="mascot_mood_sad">Hoppy the bunny is waiting</string>
+    <string name="mascot_mood_think">Hoppy the bunny is thinking</string>
+    <string name="mascot_mood_sleep">Hoppy the bunny is asleep</string>
     <string name="receive_switch">Ready to receive</string>
     <string name="receive_on_hint">Nearby devices can see you and send you files.</string>
     <string name="receive_off_hint">Turn on to be visible to nearby devices.</string>

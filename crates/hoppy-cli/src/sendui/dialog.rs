@@ -1092,6 +1092,7 @@ impl DialogFlow {
             Page::Offer(p) => {
                 v.screen = Screen::Offer;
                 v.decor = "おとどけ！";
+                v.mascot = Mascot::Wow;
                 v.title = fill(
                     t.offer_title,
                     &[("name", &p.name), ("n", &p.count.to_string())],
@@ -1122,8 +1123,8 @@ impl DialogFlow {
                 v.screen = Screen::Dialog;
                 (v.decor, v.mascot, v.tone) = match p.kind {
                     DialogKind::Info => ("おしらせ", Mascot::Idle, Tone::Normal),
-                    DialogKind::Error => ("あれれ？", Mascot::Look, Tone::Error),
-                    DialogKind::Warning => ("ちゅうい！", Mascot::Look, Tone::Error),
+                    DialogKind::Error => ("あれれ？", Mascot::Oops, Tone::Error),
+                    DialogKind::Warning => ("ちゅうい！", Mascot::Think, Tone::Error),
                     DialogKind::Confirm => ("どうする？", Mascot::Idle, Tone::Normal),
                 };
                 v.title = p
@@ -1202,6 +1203,7 @@ impl DialogFlow {
             Page::LinkRequest(p) => {
                 v.screen = Screen::LinkRequest;
                 v.decor = "つながる？";
+                v.mascot = Mascot::Wow;
                 v.title = fill(t.req_title, &[("name", &p.name)]);
                 v.header = p.platform.clone();
                 v.text = t.req_text.to_owned();
@@ -1311,6 +1313,7 @@ impl DialogFlow {
             Page::Message(p) => {
                 v.screen = Screen::Message;
                 v.decor = "メッセージ";
+                v.mascot = Mascot::Wow;
                 let title = match (p.ask, p.kind) {
                     (true, MessageKind::Prompt) => t.msg_ask_prompt,
                     (true, MessageKind::Text) => t.msg_ask_title,
