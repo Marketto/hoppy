@@ -54,9 +54,10 @@ pub fn is_own_url(url: &str) -> bool {
 const INDEX: &str = include_str!("web/index.html");
 const CSS: &str = include_str!("web/app.css");
 const JS: &str = include_str!("web/app.js");
-const KAWAII: &str = include_str!("../../../../assets/brand/mascot-kawaii.svg");
-const HAPPY: &str = include_str!("../../../../assets/brand/mascot-happy.svg");
-const PRO: &str = include_str!("../../../../assets/brand/mascot-pro.svg");
+/// Hoppy in every mood (`data-mood`) and its stylesheet (moods, colours per theme), from
+/// tools/gen_mascots.py.
+const MASCOT: &str = include_str!("../../../../assets/brand/mascot-live.svg");
+const MASCOT_CSS: &str = include_str!("../../../../assets/brand/mascot-live.css");
 
 /// The fonts of the five themes (WOFF2 subsets, `tools/fonts.py --desktop`).
 const FONTS: [(&str, &[u8]); 9] = [
@@ -98,15 +99,10 @@ const FONTS: [(&str, &[u8]); 9] = [
     ),
 ];
 
-/// The page with the three mascots inlined (CSS animates their ears, eyes and glint).
+/// The page with the mascot inlined (app.js sets its mood, app.css animates it).
 pub fn index_html() -> &'static str {
     static PAGE: OnceLock<String> = OnceLock::new();
-    PAGE.get_or_init(|| {
-        INDEX
-            .replace("<!--MASCOT:kawaii-->", KAWAII.trim())
-            .replace("<!--MASCOT:happy-->", HAPPY.trim())
-            .replace("<!--MASCOT:pro-->", PRO.trim())
-    })
+    PAGE.get_or_init(|| INDEX.replace("<!--MASCOT:live-->", MASCOT.trim()))
 }
 
 /// A file of the page.
@@ -202,6 +198,7 @@ pub fn asset(path: &str) -> Option<Asset> {
     let (mime, body): (&str, &'static [u8]) = match path {
         "/" | "/index.html" => ("text/html; charset=utf-8", index_html().as_bytes()),
         "/app.css" => ("text/css; charset=utf-8", CSS.as_bytes()),
+        "/mascot.css" => ("text/css; charset=utf-8", MASCOT_CSS.as_bytes()),
         "/app.js" => ("text/javascript; charset=utf-8", JS.as_bytes()),
         _ => {
             let name = path.strip_prefix("/fonts/")?.strip_suffix(".woff2")?;
@@ -224,8 +221,9 @@ mod tests {
     fn page_has_the_mascots_and_its_files() {
         let html = index_html();
         assert!(!html.contains("<!--MASCOT"), "every mascot inlined");
-        assert_eq!(html.matches("<svg").count(), 3);
+        assert_eq!(html.matches("<svg").count(), 1);
         assert!(html.contains(r#"href="app.css""#) && html.contains(r#"src="app.js""#));
+        assert!(html.contains(r#"href="mascot.css""#) && asset("/mascot.css").is_some());
         // No inline script or style blocks (the CSP would block them anyway).
         assert!(!html.contains("<script>") && !html.contains("<style"));
         assert!(!html.contains(" style=\"") && !html.contains(" onclick="));

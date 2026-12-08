@@ -10,6 +10,7 @@ import app.hoppy.core.PeerKey
 import app.hoppy.databinding.ActivityVerifyBinding
 import app.hoppy.security.PendingVerifications
 import app.hoppy.security.Security
+import app.hoppy.ui.theme.Mood
 import kotlin.concurrent.thread
 
 /**
@@ -42,6 +43,7 @@ class VerifyActivity : ThemedActivity() {
             finish() // the offer was answered or timed out meanwhile
             return
         }
+        b.mascot.show(Mood.THINK)
         panel = VerifyPanel(
             b.verify,
             object : VerifyPanel.Actions {

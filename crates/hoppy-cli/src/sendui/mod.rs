@@ -739,6 +739,7 @@ impl Flow {
             }
             Screen::Sending => {
                 v.decor = "送信中";
+                v.mascot = Mascot::Sending;
                 if self.accepted {
                     v.title = fill(s.ui_sending, &[("name", name)]);
                     v.progress = Some(ProgressView {
@@ -768,6 +769,7 @@ impl Flow {
             }
             Screen::Declined => {
                 v.tone = Tone::Warn;
+                v.mascot = Mascot::Look;
                 v.title = fill(s.declined, &[("name", name)]);
                 v.text = if self.detail.is_empty() {
                     s.ui_declined_text.to_owned()
@@ -781,6 +783,7 @@ impl Flow {
             }
             Screen::Failed => {
                 v.tone = Tone::Error;
+                v.mascot = Mascot::Oops;
                 if self.detail == "unreachable" {
                     v.title = fill(s.unreachable_title, &[("name", name)]);
                     v.text = s.unreachable_text.to_owned();
@@ -799,6 +802,7 @@ impl Flow {
             }
             Screen::KeyChanged => {
                 v.tone = Tone::Error;
+                v.mascot = Mascot::Oops;
                 v.title = fill(s.key_changed_title, &[("name", name)]);
                 match &self.forgot {
                     None => {
@@ -869,6 +873,9 @@ impl Flow {
             Panel::Result(_, m) => m.clone(),
             _ => String::new(),
         };
+        if state == PanelState::Open || state == PanelState::Saving {
+            v.mascot = Mascot::Think;
+        }
         v.code = Some(CodePanelView {
             label: s.ui_code.to_owned(),
             intro: fill(s.ui_verify, &[("name", name)]),
@@ -893,12 +900,20 @@ impl Flow {
 #[serde(rename_all = "snake_case")]
 pub enum Mascot {
     #[default]
-    /// The theme's bunny, bobbing (Night: the one with sunglasses).
+    /// Hoppy idle (mood `happy`), bobbing in the theme's way.
     Idle,
-    /// Looking around (nobody found).
+    /// Looking around, a little sad (mood `sad`): nobody found, declined.
     Look,
-    /// "^ ^" celebrating a delivery.
+    /// Celebrating a delivery (mood `joy`, big hops).
     Happy,
+    /// Sending (mood `joy`).
+    Sending,
+    /// Something arrives: files, a link request, a message (mood `wow`).
+    Wow,
+    /// An error (mood `oops`).
+    Oops,
+    /// Comparing the 4 emoji, a warning to read (mood `think`).
+    Think,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]

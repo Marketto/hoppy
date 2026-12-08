@@ -13,7 +13,8 @@ import app.hoppy.R
  */
 enum class HoppyTheme(
     @StyleRes val styleRes: Int,
-    /** Idle mascot: AnimatedVectorDrawable (ears, blink, blush / glint). */
+    /** Idle mascot: AnimatedVectorDrawable (breathing, ears, blink, look, tail). Same bunny in every
+     *  theme: the colours come from the theme (?attr/hoppyMascot*, res/values/mascot_themes.xml). */
     @DrawableRes val mascotAnim: Int,
     /** Mascot shown by `MascotView.celebrate()`. */
     @DrawableRes val happyAnim: Int,
@@ -24,23 +25,23 @@ enum class HoppyTheme(
     val isDark: Boolean,
 ) {
     PURIKURA(
-        R.style.Theme_Hoppy_Purikura, R.drawable.mascot_kawaii_anim, R.drawable.mascot_happy_anim,
+        R.style.Theme_Hoppy_Purikura, R.drawable.mascot_happy_anim, R.drawable.mascot_joy_anim,
         R.string.theme_purikura, R.string.theme_desc_purikura, R.string.decor_tagline_purikura, false,
     ),
     SHOWA(
-        R.style.Theme_Hoppy_Showa, R.drawable.mascot_kawaii_anim, R.drawable.mascot_happy_anim,
+        R.style.Theme_Hoppy_Showa, R.drawable.mascot_happy_anim, R.drawable.mascot_joy_anim,
         R.string.theme_showa, R.string.theme_desc_showa, R.string.decor_tagline_showa, false,
     ),
     MANGA(
-        R.style.Theme_Hoppy_Manga, R.drawable.mascot_kawaii_anim, R.drawable.mascot_happy_anim,
+        R.style.Theme_Hoppy_Manga, R.drawable.mascot_happy_anim, R.drawable.mascot_joy_anim,
         R.string.theme_manga, R.string.theme_desc_manga, R.string.decor_pyon_loud, false,
     ),
     YUME(
-        R.style.Theme_Hoppy_Yume, R.drawable.mascot_kawaii_anim, R.drawable.mascot_happy_anim,
+        R.style.Theme_Hoppy_Yume, R.drawable.mascot_happy_anim, R.drawable.mascot_joy_anim,
         R.string.theme_yume, R.string.theme_desc_yume, R.string.decor_tagline_yume, false,
     ),
     NIGHT(
-        R.style.Theme_Hoppy_Night, R.drawable.mascot_pro_anim, R.drawable.mascot_pro_anim,
+        R.style.Theme_Hoppy_Night, R.drawable.mascot_happy_anim, R.drawable.mascot_joy_anim,
         R.string.theme_night, R.string.theme_desc_night, R.string.decor_good_evening, true,
     );
 

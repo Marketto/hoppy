@@ -327,6 +327,7 @@
 
     const mascot = $('mascot');
     if (mascot.dataset.kind !== v.mascot) mascot.dataset.kind = v.mascot;
+    hoppy.setMood();
     $('decor').textContent = v.decor || '';
     $('header').textContent = v.header;
     $('title').textContent = v.title;
@@ -424,6 +425,87 @@
   document.addEventListener('contextmenu', (e) => e.preventDefault());
   ['dragover', 'drop', 'dragstart'].forEach((t) => document.addEventListener(t, (e) => e.preventDefault()));
   // Animations rest while the window is hidden or minimised.
+  // Hoppy alive (app-forge kit, js/mascot-live.js, the cheap parts): the eyes follow the pointer and glance
+  // around by themselves, a click makes him hop and blush with love, two idle minutes put him to sleep.
+  // Nothing moves with reduced motion. Moods: the view's `mascot` (sendui::Mascot) → data-mood.
+  const hoppy = (() => {
+    const MOOD = { idle: 'happy', look: 'sad', happy: 'joy', sending: 'joy', wow: 'wow', oops: 'oops', think: 'think' };
+    const box = $('mascot');
+    const art = box.querySelector('.m');
+    const svg = box.querySelector('svg');
+    const still = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const look = { x: 0, y: 0, tx: 0, ty: 0, raf: 0, moved: 0 };
+    let petted = 0;
+    let asleep = false;
+    let sleepTimer = 0;
+    const setMood = () => {
+      if (!svg) return;
+      const kind = box.dataset.kind || 'idle';
+      let mood = MOOD[kind] || 'happy';
+      if (Date.now() < petted) mood = 'love';
+      else if (asleep && kind === 'idle') mood = 'sleep';
+      if (svg.dataset.mood !== mood) svg.dataset.mood = mood;
+    };
+    const apply = () => {
+      const l = svg.querySelector('.m-look');
+      if (l) l.setAttribute('transform', `translate(${look.x.toFixed(2)} ${look.y.toFixed(2)})`);
+      svg.querySelectorAll('.m-shine').forEach((s) => {
+        s.setAttribute('transform', `translate(${(-look.x * 0.35).toFixed(2)} ${(-look.y * 0.35).toFixed(2)})`);
+      });
+    };
+    const loop = () => {
+      look.x += (look.tx - look.x) * 0.16;
+      look.y += (look.ty - look.y) * 0.16;
+      apply();
+      look.raf = Math.abs(look.tx - look.x) + Math.abs(look.ty - look.y) > 0.02 ? requestAnimationFrame(loop) : 0;
+    };
+    const lookAt = (dx, dy) => {
+      if (still() || !svg) return;
+      const d = Math.hypot(dx, dy) || 1;
+      const k = Math.min(2.6, d / 60);
+      look.tx = (dx / d) * k;
+      look.ty = (dy / d) * k * 0.8;
+      if (!look.raf) look.raf = requestAnimationFrame(loop);
+    };
+    const wake = () => {
+      clearTimeout(sleepTimer);
+      if (asleep) { asleep = false; setMood(); }
+      sleepTimer = setTimeout(() => { asleep = true; setMood(); }, 120000);
+    };
+    if (svg) {
+      addEventListener('pointermove', (e) => {
+        look.moved = performance.now();
+        const r = box.getBoundingClientRect();
+        lookAt(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height * 0.4));
+        wake();
+      }, { passive: true });
+      addEventListener('keydown', wake);
+      const glance = () => {
+        const lost = box.dataset.kind === 'look';
+        if (!document.hidden && svg.dataset.mood !== 'sleep' && performance.now() - look.moved > 4000) {
+          const a = Math.random() * Math.PI * 2;
+          const far = !lost && Math.random() < 0.35 ? 0 : 60 + Math.random() * 80;
+          lookAt(Math.cos(a) * far, Math.sin(a) * far * 0.6);
+        }
+        setTimeout(glance, (lost ? 1400 : 2200) + Math.random() * 3200);
+      };
+      setTimeout(glance, 1500);
+      box.addEventListener('click', () => {
+        wake();
+        petted = Date.now() + 1600;
+        setMood();
+        setTimeout(setMood, 1650);
+        if (still()) return;
+        art.classList.remove('jump');
+        void art.offsetWidth; // restart the hop
+        art.classList.add('jump');
+      });
+      art.addEventListener('animationend', (e) => { if (e.animationName === 'm-jump') art.classList.remove('jump'); });
+      wake();
+    }
+    return { setMood };
+  })();
+
   const rest = () => { root.classList.toggle('paused', document.hidden); };
   document.addEventListener('visibilitychange', rest);
   rest();

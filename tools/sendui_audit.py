@@ -4,7 +4,7 @@
 
     python3 tools/sendui_audit.py [--shots DIR] [--lang it|en]
 
-Renders the real page (index.html with the mascots inlined, app.css, app.js, fonts) in
+Renders the real page (index.html with the mascot inlined, app.css, mascot.css, app.js, fonts) in
 Playwright Chromium at the window's size, feeds it every sample view produced by Rust
 (`hoppyw --dump-views`, built with cargo), in every theme, and runs axe-core (WCAG 2.2 AA +
 best practice) on each; with reduced motion so nothing moves. The screens include the legal
@@ -42,9 +42,7 @@ IPC_STUB = "window.ipc = { postMessage: (m) => { (window.__sent = window.__sent 
 
 def page_html() -> str:
     html = (WEB / "index.html").read_text(encoding="utf-8")
-    for name in ("kawaii", "happy", "pro"):
-        html = html.replace(f"<!--MASCOT:{name}-->", (BRAND / f"mascot-{name}.svg").read_text(encoding="utf-8").strip())
-    return html
+    return html.replace("<!--MASCOT:live-->", (BRAND / "mascot-live.svg").read_text(encoding="utf-8").strip())
 
 
 def dump_views(lang: str) -> dict:
@@ -77,6 +75,12 @@ def main() -> int:
                 return
             if self.path.startswith("/legal/"):
                 self.send_error(404)
+                return
+            if self.path == "/mascot.css":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/css; charset=utf-8")
+                self.end_headers()
+                self.wfile.write((BRAND / "mascot-live.css").read_bytes())
                 return
             if self.path in ("/", "/index.html"):
                 self.send_response(200)

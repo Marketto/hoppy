@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="200" height="200">
+<g transform="translate(-19.200 3.900) scale(1.3200)">
+  <g class="m-ear l" style="transform-origin:38px 26px">
+    <path d="M37,28 C26,20 21,6 27.5,3 C31,1.5 33,4.5 33.2,6.8 C34.4,6 36.5,6.6 37.6,8.4 C42,14 44.5,20 45,25 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M38.2,22.5 C32,17 28.5,10 30.6,8.2 C33,6.5 37,12.5 40.5,21.5 Z" fill="#ffc0c8"/>
+  </g>
+  <g class="m-ear r" style="transform-origin:82px 26px">
+    <path d="M75,25 C75.5,20 78,14 82.4,8.4 C87,2.5 93.5,1.5 93,7.5 C92.5,14 88,21 83,28 Z" fill="#fff3e6" stroke="#5b3a3a" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M79.5,21.5 C82,14 86,8.5 88.8,8.4 C91,8.5 88.5,15 81.8,22.5 Z" fill="#ffc0c8"/>
+  </g>
+  <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="#fff3e6"/>
+  <clipPath id="mm-c1"><path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z"/></clipPath>
+  <g clip-path="url(#mm-c1)">
+    <path d="M28,66 a44,34 0 1,0 88,0 a44,34 0 1,0 -88,0 Z" fill="#c7beb3"/>
+    <path d="M16,47 a41,31 0 1,0 82,0 a41,31 0 1,0 -82,0 Z" fill="#fff3e6"/>
+    <path d="M30,34 c9,-11 25,-15 39,-12 -15,1 -28,7 -35,17 Z" fill="#fff7ef"/>
+  </g>
+  <path d="M20,50 a40,33 0 1,0 80,0 a40,33 0 1,0 -80,0 Z" fill="none" stroke="#5b3a3a" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" class="m-ol"/>
+  <g class="m-tuft" style="transform-origin:60px 20px">
+    <path d="M52,21 c-2,-7 4,-10 7,-5 1,-7 9,-6 8,0 4,-3 8,1 5,5" fill="#fff3e6" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <path d="M24.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_l"/>
+  <path d="M78.5,64 a8.5,5 0 1,0 17,0 a8.5,5 0 1,0 -17,0 Z" fill="#ff9fb2" opacity="0.55" class="cheek_r"/>
+  <g class="m-look" style="transform-origin:60px 54px">
+    <g class="m-eyes-open m-lids" style="transform-origin:60px 54px">
+      <path d="M35.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f"/>
+      <path d="M38,58 a6,5 0 1,0 12,0 a6,5 0 1,0 -12,0 Z" fill="#1f8a84"/>
+      <path d="M43.4,50 a3.6,4.2 0 1,0 7.2,0 a3.6,4.2 0 1,0 -7.2,0 Z" fill="#ffffff"/>
+      <path d="M67.4,54 a8.6,10.6 0 1,0 17.2,0 a8.6,10.6 0 1,0 -17.2,0 Z" fill="#24123f"/>
+      <path d="M70,58 a6,5 0 1,0 12,0 a6,5 0 1,0 -12,0 Z" fill="#1f8a84"/>
+      <path d="M75.4,50 a3.6,4.2 0 1,0 7.2,0 a3.6,4.2 0 1,0 -7.2,0 Z" fill="#ffffff"/>
+    </g>
+  </g>
+  <path d="M56.7,61.5 a3.3,2.4 0 1,0 6.6,0 a3.3,2.4 0 1,0 -6.6,0 Z" fill="#4d4945"/>
+  <path d="M54,65.5 q3,3.2 6,0 q3,3.2 6,0" fill="none" stroke="#5b3a3a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" class="m-mouth"/>
+</g>
+</svg>

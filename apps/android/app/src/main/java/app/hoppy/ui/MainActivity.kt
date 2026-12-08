@@ -103,7 +103,10 @@ class MainActivity : ThemedActivity() {
             springSwitch()
             if (checked) requestThenReceive() else ReceiveService.stop(this)
         }
-        b.mascot.setOnClickListener { Node.refresh() }
+        b.mascot.setOnClickListener {
+            Node.refresh()
+            b.mascot.pet()
+        }
         b.updateButton.setOnClickListener { startUpdate() }
         b.messagesButton.setOnClickListener { LinkUi.showMessages(this) }
         decor = HomeDecor(b)
