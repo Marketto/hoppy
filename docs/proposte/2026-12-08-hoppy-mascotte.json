@@ -1,0 +1,119 @@
+{
+ "id": "hoppy-2026-12-08-mascotte-kit",
+ "titolo": "Hoppy ridisegnato con il kit mascotte",
+ "app": "Hoppy",
+ "contesto": "Obiettivo: Hoppy (il coniglio che «manda i file con un salto») rifatto con il kit mascotte di app-forge: stesso personaggio, occhi a strati, 8 stati, animazioni vive, icona R04. Un solo coniglio per i 5 temi: cambiano colori e contorno. Niente più occhiali da sole in Night (un solo personaggio; un coniglio con occhiali scuri ricorda Energizer).\n\nCome è fatto: ogni proposta è una cartella di prova con js/mascot.js (SPEC, COLORS) e il kit; orecchie di Hoppy e accessorio-logo (di lato, nella zampa destra, mai sul viso) sono parti proprie in mascot.js. mascotte-check OK su tutte; icone con npm run icons, contorno/sfondo ≥ 3:1 (P1 3,7 · P2 6,3 · P3 5,4).\n\nStati: happy = idle · joy = sending · wow = received · oops = error · sad = waiting (nessuno risponde) · think = verify (4 emoji) · sleep = sleep · love = love (carezza).\n\nPorting in Hoppy: tools/gen_mascots.py resta l'unica fonte (SVG + VectorDrawable + AVD). Android non esegue JS: le forme del kit scelto si riscrivono come tracciati Python; un drawable per stato, colori del tema da ?attr o generati per tema; gruppi con nome per le AVD (orecchie, ciglia, sguardo, coda). Occhi che seguono il dito, carezza e abbraccio: MascotView su Android; il desktop (sendui, web) può usare l'SVG con data-mood. Le «z» del sonno diventano tracciati. Icona Android in PNG come oggi (gen_icons.py); monocromatica e notifiche dalla sagoma della mini.\n\nRevisione: VectorDrawable – cel (P2) usa solo tinte piene e ritagli, facile; soft (P1, P3) usa sfumature radiali (ok da API 24) che gen_mascots.py ancora non sa fare. Contrasto – in Night il contorno sparisce sul fondo, la sagoma la dà il corpo chiaro (15:1). 48 px – P2 il più chiaro; P1 il foglio si legge, l'arco poco; P3 nella mini l'orecchia bassa sembra un cappuccio. Originalità – confrontati con Miffy, Molang, Cony, Cinnamoroll, My Melody, Usagi di Chiikawa, Peter Rabbit, Bugs Bunny, Judy Hopps, Playboy, Energizer/Duracell e Mochi (Mochi Spesa). Corretti: niente punte scure alle orecchie, niente corpo giallino, niente occhi azzurri con orecchie basse, niente occhiali; arco a puntini → tratto pieno (nell'icona faceva macchie); aeroplanino ridisegnato, senza cerchio blu (Telegram).",
+ "gruppi": {
+  "mascotte": "Quale Hoppy tieni?"
+ },
+ "proposte": [
+  {
+   "id": "P1",
+   "gruppo": "mascotte",
+   "titolo": "Hoppy classico (soft, orecchia piegata)",
+   "descrizione": "Il coniglio di oggi rifatto con il kit: crema, orecchia destra con la punta piegata in fuori (il suo segno), stile morbido con sfumature. In mano un foglio con l'angolo piegato e l'arco del salto con la freccia.",
+   "regole": [
+    "R01",
+    "R02",
+    "R04"
+   ],
+   "lavoro": "medio",
+   "dispositivo": "pc",
+   "pro": [
+    "Il più vicino a Hoppy di oggi: si riconosce subito",
+    "Icona sul rosa → lavanda di oggi",
+    "Il foglio dice «file», l'arco dice «salto»"
+   ],
+   "contro": [
+    "Sfumature radiali da aggiungere a gen_mascots.py",
+    "Contrasto contorno/sfondo dell'icona 3,7:1: sopra il minimo, il più basso dei tre",
+    "A 48 px l'arco si vede poco"
+   ],
+   "prima": {
+    "altezza": 540,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Mascotte e icona di oggi",
+    "html": "<h4>Mascotte di oggi (kawaii, happy, pro per Night)</h4><img src=\"img/prima-mascotte.png\" alt=\"Le tre mascotte di oggi: coniglio mochi, versione felice e coniglio con occhiali da sole\">\n<h4>Icona di oggi: 512 px e prova a 96 e 48 px</h4><img src=\"img/prima-icona.png\" alt=\"Icona di oggi grande e a 96 e 48 px su chiaro e scuro\">"
+   },
+   "dopo": {
+    "altezza": 1160,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Proposta P1: scheda, foglio, icona, temi e stati",
+    "html": "<h4>Scheda</h4><table><tr><td>Nome</td><td>Hoppy</td></tr><tr><td>Carattere</td><td>allegro, svelto, premuroso</td></tr><tr><td>Stile</td><td>soft (sfumature)</td></tr><tr><td>Sagoma</td><td>orecchia sinistra dritta, destra con la punta piegata in fuori; coda a pompon; niente ciuffo</td></tr><tr><td>Accessorio</td><td>foglio con angolo piegato e 3 righe colorate + arco con freccia, nella zampa destra</td></tr><tr><td>Colori</td><td>corpo <span class=\"sw\" style=\"background:#fff8ee\"></span>#fff8ee guance <span class=\"sw\" style=\"background:#ff9fb8\"></span>#ff9fb8 iride <span class=\"sw\" style=\"background:#c2385f\"></span>#c2385f contorno <span class=\"sw\" style=\"background:#6b4e45\"></span>#6b4e45</td></tr><tr><td>Icona</td><td><span class=\"sw\" style=\"background:#f7a1b8\"></span>#f7a1b8 → <span class=\"sw\" style=\"background:#eba6d2\"></span>#eba6d2 → <span class=\"sw\" style=\"background:#c9a9f0\"></span>#c9a9f0</td></tr></table>\n<h4>Foglio della mascotte (240 · 96 · 48 px e mini, chiaro e scuro)</h4><img src=\"img/P1-foglio.png\" alt=\"Hoppy in tre espressioni a 240 px, poi a 96 e 48 px e la versione mini, su chiaro e su scuro\">\n<h4>Icona dell'app (R04): 512 px e prova a 96 e 48 px</h4><img src=\"img/P1-icona.png\" alt=\"Icona dell'app grande e a 96 e 48 px su sfondo chiaro e scuro, anche ritagliata tonda\">\n<h4>Lo stesso coniglio nei 5 temi</h4><img src=\"img/P1-temi.png\" alt=\"Hoppy nei temi Purikura, Showa, Manga, Yume e Night, con la mini sotto\">\n<h4>8 stati → stati di Hoppy</h4><img src=\"img/P1-stati.png\" alt=\"Gli otto stati della mascotte con lo stato di Hoppy che rappresentano\">"
+   },
+   "esito": "scarta"
+  },
+  {
+   "id": "P2",
+   "gruppo": "mascotte",
+   "titolo": "Hoppy corriere (cel, orecchie dritte, pacchetto)",
+   "descrizione": "Stile a bande nette, orecchie dritte larghe a foglia (una con una piccola tacca), ciuffo in testa, occhi verde acqua. In mano un pacchetto con il nastro e l'etichetta con la freccia «invia».",
+   "regole": [
+    "R01",
+    "R02",
+    "R04"
+   ],
+   "lavoro": "medio",
+   "dispositivo": "pc",
+   "pro": [
+    "Il più leggibile a 48 px (sagoma a V, pacco pieno di colore)",
+    "Stile cel: solo tinte piene e ritagli, il più facile da portare nei VectorDrawable",
+    "Contrasto dell'icona 6,3:1"
+   ],
+   "contro": [
+    "Perde l'orecchia piegata di oggi: Hoppy cambia di più",
+    "Il pacco fa pensare a «spedizione» più che a «file vicini»",
+    "Sfondo dell'icona menta → lavanda: nuovo, non quello di oggi"
+   ],
+   "prima": {
+    "altezza": 540,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Mascotte e icona di oggi",
+    "html": "<h4>Mascotte di oggi (kawaii, happy, pro per Night)</h4><img src=\"img/prima-mascotte.png\" alt=\"Le tre mascotte di oggi: coniglio mochi, versione felice e coniglio con occhiali da sole\">\n<h4>Icona di oggi: 512 px e prova a 96 e 48 px</h4><img src=\"img/prima-icona.png\" alt=\"Icona di oggi grande e a 96 e 48 px su chiaro e scuro\">"
+   },
+   "dopo": {
+    "altezza": 1160,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Proposta P2: scheda, foglio, icona, temi e stati",
+    "html": "<h4>Scheda</h4><table><tr><td>Nome</td><td>Hoppy</td></tr><tr><td>Carattere</td><td>svelto, fidato, allegro</td></tr><tr><td>Stile</td><td>cel (bande nette)</td></tr><tr><td>Sagoma</td><td>orecchie dritte e aperte, larghe a foglia, tacca sulla sinistra; ciuffo; coda a pompon</td></tr><tr><td>Accessorio</td><td>pacchetto con coperchio, nastro rosa ed etichetta con freccia, nella zampa destra</td></tr><tr><td>Colori</td><td>corpo <span class=\"sw\" style=\"background:#fff3e6\"></span>#fff3e6 guance <span class=\"sw\" style=\"background:#ff9fb2\"></span>#ff9fb2 iride <span class=\"sw\" style=\"background:#1f8a84\"></span>#1f8a84 contorno <span class=\"sw\" style=\"background:#5b3a3a\"></span>#5b3a3a</td></tr><tr><td>Icona</td><td><span class=\"sw\" style=\"background:#b9eedb\"></span>#b9eedb → <span class=\"sw\" style=\"background:#bfe0fa\"></span>#bfe0fa → <span class=\"sw\" style=\"background:#d5c6fb\"></span>#d5c6fb</td></tr></table>\n<h4>Foglio della mascotte (240 · 96 · 48 px e mini, chiaro e scuro)</h4><img src=\"img/P2-foglio.png\" alt=\"Hoppy in tre espressioni a 240 px, poi a 96 e 48 px e la versione mini, su chiaro e su scuro\">\n<h4>Icona dell'app (R04): 512 px e prova a 96 e 48 px</h4><img src=\"img/P2-icona.png\" alt=\"Icona dell'app grande e a 96 e 48 px su sfondo chiaro e scuro, anche ritagliata tonda\">\n<h4>Lo stesso coniglio nei 5 temi</h4><img src=\"img/P2-temi.png\" alt=\"Hoppy nei temi Purikura, Showa, Manga, Yume e Night, con la mini sotto\">\n<h4>8 stati → stati di Hoppy</h4><img src=\"img/P2-stati.png\" alt=\"Gli otto stati della mascotte con lo stato di Hoppy che rappresentano\">"
+   },
+   "esito": "si"
+  },
+  {
+   "id": "P3",
+   "gruppo": "mascotte",
+   "titolo": "Hoppy sognatore (soft, mezzo ariete, aeroplanino)",
+   "descrizione": "Bianco lavanda con contorno viola, un'orecchia dritta e una che ricade di lato con la punta arricciata (coniglio «mezzo ariete»). In mano un aeroplanino fatto con un foglio, con le righe del testo sull'ala.",
+   "regole": [
+    "R01",
+    "R02",
+    "R04"
+   ],
+   "lavoro": "medio",
+   "dispositivo": "pc",
+   "pro": [
+    "Sagoma nuova e riconoscibile",
+    "L'aeroplanino-foglio dice subito «mando un file»",
+    "Colori vicini a Yume, contrasto dell'icona 5,4:1"
+   ],
+   "contro": [
+    "Nella mini a 48 px l'orecchia che ricade sembra un cappuccio",
+    "Bianco con orecchia bassa: un po' più vicino a Cinnamoroll (corretto con occhi viola e un'orecchia dritta)",
+    "Aeroplanino di carta: simbolo comune (Telegram lo usa in un cerchio blu; qui no)"
+   ],
+   "prima": {
+    "altezza": 540,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Mascotte e icona di oggi",
+    "html": "<h4>Mascotte di oggi (kawaii, happy, pro per Night)</h4><img src=\"img/prima-mascotte.png\" alt=\"Le tre mascotte di oggi: coniglio mochi, versione felice e coniglio con occhiali da sole\">\n<h4>Icona di oggi: 512 px e prova a 96 e 48 px</h4><img src=\"img/prima-icona.png\" alt=\"Icona di oggi grande e a 96 e 48 px su chiaro e scuro\">"
+   },
+   "dopo": {
+    "altezza": 1160,
+    "css": "body{margin:0;padding:10px;font:14px/1.4 system-ui,sans-serif;color:#3a2a30;background:#fff}\nimg{display:block;max-width:100%;height:auto;margin:0 0 4px;border-radius:10px}\nh4{margin:14px 0 4px;font-size:14px}\ntable{border-collapse:collapse;font-size:13px;width:100%;margin-bottom:6px}\ntd{padding:3px 6px;border-bottom:1px solid #eee;vertical-align:top}td:first-child{font-weight:700;white-space:nowrap;width:1%}\n.sw{display:inline-block;width:12px;height:12px;border-radius:3px;border:1px solid #0003;vertical-align:-1px;margin-right:3px}\n@media (prefers-color-scheme: dark){body{background:#1d1a2b;color:#ecebf2}td{border-color:#ffffff22}}",
+    "alt": "Proposta P3: scheda, foglio, icona, temi e stati",
+    "html": "<h4>Scheda</h4><table><tr><td>Nome</td><td>Hoppy</td></tr><tr><td>Carattere</td><td>sognatore, gentile, curioso</td></tr><tr><td>Stile</td><td>soft (sfumature)</td></tr><tr><td>Sagoma</td><td>orecchia sinistra dritta, destra che ricade di lato con la punta arricciata; coda a pompon</td></tr><tr><td>Accessorio</td><td>aeroplanino fatto con un foglio (righe sull'ala) e due linee di volo, nella zampa destra</td></tr><tr><td>Colori</td><td>corpo <span class=\"sw\" style=\"background:#fbf6ff\"></span>#fbf6ff guance <span class=\"sw\" style=\"background:#ff9fc4\"></span>#ff9fc4 iride <span class=\"sw\" style=\"background:#7356d1\"></span>#7356d1 contorno <span class=\"sw\" style=\"background:#4e3f86\"></span>#4e3f86</td></tr><tr><td>Icona</td><td><span class=\"sw\" style=\"background:#ffd2b8\"></span>#ffd2b8 → <span class=\"sw\" style=\"background:#f7b8d6\"></span>#f7b8d6 → <span class=\"sw\" style=\"background:#a9e6d2\"></span>#a9e6d2</td></tr></table>\n<h4>Foglio della mascotte (240 · 96 · 48 px e mini, chiaro e scuro)</h4><img src=\"img/P3-foglio.png\" alt=\"Hoppy in tre espressioni a 240 px, poi a 96 e 48 px e la versione mini, su chiaro e su scuro\">\n<h4>Icona dell'app (R04): 512 px e prova a 96 e 48 px</h4><img src=\"img/P3-icona.png\" alt=\"Icona dell'app grande e a 96 e 48 px su sfondo chiaro e scuro, anche ritagliata tonda\">\n<h4>Lo stesso coniglio nei 5 temi</h4><img src=\"img/P3-temi.png\" alt=\"Hoppy nei temi Purikura, Showa, Manga, Yume e Night, con la mini sotto\">\n<h4>8 stati → stati di Hoppy</h4><img src=\"img/P3-stati.png\" alt=\"Gli otto stati della mascotte con lo stato di Hoppy che rappresentano\">"
+   },
+   "esito": "scarta"
+  }
+ ]
+}
