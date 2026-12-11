@@ -1,6 +1,7 @@
 ---
 name: windows-engineer
 description: Owns the Windows experience - Send To integration, installer, console UX of the hoppy CLI, firewall/startup behaviour, and the future native shell extension.
+model: sonnet
 tools: Read, Edit, Write, Grep, Glob, Bash
 ---
 

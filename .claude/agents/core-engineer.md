@@ -1,6 +1,7 @@
 ---
 name: core-engineer
 description: Implements and tests changes in the Rust crates (hoppy-core, hoppy CLI). Use for discovery/transfer/sanitizing work, performance, and desktop CLI behaviour.
+model: sonnet
 tools: Read, Edit, Write, Grep, Glob, Bash
 ---
 

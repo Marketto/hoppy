@@ -12,23 +12,23 @@ LAN only, protocol v1 (Noise XX end-to-end encryption, ADR 0010) with a flagged 
 
 Match the request to a row, load the skill, follow it. One request may hit several rows.
 
-| If the task is about… | Load skill | Main files | Verify with |
-| --- | --- | --- | --- |
-| Wire format, discovery messages, limits, file-name rules | `.claude/skills/hoppy-protocol-change/SKILL.md` | `docs/protocol.md`, `docs/test-vectors.json` | `python3 tools/dev.py all` |
-| Rust core (discovery, transfer, sanitizing) | `.claude/skills/hoppy-rust-core/SKILL.md` | `crates/hoppy-core/src/` | `python3 tools/dev.py check` |
-| Desktop CLI, Windows "Send to", installer, the desktop send window (all desktops) | `.claude/skills/hoppy-windows/SKILL.md` | `crates/hoppy-cli/src/`, `crates/hoppy-cli/src/sendui/`, `apps/windows/` | `python3 tools/dev.py check` (+ `python3 tools/sendui_audit.py`) |
-| Ubuntu/Linux desktop (tray, notifications, right-click entries, .deb) | `.claude/skills/hoppy-linux/SKILL.md` | `crates/hoppy-cli/src/linux/`, `crates/hoppy-cli/src/gui/`, `apps/linux/` | `python3 tools/dev.py check` (+ `cargo deb -p hoppy`) |
-| Mac desktop (menu-bar app, Finder service, login item, Hoppy.app/.dmg, signing) | `.claude/skills/hoppy-macos/SKILL.md` | `crates/hoppy-cli/src/macos/`, `crates/hoppy-cli/src/gui/`, `apps/macos/` | `python3 tools/dev.py check` + CI job `macOS · tests + universal Hoppy.app` (annotations) |
-| Links, messages, channels, control channel, MCP (all desktops) | `docs/platforms/desktop-links-mcp.md` | `crates/hoppy-cli/src/control/`, `crates/hoppy-cli/src/mcp.rs`, `crates/hoppy-cli/src/claude_setup.rs`, `crates/hoppy-core/src/links.rs` | `python3 tools/dev.py check` + `python3 tools/dev.py interop` |
-| Android app (UI, service, share target, storage) | `.claude/skills/hoppy-android/SKILL.md` | `apps/android/` | `python3 tools/dev.py android-test` (+ CI build) |
-| iPhone/iPad app (SwiftUI, Share extension, Rust FFI, unicast sweep, unsigned .ipa / Sideloadly) | `.claude/skills/hoppy-ios/SKILL.md` | `apps/ios/`, `crates/hoppy-ffi/` | `python3 tools/dev.py check` + CI job `iOS · Rust core + unsigned Hoppy.app + simulator tests` (annotations) |
-| Themes, theme picker, animations, mascots, music, fonts, app icon | `.claude/skills/hoppy-themes/SKILL.md` | `apps/android/app/src/main/java/app/hoppy/ui/theme/`, `tools/gen_mascots.py`, `tools/gen_music.py`, `tools/fonts.py`, `docs/design/themes.md` | `python3 tools/dev.py mascots` / `music` (+ CI build) |
-| Cross-implementation bugs ("works Rust→Rust, not with Android") | `.claude/skills/hoppy-interop-test/SKILL.md` | `tools/hoppy_ref.py`, `tools/interop.sh` | `python3 tools/dev.py interop` |
-| New transport (BLE, Wi-Fi Direct/Aware, relay) or new platform | `.claude/skills/hoppy-new-transport/SKILL.md` | `docs/architecture.md`, `docs/roadmap.md` | depends; write an ADR |
-| Releases, installers, download portal, enabling a platform | `.claude/skills/hoppy-release/SKILL.md` | `.github/workflows/release.yml`, `.github/workflows/pages.yml`, `site/`, `docs/release.md` | `python3 tools/site.py serve` + Release run with *publish* off |
-| Terms of use, privacy policy, third-party licences, acceptance modal texts | `docs/legal/README.md` | `docs/legal/`, `tools/licenses.py`, `tools/legal.py` | `python3 tools/dev.py licenses` / `legal` + `check` (+ `a11y`) |
-| An architectural decision, or docs for agents | `.claude/skills/hoppy-docs-adr/SKILL.md` | `docs/decisions/`, this file | `python3 tools/dev.py docs` |
-| Anything else / unsure | read `docs/architecture.md`, then pick a row | | `python3 tools/dev.py check` |
+| If the task is about… | Load skill | Verify with |
+| --- | --- | --- |
+| Wire format, discovery messages, limits, file-name rules | `.claude/skills/hoppy-protocol-change/SKILL.md` | `python3 tools/dev.py all` |
+| Rust core (discovery, transfer, sanitizing) | `.claude/skills/hoppy-rust-core/SKILL.md` | `python3 tools/dev.py check` |
+| Desktop CLI, Windows "Send to", installer, the desktop send window (all desktops) | `.claude/skills/hoppy-windows/SKILL.md` | `python3 tools/dev.py check` (+ `python3 tools/sendui_audit.py`) |
+| Ubuntu/Linux desktop (tray, notifications, right-click entries, .deb) | `.claude/skills/hoppy-linux/SKILL.md` | `python3 tools/dev.py check` (+ `cargo deb -p hoppy`) |
+| Mac desktop (menu-bar app, Finder service, login item, Hoppy.app/.dmg, signing) | `.claude/skills/hoppy-macos/SKILL.md` | `python3 tools/dev.py check` + CI job `macOS · tests + universal Hoppy.app` (annotations) |
+| Links, messages, channels, control channel, MCP (all desktops) | `docs/platforms/desktop-links-mcp.md` | `python3 tools/dev.py check` + `python3 tools/dev.py interop` |
+| Android app (UI, service, share target, storage) | `.claude/skills/hoppy-android/SKILL.md` | `python3 tools/dev.py android-test` (+ CI build) |
+| iPhone/iPad app (SwiftUI, Share extension, Rust FFI, unicast sweep, unsigned .ipa / Sideloadly) | `.claude/skills/hoppy-ios/SKILL.md` | `python3 tools/dev.py check` + CI job `iOS · Rust core + unsigned Hoppy.app + simulator tests` (annotations) |
+| Themes, theme picker, animations, mascots, music, fonts, app icon | `.claude/skills/hoppy-themes/SKILL.md` | `python3 tools/dev.py mascots` / `music` (+ CI build) |
+| Cross-implementation bugs ("works Rust→Rust, not with Android") | `.claude/skills/hoppy-interop-test/SKILL.md` | `python3 tools/dev.py interop` |
+| New transport (BLE, Wi-Fi Direct/Aware, relay) or new platform | `.claude/skills/hoppy-new-transport/SKILL.md` | depends; write an ADR |
+| Releases, installers, download portal, enabling a platform | `.claude/skills/hoppy-release/SKILL.md` | `python3 tools/site.py serve` + Release run with *publish* off |
+| Terms of use, privacy policy, third-party licences, acceptance modal texts | `docs/legal/README.md` | `python3 tools/dev.py licenses` / `legal` + `check` (+ `a11y`) |
+| An architectural decision, or docs for agents | `.claude/skills/hoppy-docs-adr/SKILL.md` | `python3 tools/dev.py docs` |
+| Anything else / unsure | read `docs/architecture.md`, then pick a row | `python3 tools/dev.py check` |
 
 Specialised subagents live in `.claude/agents/` (`core-engineer`, `android-engineer`,
 `windows-engineer`, `protocol-reviewer`). Use `protocol-reviewer` after any change that
@@ -36,32 +36,8 @@ touches bytes on the wire or files written to disk.
 
 ## 2. Repository map
 
-```
-crates/hoppy-core/     Rust library: protocol.rs, discovery.rs, transfer.rs, sanitize.rs, crypto.rs/session.rs (v1 Noise), trust.rs (TOFU),
-                       guard.rs (receiver limits: aborted handshakes, open connections), links.rs (§8 links + inbox)
-crates/hoppy-cli/      `hoppy` CLI (send / receive / peers / install) + `hoppyw` tray/Send GUI (Windows + Linux + macOS; themed send window in src/sendui/, ADR 0011)
-                       + links/messages control channel (src/control/; `hoppy link|msg`) and the MCP server `hoppy mcp` (src/mcp.rs, src/claude_setup.rs; ADR 0012)
-crates/hoppy-ffi/      C ABI over hoppy-core (staticlib → HoppyFFI.xcframework) for the iOS app
-apps/android/core/     Pure-JVM Kotlin: same protocol for Android (unit + interop tested)
-apps/android/app/      Android UI shell: share target, receive service, themes
-apps/windows/          Windows installer (Inno Setup) and install script
-apps/linux/            Linux app launcher (.desktop) shipped in the .deb
-apps/macos/            Hoppy.app Info.plist, localised strings, build-app.sh (universal app + .dmg)
-apps/ios/              iPhone/iPad: SwiftUI app + Share extension, XcodeGen project.yml, build-xcframework.sh / build-ipa.sh
-site/                  Download portal (GitHub Pages), built by tools/site.py
-tools/dev.py           ONE command runner for everything (see `--help`)
-tools/hoppy_ref.py     Python reference implementation + debugging CLI (stdlib only)
-tools/interop.sh       Rust ↔ Python ↔ Kotlin wire tests
-tools/gen_mascots.py   Mascot source of truth → SVG + Android vectors + animations
-tools/gen_music.py     Theme music source of truth → Android OGG + desktop WAV
-tools/ios_check.py     Static checks of apps/ios on Linux (strings, plists, project, header)
-tools/fonts.py         Bundles subsetted OFL Japanese fonts into the Android app
-tools/licenses.py      Third-party licences (cargo metadata, Gradle catalog, fonts) → docs/legal/third-party-licenses.*
-tools/legal.py         docs/legal/ Markdown → portal pages (site/legal/) + app pages and legal.json
-docs/                  protocol, architecture, roadmap, decisions (ADRs), design, platforms, legal (terms, privacy, licences)
-assets/brand/          Generated mascot SVGs + preview, app icons (linux/, macos/, iOS asset catalogs: tools/gen_icons.py)
-assets/music/          Generated desktop music (WAV) + manifest
-```
+`crates/` Rust (core, CLI + tray GUI + MCP, FFI for iOS) · `apps/` per platform (android core/app, windows, linux, macos, ios) · `tools/dev.py` one runner for everything · `site/` download portal · `docs/` protocol, architecture, ADRs, legal.
+Full map: `docs/repo-map.md`. Find code with `grep -n` and read only the lines you need (large files such as `tools/hoppy_ref.py` by section).
 
 ## 3. Invariants (never break these)
 

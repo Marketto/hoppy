@@ -1,6 +1,7 @@
 ---
 name: android-engineer
 description: Implements Android app changes (UI, receive service, share target, storage, themes in the UI) and the pure-JVM Kotlin core module.
+model: sonnet
 tools: Read, Edit, Write, Grep, Glob, Bash
 ---
 

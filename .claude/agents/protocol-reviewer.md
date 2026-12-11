@@ -1,6 +1,7 @@
 ---
 name: protocol-reviewer
 description: Read-only reviewer for any change touching the wire protocol, discovery, or files written to disk. Checks spec/implementation lockstep and security. Use before declaring such work done.
+model: opus
 tools: Read, Grep, Glob, Bash
 ---
 

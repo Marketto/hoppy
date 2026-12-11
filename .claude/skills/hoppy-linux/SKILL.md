@@ -1,6 +1,6 @@
 ---
 name: hoppy-linux
-description: Use for the Ubuntu/Linux desktop experience - hoppyw on Linux (panel icon via StatusNotifierItem, notifications, zenity/kdialog dialogs, jingle, update check), the home window, the "Send with Hoppy" entries of every file manager (Nautilus extension, Nemo, Dolphin, Thunar, Caja, PCManFM-Qt, elementary contract), desktop-environment support (GNOME, KDE, XFCE, MATE, LXQt, Budgie, Cinnamon, Unity, Pantheon, COSMIC), autostart, and the .deb package.
+description: Use for the Ubuntu/Linux desktop - hoppyw on Linux (panel icon, notifications, dialogs), the "Send with Hoppy" entries of every file manager, desktop-environment support, autostart and the .deb package.
 ---
 
 # Linux desktop
