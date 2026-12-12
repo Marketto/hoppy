@@ -62,3 +62,5 @@ Full reference: `docs/release.md`. Platform targets: `docs/platforms/macos-ios.m
   `python3 tools/dev.py a11y` must report 0 problems (it also gates the Pages deploy).
 - In `site/styles.css`, dark-mode overrides of base rules go in the last block of the file.
 - Pipeline: Actions → Release → Run workflow with *publish* unticked; download the artifacts.
+
+**Cleanup**: at the end of the task delete the temporary files, screenshots and reports you created once they are no longer needed (keep only intended archives).

@@ -29,3 +29,5 @@ hoppy peers --seed 192.168.1.20                        # same from the Rust CLI
 ```
 If unicast works but multicast does not: router/AP isolation or multicast filtering.
 On Android, discovery needs the app's `MulticastLock` (held by `Node`).
+
+**Cleanup**: at the end of the task delete the temporary files, screenshots and reports you created once they are no longer needed (keep only intended archives).

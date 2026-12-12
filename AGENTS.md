@@ -99,6 +99,7 @@ run; CI builds it (job `ios`).
 - Keep the UI minimal: one primary action per screen, mascot on top, no settings screens.
 - Commits: imperative mood, scope prefix (`core:`, `cli:`, `android:`, `protocol:`, `docs:`).
 - Every behaviour change updates the doc it contradicts in the same commit.
+- **Cleanup**: temporary files, reports, screenshots and scratch copies are deleted at the end of the task by whoever created them (agent, skill, tool, test) once no longer needed; only intended archives stay.
 
 ## 6. Status and next steps
 
