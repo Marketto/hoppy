@@ -103,7 +103,7 @@ quit themselves): the app simply stays on it. The accepted `{terms, privacy}` is
 | App | `apps/ios/Hoppy/` | `HoppyApp.swift` (scene phase → start/stop), `AppModel.swift` (state, verification, update notice), `ContentView.swift` (the one screen, offer sheet, pickers, Quick Look, share), `UpdateCheck.swift`. |
 | Share extension | `apps/ios/ShareExtension/` | `ShareViewController.swift`: stages the shared items, own send-only node and identity, device list, verification code, progress, closes itself on delivery. |
 | Legal | `apps/ios/Shared/Legal.swift`, `apps/ios/Shared/LegalViews.swift`, `apps/ios/Hoppy/Legal/` (generated) | Acceptance version logic + texts; cover, checkboxes, links, page viewer (see *Terms and privacy*). |
-| Shared UI bits | `apps/ios/Shared/` | `Theme.swift` (Purikura/Night, checked by `tools/contrast.py`; device rows with 🔒/✓/⚠), `Verification.swift` (code, «Coincide», banners), `Identity.swift` (device id/name, persistent key + trust store, seeds, outbox), strings `en.lproj`/`it.lproj`, `Mascots.xcassets` (generated). |
+| Shared UI bits | `apps/ios/Shared/` | `Theme.swift` (Purikura/Night, checked by `tools/contrast.py`; device rows with 🔒/✓/⚠), `Verification.swift` (code, «Coincide», banners), `Identity.swift` (device id/name, persistent key + trust store, seeds, outbox), `TextNote.swift` + `TextNoteView.swift` (*Invia testo*), strings `en.lproj`/`it.lproj`, `Mascots.xcassets` (generated). |
 | Project | `apps/ios/project.yml` | XcodeGen: targets `Hoppy`, `HoppyShare`, `HoppyTests` (host-less simulator tests). |
 | Build scripts | `apps/ios/build-xcframework.sh`, `apps/ios/build-ipa.sh` | xcframework (checks iOS 15 `minos`, exported symbols); unsigned device build → .ipa (checks the extension is inside). |
 | Icons (generated) | `python3 tools/gen_icons.py --ios` | `apps/ios/Hoppy/Assets.xcassets/AppIcon.appiconset` (opaque 1024 px) and `apps/ios/Shared/Mascots.xcassets`. Never hand-edit. |
@@ -135,6 +135,13 @@ quit themselves): the app simply stays on it. The accepted `{terms, privacy}` is
   outbox (APFS clone: no extra space), streamed by Rust in 256 KiB chunks, removed after.
   Status: «Aspetto che X accetti…», «Invio a X · n%», «Consegnato a X ✓» (+ jingle and haptic),
   «X ha rifiutato.», the callback fallback text (spec §6) and «Non riesco a raggiungere…».
+- **Sending text.** *Invia testo / Send text* (secondary button, or *Testo* after tapping a
+  device) opens a screen with the file name (placeholder `nota-AAAA-MM-GG-HHMM.txt` /
+  `note-…`) and the text (counter, max 1 MiB UTF-8); **Avanti/Next** writes it as a UTF-8
+  file into the outbox (`Shared/TextNote.swift`: trimmed, no `/` `\` `:` or control
+  characters, no leading dots, `.txt` added without an extension; the receiver applies §4)
+  and continues with the normal device picker and send; the file is removed after the send or
+  on cancel. Shared plain text (not a file) opens the same screen in the Share extension.
 - **Share extension.** Photos/Files/any app → Share → **Hoppy**: the extension prepares the
   files, lists nearby devices (its own sweep, ephemeral port), sends, shows the progress and
   closes ~1 s after «Consegnato» (it stays open while a verification code is still shown). It
@@ -237,7 +244,8 @@ Same Wi-Fi: the iPad, a Windows PC with Hoppy, an Android phone (and a Mac/Linux
    «Non riesco a raggiungere…».
 7. **Share extension**: Photos → select 3 → Share → Hoppy (scroll the app row / *More* the
    first time): list appears, tap PC, progress, «Consegnato», sheet closes. From Files with a
-   1 GB file: no crash (memory limit). Cancel closes without sending.
+   1 GB file: no crash (memory limit). Cancel closes without sending. Notes → select text →
+   Share → Hoppy: the *Invia testo* screen with the text; empty name → `nota-….txt` arrives.
 8. **Open in Hoppy**: Files → long-press a PDF → Share → *Hoppy* in the app row or *Open in*
    → the *Invia a* sheet appears with that file.
 9. **Background**: during a receive, press Home: the transfer completes within ~30 s or is

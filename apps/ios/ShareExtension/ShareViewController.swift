@@ -8,8 +8,11 @@
 // Terms / privacy (docs/legal/README.md): the extension cannot read the app's acceptance (no
 // App Group), so it asks once itself with the same bundled Legal/ texts, stored in its own
 // defaults; its node starts only after that.
+// Plain text (Notes, Safari selection…, not a file) opens the "Invia testo" screen prefilled
+// (TextNoteView): «Avanti» writes it as a .txt in the outbox and it is sent like a file.
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 final class ShareViewController: UIViewController {
     private let model = ShareModel()
@@ -45,6 +48,8 @@ final class ShareViewController: UIViewController {
 final class ShareModel: ObservableObject {
     @Published private(set) var files: [URL] = []
     @Published private(set) var loading = true
+    /// Shared plain text waiting for a file name ("Invia testo" screen); nil otherwise.
+    @Published private(set) var textDraft: String?
     @Published private(set) var peers: [HoppyPeer] = []
     @Published private(set) var status: SendStatus = .idle
     @Published private(set) var security: HoppySecurity?
@@ -75,9 +80,66 @@ final class ShareModel: ObservableObject {
     func load(_ providers: [NSItemProvider]) {
         Outbox.clear() // leftovers of an extension killed mid-send
         if !needsLegal { startNode() }
+        if Self.isPlainText(providers) {
+            Self.loadText(providers) { [weak self] text in
+                if let text = text {
+                    self?.textDraft = text
+                    self?.loading = false
+                } else {
+                    self?.stageFiles(providers) // e.g. a text file behind a file URL
+                }
+            }
+        } else {
+            stageFiles(providers)
+        }
+    }
+
+    private func stageFiles(_ providers: [NSItemProvider]) {
         Outbox.stage(providers) { [weak self] urls in
             self?.files = urls
             self?.loading = false
+        }
+    }
+
+    /// «Avanti» on the text screen: the staged .txt is what gets sent.
+    func useText(_ url: URL) {
+        files = [url]
+        textDraft = nil
+    }
+
+    /// Only text, no file behind it: every item is plain text and none is a file or media.
+    static func isPlainText(_ providers: [NSItemProvider]) -> Bool {
+        let media: [UTType] = [.fileURL, .image, .movie, .audio, .pdf]
+        return !providers.isEmpty && providers.allSatisfy { p in
+            p.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) &&
+                !media.contains { p.hasItemConformingToTypeIdentifier($0.identifier) }
+        }
+    }
+
+    /// The shared texts joined by a blank line, on the main queue; nil if one is not a string.
+    private static func loadText(_ providers: [NSItemProvider], completion: @escaping (String?) -> Void) {
+        var parts = [String?](repeating: nil, count: providers.count)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        for (i, p) in providers.enumerated() {
+            group.enter()
+            p.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                var text: String?
+                if let s = item as? String {
+                    text = s
+                } else if let a = item as? NSAttributedString {
+                    text = a.string
+                } else if let d = item as? Data, d.count <= TextNote.maxBytes * 4 {
+                    text = String(data: d, encoding: .utf8)
+                }
+                lock.lock()
+                parts[i] = text
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            completion(parts.contains { $0 == nil } ? nil : parts.compactMap { $0 }.joined(separator: "\n\n"))
         }
     }
 
@@ -214,6 +276,8 @@ struct ShareView: View {
             }
             .navigationViewStyle(.stack)
             .tint(palette.accent)
+        } else if let draft = model.textDraft {
+            TextNoteView(text: draft, palette: palette, onNext: { model.useText($0) }, onCancel: { model.cancel() })
         } else {
             sendScreen(palette)
         }

@@ -94,3 +94,16 @@
 "legal_missing" = "In questa copia di Hoppy mancano i Termini d'uso: reinstallala dalla pagina ufficiale di download.";
 "legal_checked" = "Selezionato";
 "legal_unchecked" = "Non selezionato";
+/* «Invia testo»: il testo diventa un file .txt inviato come gli altri */
+"send_text" = "Invia testo";
+"send_text_hint" = "Scrivi un testo e invialo come file";
+"pick_text" = "Testo";
+"text_name_prefix" = "nota";
+"text_name_label" = "Nome del file";
+"text_name_hint" = "Vuoto: %@. Senza estensione si aggiunge .txt.";
+"text_content_label" = "Testo";
+"text_counter" = "%1$@ di %2$@";
+"text_too_long" = "Troppo lungo: il limite è 1 MB.";
+"text_save_failed" = "Non riesco a preparare il file. Riprova.";
+"next" = "Avanti";
+"text_next_hint" = "Scegli il dispositivo a cui inviare il testo";
