@@ -60,7 +60,19 @@
     <string name="auto_accept">Accept automatically</string>
     <string name="auto_accept_warning">Anyone on your network will be able to send you files without asking. Use only on trusted networks.</string>
     <string name="platform_unknown">Device</string>
-    <string name="shared_text_file">Shared text.txt</string>
+    <!-- "Send text" (ui/TextActivity.kt): home secondary action and screen title. -->
+    <string name="send_text">Send text</string>
+    <string name="text_name_label">File name</string>
+    <string name="text_body_label">Text</string>
+    <string name="text_body_hint">Write or paste the text to send</string>
+    <!-- Default file name when the field is left empty; %1$s = 2026-12-13-0930. -->
+    <string name="text_default_name">note-%1$s.txt</string>
+    <!-- Size counter: %1$s = current size, %2$s = maximum (1.0 MB). -->
+    <string name="text_counter">%1$s of %2$s</string>
+    <string name="text_too_long">Too long: %1$s, the maximum is %2$s</string>
+    <string name="text_empty">Write some text first</string>
+    <string name="text_next">Next</string>
+    <string name="text_write_failed">Could not prepare the text: %1$s</string>
     <string name="channel_receiver">Receiver</string>
     <string name="channel_incoming">Incoming files</string>
     <string name="channel_done">Received files</string>

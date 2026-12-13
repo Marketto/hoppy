@@ -146,12 +146,11 @@ class UriSource private constructor(
             return UriSource(ctx, null, copy, displayName, copy.length())
         }
 
-        /** Shared text (no file) becomes a small .txt. Blocking. */
-        fun fromText(ctx: Context, text: String): UriSource {
-            val f = cacheFile(ctx, SafeText.outgoingFileName(ctx.getString(R.string.shared_text_file)))
-            f.writeText(text)
-            return UriSource(ctx, null, f, f.name, f.length())
-        }
+        /**
+         * A text written by the "Send text" screen ([TextNote.Store]); [cleanup] deletes its
+         * private directory. Blocking.
+         */
+        fun fromNote(ctx: Context, file: File): UriSource = UriSource(ctx, null, file, file.name, file.length())
 
         /** `cache/outgoing/<random>/<name>`, checked to stay inside that directory. */
         private fun cacheFile(ctx: Context, name: String): File {

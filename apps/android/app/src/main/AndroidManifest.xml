@@ -61,6 +61,13 @@
             android:excludeFromRecents="true"
             android:taskAffinity="app.hoppy.verify" />
 
+        <!-- "Send text": typed or shared text → a .txt file → the device picker. Only opened by
+             the home and by SendActivity (plain text shared by another app). -->
+        <activity
+            android:name=".ui.TextActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- "Share → Hoppy" from any app. -->
         <activity
             android:name=".ui.SendActivity"

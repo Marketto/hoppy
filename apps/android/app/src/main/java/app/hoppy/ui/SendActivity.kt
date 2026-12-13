@@ -63,6 +63,9 @@ import kotlin.concurrent.thread
  * the only verification method) shows over the list while waiting for the receiver, with
  * "They match" / "Later". A changed key blocks the send with a dialog
  * offering "Forget device".
+ * Shared plain text (ACTION_SEND with EXTRA_TEXT and no stream) is not sent as is: it opens
+ * the "Send text" screen ([TextActivity]) prefilled, which comes back here with [noteIntent]
+ * (a file of ours, honoured only with the in-process token).
  * Links (docs/protocol.md §8): "Link a device instead" (or [linkIntent], or a long press) turns
  * a tap into "Link to <device>" (direction + AI messages); the session shows the emoji code
  * like a send. Files to a device linked in our direction go on the link: no question there.
@@ -107,6 +110,7 @@ class SendActivity : ThemedActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && redirectSharedText(intent)) return
         b = ActivitySendBinding.inflate(layoutInflater)
         setContentView(b.root)
         if (!Legal.accepted(this)) {
@@ -135,13 +139,14 @@ class SendActivity : ThemedActivity() {
 
         if (linkMode) setLinkMode()
         val uris = incomingUris(this, intent)
-        // Files shared but all refused: send nothing rather than the caption text.
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeUnless { intent.hasExtra(Intent.EXTRA_STREAM) }
+        // Only our own "Send text" screen may point at one of our files.
+        val note = intent.getStringExtra(EXTRA_NOTE)?.takeIf { intent.getStringExtra(EXTRA_TOKEN) == inAppToken }
+        val app = applicationContext
         thread(name = "hoppy-resolve") {
             val resolved = runCatching {
                 when {
+                    note != null -> listOfNotNull(TextActivity.store(app).find(note)?.let { UriSource.fromNote(app, it) })
                     uris.isNotEmpty() -> uris.map { UriSource.resolve(this, it) }
-                    !text.isNullOrBlank() -> listOf(UriSource.fromText(this, text))
                     else -> emptyList()
                 }
             }.getOrElse { emptyList() }
@@ -149,12 +154,30 @@ class SendActivity : ThemedActivity() {
         }
     }
 
+    /**
+     * Plain text shared by another app (no file): open "Send text" prefilled (subject → file
+     * name) instead of sending a fixed-name file. A device shortcut travels along and is
+     * checked again when the text comes back. Files shared with a caption keep sending the
+     * files only (the caption is dropped, as before).
+     */
+    private fun redirectSharedText(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_SEND || intent.hasExtra(Intent.EXTRA_STREAM)) return false
+        if (intent.getBooleanExtra(EXTRA_LINK, false) || intent.hasExtra(EXTRA_NOTE)) return false
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (text.isNullOrBlank()) return false
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+        startActivity(TextActivity.sharedIntent(this, text, subject, intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)))
+        finish()
+        return true
+    }
+
     /** Device chosen before this screen opened: a sharing shortcut or a tapped device. */
     private fun preselect(intent: Intent) {
         val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
         if (shortcutId != null) thread(name = "hoppy-shortcut") { ShareShortcuts.reportUsed(this, shortcutId) }
         val requested = intent.getStringExtra(EXTRA_PEER) ?: ShareTargets.peerIdOf(shortcutId) ?: return
-        val fromHome = intent.getStringExtra(EXTRA_TOKEN) == inAppToken
+        // The token vouches for EXTRA_PEER only: a shortcut id is always checked against recents.
+        val fromHome = intent.hasExtra(EXTRA_PEER) && intent.getStringExtra(EXTRA_TOKEN) == inAppToken
         val peerId = if (fromHome) {
             requested.takeIf(ShareTargets::isValidPeerId)
         } else {
@@ -398,6 +421,8 @@ class SendActivity : ThemedActivity() {
                 SafeText.label(peer.device.name),
             )
             b.mascot.celebrate()
+            // "Send text" waits for this to close itself too (its text is gone with the file).
+            if (kind == Kind.FILES) setResult(Activity.RESULT_OK)
             b.delivered.isVisible = true
             if (Motion.enabled()) ButtonFx.popIn(b.delivered).start()
             delivered = true
@@ -508,6 +533,7 @@ class SendActivity : ThemedActivity() {
         private const val STATE_GATED = "app.hoppy.STATE_GATED"
         private const val STATE_LINK = "app.hoppy.STATE_LINK"
         private const val EXTRA_LINK = "app.hoppy.LINK_MODE"
+        private const val EXTRA_NOTE = "app.hoppy.NOTE_ID"
 
         /**
          * Marks intents built by [intent] in this process: other apps cannot know it, so
@@ -546,6 +572,17 @@ class SendActivity : ThemedActivity() {
             Intent(ctx, SendActivity::class.java).putExtra(EXTRA_LINK, true).apply {
                 if (peerId != null) putExtra(EXTRA_PEER, peerId).putExtra(EXTRA_TOKEN, inAppToken)
             }
+
+        /**
+         * "Send text" → device picker: [noteId] names a file of [TextActivity.store]; carries the
+         * in-process token (this activity is exported). [shortcutId] (a sharing shortcut the
+         * text came through) is only a preselection, checked like any other.
+         */
+        fun noteIntent(ctx: Context, noteId: String, shortcutId: String?): Intent =
+            Intent(ctx, SendActivity::class.java)
+                .putExtra(EXTRA_NOTE, noteId)
+                .putExtra(EXTRA_TOKEN, inAppToken)
+                .apply { if (shortcutId != null) putExtra(Intent.EXTRA_SHORTCUT_ID, shortcutId) }
 
         /** Shared URIs we may read: other apps' `content:` only (no `file:`, none of ours). */
         private fun incomingUris(ctx: Context, intent: Intent): List<Uri> = when (intent.action) {
