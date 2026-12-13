@@ -17,6 +17,8 @@ pub(super) const ID_LINK: u32 = 11;
 pub(super) const ID_LINKS: u32 = 12;
 pub(super) const ID_MESSAGES: u32 = 13;
 pub(super) const ID_AI: u32 = 14;
+/// "Send text…" (`hoppyw send-text`).
+pub(super) const ID_SEND_TEXT: u32 = 15;
 /// Entries of the "Theme" submenu: `ID_THEME_FIRST + index` in `Theme::ALL`.
 pub(super) const ID_THEME_FIRST: u32 = 20;
 /// Entries of the trusted-devices menu: `ID_TRUSTED_FIRST + index`.
@@ -57,10 +59,11 @@ pub(super) struct HomeState {
 pub(super) fn home_to_menu(id: u32) -> Option<u32> {
     use crate::sendui::dialog::{
         HOME_ABOUT, HOME_LINK, HOME_LINKS, HOME_MESSAGES, HOME_OPEN, HOME_QUIT, HOME_SEND,
-        HOME_THEME_FIRST,
+        HOME_SEND_TEXT, HOME_THEME_FIRST,
     };
     Some(match id {
         HOME_SEND => ID_SEND,
+        HOME_SEND_TEXT => ID_SEND_TEXT,
         HOME_LINK => ID_LINK,
         HOME_LINKS => ID_LINKS,
         HOME_MESSAGES => ID_MESSAGES,
@@ -836,6 +839,7 @@ impl TrayMenu {
         items.extend([
             MenuItem::Label(header),
             MenuItem::Action(ID_SEND, s.menu_send),
+            MenuItem::Action(ID_SEND_TEXT, s.menu_send_text),
             MenuItem::Action(ID_LINK, s.menu_link),
         ]);
         if let Some(text) = &self.links {
@@ -1066,6 +1070,7 @@ pub(super) fn tray_mode(s: &'static Strings, opened_by_user: bool) -> Result<()>
                     thread::spawn(move || host::show_error("Hoppy", s.too_many_files));
                 }
             },
+            ID_SEND_TEXT => spawn_text_sender(&ctx),
             ID_OPEN => open_dir(&dir),
             ID_FIREWALL => match lock(&fw).verdict {
                 Some(Verdict::PublicNetwork) => open_url(NETWORK_SETTINGS),
@@ -1255,10 +1260,21 @@ pub(super) fn pick_trusted(
 /// Runs `hoppyw send FILE…` as a separate process (one tray icon per transfer), from a
 /// worker: process creation can stall while antivirus software scans the exe.
 pub(super) fn spawn_sender(ctx: &Ctx, files: Vec<PathBuf>) {
+    let mut args = vec![OsString::from("send")];
+    args.extend(files.into_iter().map(OsString::from));
+    spawn_hoppyw(ctx, args);
+}
+
+/// "Send text…": `hoppyw send-text` (its own window and process, like a send).
+pub(super) fn spawn_text_sender(ctx: &Ctx) {
+    spawn_hoppyw(ctx, vec![OsString::from("send-text")]);
+}
+
+/// Runs this program with `args` on a worker and waits for it there.
+fn spawn_hoppyw(ctx: &Ctx, args: Vec<OsString>) {
     let ctx = ctx.clone();
     thread::spawn(move || {
-        let child = std::env::current_exe()
-            .and_then(|exe| Command::new(exe).arg("send").args(&files).spawn());
+        let child = std::env::current_exe().and_then(|exe| Command::new(exe).args(&args).spawn());
         match child {
             Ok(mut child) => {
                 let _ = child.wait();
@@ -1274,8 +1290,9 @@ mod tests {
 
     #[test]
     fn home_buttons_are_menu_entries() {
-        use crate::sendui::dialog::{HOME_QUIT, HOME_SEND, HOME_THEME_FIRST};
+        use crate::sendui::dialog::{HOME_QUIT, HOME_SEND, HOME_SEND_TEXT, HOME_THEME_FIRST};
         assert_eq!(home_to_menu(HOME_SEND), Some(ID_SEND));
+        assert_eq!(home_to_menu(HOME_SEND_TEXT), Some(ID_SEND_TEXT));
         assert_eq!(home_to_menu(HOME_QUIT), Some(ID_QUIT));
         let last = HOME_THEME_FIRST + Theme::ALL.len() as u32 - 1;
         assert_eq!(
@@ -1395,6 +1412,7 @@ mod tests {
         assert_eq!(theme_of_id(ID_TRUSTED_FIRST), None);
         for id in [
             ID_SEND,
+            ID_SEND_TEXT,
             ID_OPEN,
             ID_QUIT,
             ID_MUSIC,
@@ -1440,12 +1458,15 @@ mod tests {
         let plain = ids(&menu);
         assert!(plain.contains(&ID_LINK) && plain.contains(&ID_AI));
         assert!(!plain.contains(&ID_LINKS) && !plain.contains(&ID_MESSAGES));
-        // Right after "Send files…".
-        assert_eq!(&plain[..2], [ID_SEND, ID_LINK]);
+        // Right after "Send files…" and "Send text…".
+        assert_eq!(&plain[..3], [ID_SEND, ID_SEND_TEXT, ID_LINK]);
         (menu.links, menu.messages) = TrayMenu::link_texts(&IT, 2, 3, 0);
         assert_eq!(menu.links.as_deref(), Some("Collegamenti attivi (2)…"));
         assert_eq!(menu.messages.as_deref(), Some("Messaggi (3)…"));
-        assert_eq!(&ids(&menu)[..4], [ID_SEND, ID_LINK, ID_LINKS, ID_MESSAGES]);
+        assert_eq!(
+            &ids(&menu)[..5],
+            [ID_SEND, ID_SEND_TEXT, ID_LINK, ID_LINKS, ID_MESSAGES]
+        );
         let (_, unread) = TrayMenu::link_texts(&EN, 0, 3, 2);
         assert_eq!(unread.as_deref(), Some("New messages (2)…"));
 

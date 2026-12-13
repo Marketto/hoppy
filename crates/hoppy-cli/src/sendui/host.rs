@@ -603,6 +603,7 @@ pub fn child_main(s: &'static Strings) -> i32 {
                 }
             }
             Input::Wake => flow.arm(),
+            Input::Text(_) => {}
             Input::Action(action) => {
                 for step in flow.action(action, s) {
                     match step {

@@ -77,6 +77,9 @@ in Applications.
 - **Send**: Finder → select files → right-click → **Services → Invia con Hoppy** (Finder
   menu → Services works too), or drop files on the Hoppy icon (Applications, Launchpad
   shortcut, Finder sidebar), or *Open With → Hoppy*, or the menu-bar icon → *Invia file…*.
+  *Invia testo…* opens the send window on its text page (name + text, ⌘+Return = *Avanti*),
+  then sends the text as one file ([windows.md "Send text"](windows.md#send-text)); the
+  temporary copy is in a private folder of `$TMPDIR`, deleted afterwards.
   The tray starts `hoppyw send FILE…` (a second status item shows "Cerco dispositivi…",
   then the progress as its title); the devices appear in a small **picker window** near
   the mouse pointer (title "Invia «file» +N (size) a:", one button per device with its
@@ -169,7 +172,7 @@ Check `~/Library/Logs/Hoppy/hoppy.log` after each block.
    on an Italian system.
 3. **Menu bar**: bunny icon tinted correctly in light and dark menu bars and on a
    non-Retina display (2015 MacBook Air); left and right click open the menu at once under
-   the icon; entries: header, Invia file…, Apri cartella ricevuti, ♪ Suono a fine invio, Tema ▸,
+   the icon; entries: header, Invia file…, Invia testo…, Apri cartella ricevuti, ♪ Suono a fine invio, Tema ▸,
    Apri all'accesso, Dispositivi fidati…, Informazioni… (themed window: version, author, GitHub link; Controlla aggiornamenti /
    Pagina GitHub / Note legali… / Diagnostica / Chiudi; the dialog windows show no Dock
    icon and float over other apps without taking the keyboard when they arrive by themselves), Esci; no Dock icon,

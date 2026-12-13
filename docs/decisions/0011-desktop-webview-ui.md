@@ -59,7 +59,11 @@ uses the page too, see the amendment at the end; tray menus stay native.)*
 - IPC: messages are taken only from our own page URL, at most 256 bytes, parsed by
   `sendui::parse_action` into a closed enum (exact field set, `pick` index bound-checked
   against the shown list, actions that do not fit the current screen ignored); invalid ones
-  are logged by size only. The page never receives a path or an address: only cleaned
+  are logged by size only. One exception (amendment, "Send text"): the text page's *Next*
+  sends `{"t":"compose","name":..,"text":..}` (exactly these fields, at most ~6 MiB so 1 MiB
+  of text fits even when JSON escapes it), parsed by `sendui::parse_text` and taken only on
+  that page; `textfile::TextFile` checks it again (≤ 1 MiB, §4-sanitized name). Neither the
+  text nor the name is logged. The page never receives a path or an address: only cleaned
   display names (`display_*`), the first file's cleaned name, sizes and our strings.
 - Legal screen (terms + privacy acceptance, docs/legal/README.md): the same window shows it
   before the search, and alone as `hoppyw legal` (the tray's child process). The embedded

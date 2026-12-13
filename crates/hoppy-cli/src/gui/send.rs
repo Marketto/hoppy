@@ -1,4 +1,5 @@
-//! "Send to → Hoppy": `hoppyw send` (themed send window, native fallback).
+//! "Send to → Hoppy": `hoppyw send` (themed send window, native fallback), and "Send
+//! text…": `hoppyw send-text` (the same window, its text page first; `crate::textfile`).
 
 use super::*;
 
@@ -148,7 +149,7 @@ pub(super) fn send_mode(s: &'static Strings, files: Vec<PathBuf>) -> Result<()> 
     // macOS: the file picker (no files given) already started AppKit, and tao must be
     // first; the native panel then.
     let window = if ui::send_window_possible() {
-        send_window(s, &files, total, &identity, &local, theme, need)
+        send_window(s, &files, total, &identity, &local, theme, need, None)
     } else {
         Err(sendui::window::Unavailable("AppKit already started".into()))
     };
@@ -169,10 +170,98 @@ pub(super) fn send_mode(s: &'static Strings, files: Vec<PathBuf>) -> Result<()> 
     }
 }
 
+/// `hoppyw send-text` ("Send text…" in the tray menu and the home window): the send window
+/// opens on its text page (file name + text); "Next" writes the text to a private temporary
+/// file (`textfile::TextFile`, deleted when this returns, whatever happened) and the usual
+/// flow sends it. Without the window: a native prompt where there is one (Linux), else a
+/// clear message.
+pub(super) fn send_text_mode(s: &'static Strings) -> Result<()> {
+    let identity = config::load_or_create()?;
+    let local = config::local(&identity)?;
+    let need = legal::needed(identity.legal.as_ref(), legal::bundled());
+    let default = textfile::default_name(s.italian, &textfile::stamp_now());
+    diag::log(format!(
+        "send text: start{}",
+        if need.is_some() { ", terms first" } else { "" }
+    ));
+    let theme = window_theme(&identity);
+    let window = if ui::send_window_possible() {
+        send_window(s, &[], 0, &identity, &local, theme, need, Some(&default))
+    } else {
+        Err(sendui::window::Unavailable("AppKit already started".into()))
+    };
+    let e = match window {
+        Ok(result) => return result,
+        Err(e) => e,
+    };
+    diag::log(format!(
+        "send text: window unavailable ({e}); native prompt"
+    ));
+    if let Some(need) = need
+        && !legal_native(s, need)
+    {
+        diag::log("legal: not accepted, nothing sent");
+        return Ok(());
+    }
+    let prompt = ui::prompt_text(
+        s.text_native_title,
+        s.text_native_text,
+        s.text_native_name,
+        &default,
+    );
+    let (name, text) = match prompt {
+        TextPrompt::Entered { name, text } => (name, text),
+        TextPrompt::Cancelled => return Ok(()),
+        TextPrompt::Unavailable => bail!("{}", s.text_no_window),
+    };
+    let file = TextFile::create(&name, &text, &default).map_err(|e| {
+        diag::log(format!("send text: refused ({})", text_error_kind(&e)));
+        anyhow::anyhow!("{}", text_error(s, &e))
+    })?;
+    let discovery = Arc::new(start_discovery(&local.device, 0, &[])?);
+    discovery.set_protected(local.known_peers());
+    let sent = send_native(
+        s,
+        vec![file.path().to_path_buf()],
+        file.len(),
+        &identity,
+        &local,
+        &discovery,
+    );
+    drop(file);
+    sent
+}
+
+/// What the user is told when a typed text cannot be sent.
+pub(super) fn text_error(s: &Strings, e: &TextError) -> String {
+    match e {
+        TextError::Empty => s.text_empty.to_owned(),
+        TextError::TooLarge(n) => fill(s.text_too_big, &[("size", &human(*n as u64))]),
+        TextError::BadName => s.text_bad_name.to_owned(),
+        TextError::Io(e) => fill(
+            s.text_failed,
+            &[("error", &display_text(&e.to_string(), SHOW_TEXT_MAX))],
+        ),
+    }
+}
+
+/// The log's word for a refused text (never the name or the text).
+fn text_error_kind(e: &TextError) -> String {
+    match e {
+        TextError::Empty => "empty".into(),
+        TextError::TooLarge(n) => format!("{n} bytes"),
+        TextError::BadName => "file name".into(),
+        TextError::Io(e) => format!("I/O {:?}", e.kind()),
+    }
+}
+
 /// The themed send window (`sendui`, ADR 0011): the legal screen when `need`, then
 /// searching, device cards, progress, the verification panel and the results in one window.
 /// `Err` only when the window could not start (nothing was shown yet): the caller then uses
 /// the native picker. Discovery starts with the first search (after the legal screen).
+/// `compose` (`hoppyw send-text`, `files` empty): the text page first, with this default
+/// file name; its "Next" makes the file that is sent, kept until this returns.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send_window(
     s: &'static Strings,
     files: &[PathBuf],
@@ -181,21 +270,31 @@ pub(super) fn send_window(
     local: &Local,
     theme: Theme,
     need: Option<Need>,
+    compose: Option<&str>,
 ) -> Result<Result<()>, sendui::window::Unavailable> {
     use sendui::window::{self, Input};
-    use sendui::{Effect, Flow, Outcome};
+    use sendui::{Effect, Flow, Outcome, Screen};
 
     let first = files
         .first()
         .and_then(|f| f.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let header = sendui::header(s, &first, files.len(), &human(total));
+    let mut header = match compose {
+        Some(_) => String::new(),
+        None => sendui::header(s, &first, files.len(), &human(total)),
+    };
+    let mut files = files.to_vec();
+    // "Send text": the file made at "Next"; its folder goes when this returns.
+    let mut text_file: Option<TextFile> = None;
     let state = Arc::new(Mutex::new(SendState::default()));
     let mut flow = match need {
         Some(need) => Flow::with_legal(need, sendui::AfterLegal::Search),
         None => Flow::new(),
     };
+    if let Some(default) = compose {
+        flow = flow.with_compose(default.to_owned());
+    }
     let mut discovery: Option<Arc<Discovery>> = None;
     let mut failed: Option<anyhow::Error> = None;
     // The devices of the last search (the page only knows their index).
@@ -212,10 +311,27 @@ pub(super) fn send_window(
     let shown = window::run(title, theme, &init, |ctl, input| {
         let mut effects = Vec::new();
         match input {
-            Input::Started if !flow.legal_pending() => effects.push(Effect::Search),
+            Input::Started if flow.screen() == Screen::Searching => effects.push(Effect::Search),
             Input::Started => {}
             Input::Ready => diag::log("send: window ready"),
             Input::Action(action) => effects = flow.action(action),
+            Input::Text(t) if flow.screen() == Screen::Compose && text_file.is_none() => {
+                let default = compose.unwrap_or_default();
+                match TextFile::create(&t.name, &t.text, default) {
+                    Ok(file) => {
+                        diag::log(format!("send text: {}", human(file.len())));
+                        header = sendui::header(s, file.name(), 1, &human(file.len()));
+                        files = vec![file.path().to_path_buf()];
+                        text_file = Some(file);
+                        effects = flow.composed();
+                    }
+                    Err(e) => {
+                        diag::log(format!("send text: refused ({})", text_error_kind(&e)));
+                        flow.compose_error(text_error(s, &e));
+                    }
+                }
+            }
+            Input::Text(_) => {}
             Input::Wake => {
                 let mut st = lock(&state);
                 if let Some(list) = st.peers.take() {
@@ -293,7 +409,7 @@ pub(super) fn send_window(
                     chosen = Some(peer.clone());
                     session_peer = None;
                     *lock(&state) = SendState::default();
-                    spawn_send(discovery, local, peer, files.to_vec(), &state, ctl.waker());
+                    spawn_send(discovery, local, peer, files.clone(), &state, ctl.waker());
                 }
                 Effect::MarkVerified => {
                     if let Some(peer) = session_peer.clone() {

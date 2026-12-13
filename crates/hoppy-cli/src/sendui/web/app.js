@@ -316,6 +316,92 @@
     return wrap;
   }
 
+  // "Send text" (Screen::Compose): a labelled file name field and text area. What is typed
+  // lives in `draft`, so a re-render (Rust's answer to "Next") never loses it; "Next" sends
+  // {t:'compose',name,text} (checked again in Rust: sendui::parse_text, textfile.rs). Enter in
+  // the text area is a new line; Ctrl/Cmd+Enter (or Enter in the name field) = Next.
+  const draft = { name: '', text: '' };
+  let compose = null; // { view, area, count, error, local } while the page is shown
+  const encoder = new TextEncoder();
+  const humanSize = (n) => (n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB');
+  const fillIn = (t, args) => t.replace(/\{([a-z]+)\}/g, (m, k) => (k in args ? String(args[k]) : m));
+  const charCount = (t) => { let n = 0; for (const _ of t) n++; return n; };
+
+  function composeCheck() {
+    if (!compose) return 0;
+    const c = compose.view;
+    const bytes = encoder.encode(draft.text).length;
+    compose.count.textContent = fillIn(c.counter, { chars: charCount(draft.text), size: humanSize(bytes) });
+    const over = bytes > c.max_bytes;
+    compose.count.classList.toggle('over', over);
+    const msg = over ? fillIn(c.too_big, { size: humanSize(bytes) }) : compose.local || c.error;
+    if (compose.error.textContent !== msg) compose.error.textContent = msg;
+    const next = document.querySelector('[data-key="btn:next"]');
+    if (next) next.disabled = over;
+    return bytes;
+  }
+
+  function composeSubmit() {
+    if (!compose) return;
+    const c = compose.view;
+    const bytes = composeCheck();
+    if (!draft.text) {
+      compose.local = c.empty;
+      composeCheck();
+      compose.area.focus();
+      return;
+    }
+    if (bytes > c.max_bytes) return;
+    const next = document.querySelector('[data-key="btn:next"]');
+    if (next) next.disabled = true;
+    send({ t: 'compose', name: draft.name, text: draft.text });
+  }
+
+  function composeBlock(c) {
+    const wrap = el('div', 'compose');
+    // The problem (empty, too long, a bad name) above the fields: always in view.
+    const error = el('p', 'compose-error');
+    error.id = 'compose-error';
+    error.setAttribute('role', 'alert');
+    wrap.append(error);
+    const field = (id, label, input) => {
+      const l = el('label', 'field-label', label);
+      l.htmlFor = id;
+      input.id = id;
+      wrap.append(l, input);
+    };
+    const name = el('input', 'field');
+    name.type = 'text';
+    name.value = draft.name;
+    name.placeholder = c.name_placeholder;
+    name.maxLength = 255;
+    name.autocomplete = 'off';
+    name.spellcheck = false;
+    name.dataset.key = 'compose:name';
+    name.addEventListener('input', () => { draft.name = name.value; c.error = ''; compose.local = ''; composeCheck(); });
+    name.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); composeSubmit(); }
+    });
+    const area = el('textarea', 'field area');
+    area.value = draft.text;
+    area.rows = 7;
+    area.dataset.key = 'compose:text';
+    area.setAttribute('aria-describedby', 'compose-count compose-keys compose-error');
+    area.addEventListener('input', () => { draft.text = area.value; compose.local = ''; composeCheck(); });
+    area.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); composeSubmit(); }
+    });
+    field('compose-name', c.name_label, name);
+    field('compose-text', c.text_label, area);
+    const count = el('p', 'counter');
+    count.id = 'compose-count';
+    const keys = el('p', 'keys', c.keys);
+    keys.id = 'compose-keys';
+    wrap.append(count, keys);
+    compose = { view: c, area, count, error, local: '' };
+    return wrap;
+  }
+
   function render(v) {
     if (!v || typeof v !== 'object') return;
     const focusedKey = keyOf(document.activeElement);
@@ -336,6 +422,8 @@
     const parts = [];
     if (v.facts && v.facts.length) parts.push(facts(v));
     if (v.text) parts.push(el('p', 'text', v.text));
+    compose = null;
+    if (v.compose) parts.push(composeBlock(v.compose));
     if (v.tips.length) {
       const tips = el('ol', 'tips');
       v.tips.forEach((t) => tips.append(el('li', null, t)));
@@ -364,10 +452,12 @@
       const msg = { t: b.action };
       if (typeof b.i === 'number') msg.i = b.i;
       x.dataset.key = 'btn:' + b.action + (typeof b.i === 'number' ? ':' + b.i : '');
-      x.addEventListener('click', () => send(msg));
+      // "Next" of "Send text" carries what was typed.
+      x.addEventListener('click', () => (b.action === 'next' ? composeSubmit() : send(msg)));
       return x;
     });
     footer.replaceChildren(...buttons);
+    composeCheck();
     // Long text (key changed, firewall hint) scrolls: then keyboard users can focus and
     // scroll it too (WCAG 2.1.1). Measured once the footer has its final height.
     if (body.scrollHeight > body.clientHeight + 1) {
@@ -418,6 +508,8 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
+      // A typed text is not thrown away by a stray Esc: Cancel is one Tab away.
+      if (compose && draft.text) return;
       send({ t: 'escape' });
     }
   });

@@ -455,6 +455,73 @@ pub fn choose_from(title: &str, text: &str, rows: &[(u32, &str)]) -> Option<Opti
     Some(result.and_then(|(code, out)| (code == 0).then(|| parse_choice(&out, rows)).flatten()))
 }
 
+/// An editable multi-line text box, empty at first ("Send text" without the send window).
+/// Prints the text.
+pub fn text_args(tool: Tool, title: &str, label: &str) -> Vec<String> {
+    match tool {
+        Tool::Zenity | Tool::Qarma | Tool::Yad => vec![
+            "--text-info".into(),
+            "--editable".into(),
+            format!("--title={title} — {label}"),
+            "--width=520".into(),
+            "--height=420".into(),
+        ],
+        Tool::Kdialog => vec![
+            format!("--title={}", kde_text(title)),
+            "--textinputbox".into(),
+            positional(&kde_text(label)),
+            String::new(),
+            "520".into(),
+            "420".into(),
+        ],
+    }
+}
+
+/// A one-line entry with `default` filled in. Prints the value.
+pub fn entry_args(tool: Tool, title: &str, label: &str, default: &str) -> Vec<String> {
+    match tool {
+        Tool::Zenity | Tool::Qarma | Tool::Yad => vec![
+            "--entry".into(),
+            format!("--title={title}"),
+            format!("--text={label}"),
+            format!("--entry-text={default}"),
+            "--width=420".into(),
+        ],
+        Tool::Kdialog => vec![
+            format!("--title={}", kde_text(title)),
+            "--inputbox".into(),
+            positional(&kde_text(label)),
+            positional(default),
+        ],
+    }
+}
+
+/// What the dialog printed: the text as typed (one final newline, added by the tools, taken
+/// off).
+pub fn parse_text(stdout: &str) -> String {
+    stdout.strip_suffix('\n').unwrap_or(stdout).to_owned()
+}
+
+/// "Send text" without the send window: the text, then the file name (blank = `default`).
+/// `None` without a dialog program; `Some(None)` = cancelled.
+pub fn prompt_text(
+    title: &str,
+    text_label: &str,
+    name_label: &str,
+    default: &str,
+) -> Option<Option<(String, String)>> {
+    let tool = tool()?;
+    let text = match run(tool, &text_args(tool, title, text_label), None) {
+        Some((0, out)) => parse_text(&out),
+        _ => return Some(None),
+    };
+    let name = match run(tool, &entry_args(tool, title, name_label, default), None) {
+        Some((0, out)) => out.trim().to_owned(),
+        _ => return Some(None),
+    };
+    Some(Some((name, text)))
+}
+
 /// Multi-select file picker: `Some(files)` (empty = cancelled), `None` without a dialog
 /// program.
 pub fn pick_files(title: &str) -> Option<Vec<PathBuf>> {
@@ -495,6 +562,22 @@ mod tests {
         assert_eq!(question_choice(|p| p == "qarma" || p == "yad"), None);
         assert_eq!(question_choice(both), Some(Tool::Zenity));
         assert_eq!(question_choice(|p| p != "zenity"), Some(Tool::Kdialog));
+    }
+
+    #[test]
+    fn text_prompt_arguments() {
+        let z = text_args(Tool::Zenity, "Hoppy", "Text");
+        assert_eq!(z[..2], ["--text-info", "--editable"]);
+        assert_eq!(text_args(Tool::Qarma, "Hoppy", "Text"), z);
+        let k = text_args(Tool::Kdialog, "Hoppy", "-x <b>");
+        assert_eq!(k[1], "--textinputbox");
+        assert_eq!(k[2], " -x ‹b›", "never an option, never rich text");
+        let e = entry_args(Tool::Kdialog, "Hoppy", "Name", "-rf");
+        assert_eq!(e[1..], ["--inputbox", "Name", " -rf"]);
+        let e = entry_args(Tool::Zenity, "Hoppy", "Name", "nota.txt");
+        assert!(e.contains(&"--entry-text=nota.txt".to_owned()));
+        assert_eq!(parse_text("a\r\nb\n\n"), "a\r\nb\n");
+        assert_eq!(parse_text("a"), "a");
     }
 
     #[test]

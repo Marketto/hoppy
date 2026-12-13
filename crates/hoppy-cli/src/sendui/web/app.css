@@ -454,6 +454,41 @@ html, body {
 .remember .check-label { color: var(--text); font-weight: 900; }
 [data-theme="showa"] .remember .check-label, [data-theme="yume"] .remember .check-label, [data-theme="purikura"] .remember .check-label { font-weight: var(--body-weight); }
 
+/* ------------------------------------------------------------------ "Send text" page */
+
+/* The smaller mascot: two fields, a counter and the key hint need the room. */
+[data-screen="compose"] .stage { height: 96px; }
+[data-screen="compose"] .mascot { width: 84px; height: 84px; }
+[data-screen="compose"] .text { font-size: 14px; margin-bottom: 6px; }
+.compose { display: flex; flex-direction: column; gap: 4px; }
+.field-label { margin-top: 4px; color: var(--text); font-size: 14px; font-weight: 900; }
+[data-theme="showa"] .field-label, [data-theme="yume"] .field-label, [data-theme="purikura"] .field-label { font-weight: var(--body-weight); }
+.field {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  border: 2px solid var(--muted);
+  border-radius: var(--card-radius);
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.field::placeholder { color: var(--muted); opacity: 1; }
+.field.area {
+  min-height: 132px;
+  resize: none;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.counter, .keys { margin: 0; color: var(--muted); font-size: 13px; }
+.counter.over { color: var(--text); font-weight: 900; }
+.compose-error { margin: 0 0 2px; color: var(--text); font-size: 14px; font-weight: 900; }
+.compose-error:empty { display: none; }
+
 /* ------------------------------------------------------------------ dialogs (dialog.rs) */
 
 /* Content-heavy dialogs: the smaller mascot of the legal screen. */
@@ -652,7 +687,8 @@ html, body {
 .btn:disabled { opacity: 0.6; cursor: default; }
 
 /* Focus: always visible, 3 px, offset (WCAG 2.4.7 / 2.4.11). */
-button:focus, .body:focus, .msg-text:focus { outline: none; }
+button:focus, .body:focus, .msg-text:focus, .field:focus { outline: none; }
+.field:focus { outline: 3px solid var(--focus); outline-offset: 1px; }
 button:focus-visible, .device:focus-visible, .body:focus-visible,
 .check input:focus-visible, .legal-links a:focus-visible,
 .option input:focus-visible, .msg-text:focus-visible {
@@ -1002,6 +1038,6 @@ button:focus-visible, .device:focus-visible, .body:focus-visible,
 /* Windows high-contrast themes: system colours, plain backgrounds. */
 @media (forced-colors: active) {
   .bg, .burst, .ring, .radar, .sparkles, .decor { display: none !important; }
-  .panel, .device, .btn, .code, .tips li, .note, .fact, .items, .option, .msg-text, .row { border: 1px solid CanvasText; }
+  .panel, .device, .btn, .code, .tips li, .note, .fact, .items, .option, .msg-text, .row, .field { border: 1px solid CanvasText; }
   .fill { background: Highlight; forced-color-adjust: none; }
 }

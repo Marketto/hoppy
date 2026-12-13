@@ -195,6 +195,43 @@ impl ControlState {
         }
         Ok(real)
     }
+
+    /// ADR 0012 for `send_text` asked by an AI: the text is the AI's own content (nothing is
+    /// read from disk), so there is no project-folder check; on a link whose AI mode is not
+    /// `auto` the local user confirms it like files ([`ControlUi::confirm_ai_files`] with one
+    /// row "name (N bytes, text)"), unless they said "don't ask again until Hoppy closes" for
+    /// this device's key (the same allowance as files). Without a link the other user is
+    /// asked anyway.
+    pub(super) fn confirm_ai_text(
+        &self,
+        peer: &Peer,
+        link: Option<&Link>,
+        name: &str,
+        bytes: u64,
+    ) -> Result<()> {
+        let Some(l) = link.filter(|l| l.ai != LinkAi::Auto) else {
+            return Ok(());
+        };
+        let (id, fp) = (l.peer_id.clone(), l.peer_fingerprint());
+        let known = !fp.is_empty() && self.trust_of(&id).1 == fp;
+        if known && self.allowed.allows(&Allow::Files, &id, &fp) {
+            return Ok(());
+        }
+        let row = [PathBuf::from(format!("{name} ({bytes} bytes, text)"))];
+        let ask = AiFiles {
+            paths: &row,
+            outside: &[],
+            project: None,
+            link_ai: Some(l.ai),
+            can_remember: known,
+        };
+        match self.ui.confirm_ai_files(peer, &ask) {
+            Consent::No => bail!("not sent: the user of this computer said no (or did not answer)"),
+            Consent::YesUntilExit if known => self.allowed.allow(Allow::Files, &id, &fp),
+            Consent::Yes | Consent::YesUntilExit => {}
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +376,69 @@ mod tests {
         let r = st.handle(&req);
         assert!(r["error"].as_str().unwrap().contains("said no"), "{r}");
         assert_eq!(*ui.asked.lock().unwrap(), ["files:peer-id:ask:1::false"]);
+    }
+
+    /// `send_text` from an AI: its own content, so no project folder is needed, but an `ask`
+    /// link still asks here first (one row); an `auto` link does not; bad texts and names are
+    /// refused before anything is asked or written.
+    #[test]
+    fn ai_text_follows_the_link_rules_without_a_project() {
+        let ui = Arc::new(FakeUi::default());
+        let st = state_with(ui.clone());
+        let _n = neighbour(&st, "peer-id", "Peer");
+        wait_peers(&st, 1);
+        let mut link = Link::new(
+            "00112233445566778899aabbccddeeff",
+            "peer-id",
+            "Peer",
+            [1; 32],
+            LinkDir::Both,
+            LinkAi::Ask,
+            true,
+        );
+        st.links().table.insert(link.clone()).unwrap();
+        let ask = |text: &str, name: Value| {
+            st.handle(
+                &json!({"cmd": "send_text", "to": "Peer", "text": text, "name": name,
+                              "requested_by": "ai"}),
+            )
+        };
+        let r = ask("ciao", json!("nota"));
+        assert!(r["error"].as_str().unwrap().contains("said no"), "{r}");
+        assert_eq!(*ui.asked.lock().unwrap(), ["files:peer-id:ask:1::false"]);
+        // Refused before any question.
+        for (text, name, why) in [
+            ("", json!("a"), "empty"),
+            ("x", json!(".."), "file name"),
+            ("x", json!(7), "string"),
+        ] {
+            let r = ask(text, name);
+            assert!(r["error"].as_str().unwrap().contains(why), "{r}");
+        }
+        let big = "x".repeat(crate::textfile::MAX_TEXT_BYTES + 1);
+        let r = ask(&big, Value::Null);
+        assert!(r["error"].as_str().unwrap().contains("1 MiB"), "{r}");
+        assert_eq!(ui.asked.lock().unwrap().len(), 1);
+        // `auto`, or no link (the other user is asked): no question here.
+        let peer = Peer {
+            device: device("peer-id", "Peer"),
+            ..Peer::at("127.0.0.1:1".parse().unwrap())
+        };
+        link.ai = LinkAi::Auto;
+        assert!(st.confirm_ai_text(&peer, Some(&link), "n.txt", 4).is_ok());
+        assert!(st.confirm_ai_text(&peer, None, "n.txt", 4).is_ok());
+        assert_eq!(ui.asked.lock().unwrap().len(), 1, "not asked");
+        // "Yes" on an ask link sends.
+        link.ai = LinkAi::Ask;
+        *ui.answer.lock().unwrap() = Consent::Yes;
+        assert!(st.confirm_ai_text(&peer, Some(&link), "n.txt", 4).is_ok());
+        assert_eq!(ui.asked.lock().unwrap().len(), 2);
+        // No link and a new device: refused for an AI, as for files.
+        let _m = neighbour(&st, "new-id", "Newbie");
+        wait_peers(&st, 2);
+        let r = st.handle(&json!({"cmd": "send_text", "to": "new-id", "text": "x",
+                                  "requested_by": "ai"}));
+        assert!(r["error"].as_str().unwrap().contains("new device"), "{r}");
     }
 
     /// ADR 0012 (owner decision 2026-11-30): an AI sends silently only files whose canonical

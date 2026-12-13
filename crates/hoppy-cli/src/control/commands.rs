@@ -107,6 +107,7 @@ impl ControlState {
             "link_open" => self.link_open(req),
             "link_close" => self.link_close(req),
             "send_files" => self.send_files(req),
+            "send_text" => self.send_text(req),
             "send_message" => self.send_message(req),
             "inbox" => self.inbox(req),
             "received" => self.received(req),
@@ -455,10 +456,65 @@ impl ControlState {
         }
         let link = Self::sending_link(&target, false);
         self.check_ai_allowed(req, &target.peer, link)?;
-        let name = display_name(&target.peer.device.name);
         if requested_by(req) == "ai" {
             paths = self.confirm_ai_send(req, &target.peer, link, &paths)?;
         }
+        self.deliver(&target, link, channel.as_deref(), &paths)
+    }
+
+    /// `send_text`: the text becomes one file (`crate::textfile`) sent like `send_files`, in
+    /// a private temporary folder removed when this returns. An AI's text is its own content,
+    /// not a file from disk: no project-folder check, but on a link whose AI mode is not
+    /// `auto` the local user confirms it ([`Self::confirm_ai_text`]).
+    fn send_text(&self, req: &Value) -> Result<Value> {
+        let channel = channel_arg(req)?;
+        let text = req["text"].as_str().context("missing \"text\"")?;
+        let name = match &req["name"] {
+            Value::Null => "",
+            v => v.as_str().context("\"name\" is a string")?,
+        };
+        crate::textfile::check_text(text)?;
+        let default = crate::textfile::default_name_now();
+        crate::textfile::file_name(name, &default)?;
+        let target = self.target(req)?;
+        if let Some(l) = &target.link
+            && !l.dir.can_send()
+            && req["link"].is_string()
+        {
+            bail!(
+                "link {} does not let this device send files to {} (files: {})",
+                l.id,
+                display_name(&l.peer_name),
+                way_words(l.dir)
+            );
+        }
+        let link = Self::sending_link(&target, false);
+        self.check_ai_allowed(req, &target.peer, link)?;
+        let file = crate::textfile::TextFile::create(name, text, &default)?;
+        if requested_by(req) == "ai" {
+            self.confirm_ai_text(&target.peer, link, file.name(), file.len())?;
+        }
+        let mut reply = self.deliver(
+            &target,
+            link,
+            channel.as_deref(),
+            &[file.path().to_path_buf()],
+        )?;
+        reply["name"] = json!(file.name());
+        reply["bytes"] = json!(file.len());
+        Ok(reply)
+    }
+
+    /// Sends `paths` on `link` (no question on the other side when it allows it) or as an
+    /// ordinary offer (on `channel` if given).
+    fn deliver(
+        &self,
+        target: &Target,
+        link: Option<&Link>,
+        channel: Option<&str>,
+        paths: &[PathBuf],
+    ) -> Result<Value> {
+        let name = display_name(&target.peer.device.name);
         match link {
             Some(l) => {
                 let out = send_files_on_link(
@@ -466,8 +522,8 @@ impl ControlState {
                     &target.peer,
                     &self.local,
                     Some(&self.discovery),
-                    channel.as_deref(),
-                    &paths,
+                    channel,
+                    paths,
                     &mut |_| {},
                 )
                 .map_err(friendly)?;
@@ -478,13 +534,13 @@ impl ControlState {
             }
             None => {
                 let d = Some(&*self.discovery);
-                let out = match &channel {
+                let out = match channel {
                     Some(c) => {
-                        send_files_on_channel(c, &target.peer, &self.local, d, &paths, &mut |p| {
+                        send_files_on_channel(c, &target.peer, &self.local, d, paths, &mut |p| {
                             self.note_progress(p)
                         })
                     }
-                    None => send_to_peer(&target.peer, &self.local, d, &paths, &mut |p| {
+                    None => send_to_peer(&target.peer, &self.local, d, paths, &mut |p| {
                         self.note_progress(p)
                     }),
                 }

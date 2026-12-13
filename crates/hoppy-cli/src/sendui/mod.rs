@@ -38,11 +38,12 @@ pub mod window {
     impl Waker {
         pub fn wake(&self) {}
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Input {
         Started,
         Ready,
         Action(Action),
+        Text(super::TextInput),
         Wake,
     }
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +206,40 @@ impl Check {
     }
 }
 
+/// How the page's "Send text" message starts (`JSON.stringify` keeps the key order).
+pub const TEXT_IPC_START: &str = r#"{"t":"compose","#;
+/// Longest "Send text" message accepted: 1 MiB of text, even if JSON escapes every byte.
+pub const TEXT_IPC_MAX: usize = 6 * crate::textfile::MAX_TEXT_BYTES + 4096;
+
+/// "Next" on the "Send text" page: what was typed. Checked again by `textfile::TextFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextInput {
+    pub name: String,
+    pub text: String,
+}
+
+/// Parses the page's `{"t":"compose","name":..,"text":..}` (the only message larger than
+/// [`IPC_MAX`]): nothing else, at most [`TEXT_IPC_MAX`] bytes, a name of at most
+/// `textfile::MAX_NAME_INPUT` bytes. The text's own limit is checked when the file is made.
+pub fn parse_text(raw: &str) -> Option<TextInput> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        t: String,
+        name: String,
+        text: String,
+    }
+    if raw.len() > TEXT_IPC_MAX || !raw.starts_with(TEXT_IPC_START) {
+        return None;
+    }
+    let r: Raw = serde_json::from_str(raw).ok()?;
+    (r.t == "compose" && r.name.len() <= crate::textfile::MAX_NAME_INPUT).then_some(TextInput {
+        name: r.name,
+        text: r.text,
+    })
+}
+
 /// Parses one IPC message from the page (see [`Action`]).
 pub fn parse_action(raw: &str) -> Option<Action> {
     if raw.len() > IPC_MAX {
@@ -230,6 +265,8 @@ pub fn parse_action(raw: &str) -> Option<Action> {
 pub enum Screen {
     /// Terms + privacy acceptance (first start, or a new version of either).
     Legal,
+    /// "Send text": file name + text, then "Next" ([`TextInput`]).
+    Compose,
     Searching,
     Devices,
     Empty,
@@ -425,6 +462,17 @@ pub struct Flow {
     forgetting: bool,
     /// The legal screen's state while it is shown.
     legal: Option<LegalState>,
+    /// "Send text": the page comes first ([`Flow::with_compose`]).
+    compose: Option<ComposeState>,
+}
+
+/// The "Send text" page: its default file name and the last problem with what was typed.
+#[derive(Debug, Clone)]
+struct ComposeState {
+    default_name: String,
+    error: String,
+    /// "Next" was taken: the text is being written.
+    done: bool,
 }
 
 impl Default for Flow {
@@ -449,6 +497,41 @@ impl Flow {
             forgot: None,
             forgetting: false,
             legal: None,
+            compose: None,
+        }
+    }
+
+    /// "Send text": the text page first (after the legal screen, if any), then the search
+    /// once [`Flow::composed`]. `default_name` is the placeholder of the name field.
+    pub fn with_compose(mut self, default_name: String) -> Self {
+        self.compose = Some(ComposeState {
+            default_name,
+            error: String::new(),
+            done: false,
+        });
+        if self.screen == Screen::Searching {
+            self.screen = Screen::Compose;
+        }
+        self
+    }
+
+    /// The typed text is now a file ([`TextInput`] accepted): search for devices.
+    pub fn composed(&mut self) -> Vec<Effect> {
+        match &mut self.compose {
+            Some(c) if self.screen == Screen::Compose && !c.done => {
+                c.done = true;
+                self.search_again()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// What was typed cannot be sent (`message`, shown on the page); it stays editable.
+    pub fn compose_error(&mut self, message: String) {
+        if self.screen == Screen::Compose
+            && let Some(c) = &mut self.compose
+        {
+            c.error = message;
         }
     }
 
@@ -619,6 +702,11 @@ impl Flow {
                     return Vec::new(); // a checkbox is still empty
                 };
                 match legal.after {
+                    // "Send text": its page now; the search after "Next".
+                    AfterLegal::Search if self.compose.is_some() => {
+                        self.screen = Screen::Compose;
+                        vec![Effect::Accepted]
+                    }
                     AfterLegal::Search => {
                         let mut fx = vec![Effect::Accepted];
                         fx.extend(self.search_again());
@@ -705,6 +793,44 @@ impl Flow {
                 let mut accept = button("accept", &ls.continue_, true);
                 accept.disabled = !ticks.iter().all(|&t| t);
                 v.buttons = vec![accept, button("cancel", &ls.quit, false)];
+            }
+            Screen::Compose => {
+                v.decor = "おてがみ";
+                v.title = s.text_title.to_owned();
+                v.text = s.text_intro.to_owned();
+                let c = self.compose.as_ref();
+                let error = c.map(|c| c.error.clone()).unwrap_or_default();
+                if !error.is_empty() {
+                    v.tone = Tone::Warn;
+                    v.mascot = Mascot::Look;
+                }
+                v.compose = Some(ComposeView {
+                    name_label: s.text_name_label.to_owned(),
+                    name_placeholder: c.map(|c| c.default_name.clone()).unwrap_or_default(),
+                    text_label: s.text_label.to_owned(),
+                    counter: s.text_counter.to_owned(),
+                    keys: fill(
+                        s.text_keys,
+                        &[(
+                            "mod",
+                            if cfg!(target_os = "macos") {
+                                "⌘"
+                            } else {
+                                "Ctrl"
+                            },
+                        )],
+                    ),
+                    max_bytes: crate::textfile::MAX_TEXT_BYTES,
+                    empty: s.text_empty.to_owned(),
+                    too_big: s.text_too_big.to_owned(),
+                    error,
+                });
+                v.focus = "compose:text".to_owned();
+                // "Next" sends the typed text (app.js), not an `Action`.
+                v.buttons = vec![
+                    button("next", s.text_next, true),
+                    button("cancel", s.cancel, false),
+                ];
             }
             Screen::Searching => {
                 v.decor = "だれかいる？";
@@ -1120,7 +1246,31 @@ pub struct View {
     pub remember: Option<RememberView>,
     /// A list of checkboxes ([`Action::Toggle`]): the AI apps to connect.
     pub picks: Option<PicksView>,
+    /// The "Send text" fields ([`Screen::Compose`]).
+    pub compose: Option<ComposeView>,
     pub buttons: Vec<Button>,
+}
+
+/// The "Send text" page: a file name field and a text area, labelled, with a live counter.
+/// The page keeps what is typed (re-renders never clear it) and sends it with "Next".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComposeView {
+    pub name_label: String,
+    /// The default name, used when the field is left empty.
+    pub name_placeholder: String,
+    pub text_label: String,
+    /// `{chars}` and `{size}`, filled by the page as the user types.
+    pub counter: String,
+    /// "Enter = new line · Ctrl+Enter = Next".
+    pub keys: String,
+    /// The text limit in UTF-8 bytes (the page disables "Next" above it).
+    pub max_bytes: usize,
+    /// Shown by the page when "Next" is pressed with nothing typed.
+    pub empty: String,
+    /// Shown by the page above the limit (`{size}`).
+    pub too_big: String,
+    /// Rust's answer to the last "Next" (bad name, write error); empty = none.
+    pub error: String,
 }
 
 /// Checkboxes in a labelled group (real `<input type=checkbox>`, each with its label).
@@ -1169,6 +1319,7 @@ impl Default for View {
             footnote: String::new(),
             remember: None,
             picks: None,
+            compose: None,
             buttons: Vec::new(),
         }
     }
@@ -1253,6 +1404,11 @@ pub fn sample_views(s: &Strings) -> Vec<(&'static str, View)> {
         on: true,
     });
     out.push(("legal_updated", updated.view(s, &header)));
+    let default_name = crate::textfile::default_name(s.italian, "2026-12-13-1530");
+    let mut compose = Flow::new().with_compose(default_name);
+    out.push(("compose", compose.view(s, "")));
+    compose.compose_error(s.text_bad_name.to_owned());
+    out.push(("compose_error", compose.view(s, "")));
     let mut f = Flow::new();
     out.push(("searching", f.view(s, &header)));
     f.found(devices.clone());
@@ -1340,7 +1496,7 @@ mod tests {
             let views = sample_views(s);
             let screens: std::collections::HashSet<_> =
                 views.iter().map(|(_, v)| v.screen).collect();
-            assert_eq!(screens.len(), 17, "every Screen variant");
+            assert_eq!(screens.len(), 18, "every Screen variant");
             for (name, v) in &views {
                 assert!(!v.title.is_empty(), "{name}");
                 assert!(!v.buttons.is_empty(), "{name}: a way out");
@@ -1348,6 +1504,90 @@ mod tests {
             let verify = &views.iter().find(|(n, _)| *n == "verify").unwrap().1;
             assert_eq!(verify.code.as_ref().unwrap().emoji.len(), 4);
         }
+    }
+
+    #[test]
+    fn send_text_page_comes_first_then_the_search() {
+        let mut f = Flow::new().with_compose("note-x.txt".into());
+        assert_eq!(f.screen(), Screen::Compose);
+        let v = f.view(&EN, "");
+        assert_eq!(v.title, EN.text_title);
+        assert_eq!(v.focus, "compose:text", "the text area first");
+        let c = v.compose.unwrap();
+        assert_eq!(c.name_placeholder, "note-x.txt");
+        assert_eq!(c.max_bytes, crate::textfile::MAX_TEXT_BYTES);
+        assert!(c.error.is_empty() && c.counter.contains("{chars}"));
+        assert!(!c.keys.contains('{'), "{}", c.keys);
+        let actions: Vec<_> = v.buttons.iter().map(|b| (b.action, b.primary)).collect();
+        assert_eq!(
+            actions,
+            [("next", true), ("cancel", false)],
+            "one primary action"
+        );
+        // Nothing else happens on this page.
+        assert!(f.found(vec![card("Pixel", Badge::Encrypted)]).is_empty());
+        assert!(f.action(Action::Retry).is_empty());
+        assert!(f.action(Action::Pick { i: 0 }).is_empty());
+        f.compose_error("bad name".into());
+        let v = f.view(&EN, "");
+        assert_eq!(v.compose.unwrap().error, "bad name");
+        assert_eq!(v.tone, Tone::Warn);
+        assert_eq!(f.composed(), [Effect::OnTop(true), Effect::Search]);
+        assert_eq!(f.screen(), Screen::Searching);
+        assert!(f.composed().is_empty(), "once");
+        f.compose_error("late".into());
+        assert!(f.view(&EN, "h").compose.is_none());
+        // Esc / Cancel close the window.
+        let mut g = Flow::new().with_compose("n.txt".into());
+        assert_eq!(g.action(Action::Escape), [Effect::Exit]);
+        // Terms first: accepting them opens the text page, not the search.
+        let mut h = Flow::with_legal(Need::First, AfterLegal::Search).with_compose("n.txt".into());
+        assert!(h.legal_pending());
+        for k in Check::ALL {
+            h.action(Action::Tick { k, on: true });
+        }
+        assert_eq!(h.action(Action::Accept), [Effect::Accepted]);
+        assert_eq!(h.screen(), Screen::Compose);
+    }
+
+    #[test]
+    fn text_messages_are_validated() {
+        let ok = r#"{"t":"compose","name":"a.txt","text":"riga\nriga 🐰"}"#;
+        assert_eq!(
+            parse_text(ok),
+            Some(TextInput {
+                name: "a.txt".into(),
+                text: "riga\nriga 🐰".into()
+            })
+        );
+        assert!(parse_action(ok).is_none(), "not an Action");
+        // Big texts pass (the 1 MiB limit is checked when the file is made)…
+        let big = format!(
+            r#"{{"t":"compose","name":"","text":"{}"}}"#,
+            "\\n".repeat(crate::textfile::MAX_TEXT_BYTES)
+        );
+        assert!(big.len() > IPC_MAX && parse_text(&big).is_some());
+        // …within reason.
+        let huge = format!(
+            r#"{{"t":"compose","name":"","text":"{}"}}"#,
+            "x".repeat(TEXT_IPC_MAX)
+        );
+        assert!(parse_text(&huge).is_none());
+        for bad in [
+            r#"{"t":"compose","name":"a"}"#,
+            r#"{"t":"compose","name":"a","text":"x","more":1}"#,
+            r#"{"t":"compose","name":1,"text":"x"}"#,
+            r#"{"name":"a","t":"compose","text":"x"}"#,
+            r#"{"t":"composer","name":"a","text":"x"}"#,
+            r#"{"t":"pick","i":1}"#,
+        ] {
+            assert_eq!(parse_text(bad), None, "{bad}");
+        }
+        let long_name = format!(
+            r#"{{"t":"compose","name":"{}","text":"x"}}"#,
+            "n".repeat(crate::textfile::MAX_NAME_INPUT + 1)
+        );
+        assert_eq!(parse_text(&long_name), None);
     }
 
     #[test]

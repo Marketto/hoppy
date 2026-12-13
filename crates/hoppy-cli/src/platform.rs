@@ -110,6 +110,37 @@ pub fn system_look() -> crate::theme::SystemLook {
     }
 }
 
+/// Local date and time as `YYYY-MM-DD-HHMM` (the default name of "Send text",
+/// `textfile::default_name`); `None` if unknown (the caller uses UTC). Unix runs `date`.
+pub fn local_stamp() -> Option<String> {
+    #[cfg(windows)]
+    let stamp = win::local_stamp();
+    #[cfg(not(windows))]
+    let stamp = std::process::Command::new("date")
+        .arg("+%Y-%m-%d-%H%M")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned());
+    stamp.filter(|s| crate::textfile::valid_stamp(s))
+}
+
+/// "Send text" without the send window (`ui::prompt_text`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPrompt {
+    /// Name (may be blank = the default) and text.
+    Entered {
+        name: String,
+        text: String,
+    },
+    Cancelled,
+    /// No native way to type a text here: the caller says so.
+    Unavailable,
+}
+
 /// Why there is no panel icon, for the hint in the home window and the one-time notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -580,7 +611,8 @@ pub mod win {
     use anyhow::{Context, Result, bail};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
-        GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+        GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME,
+        WAIT_OBJECT_0, WPARAM,
     };
     use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
     use windows_sys::Win32::Graphics::Gdi::{
@@ -607,6 +639,7 @@ pub mod win {
         REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
     };
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
@@ -649,9 +682,9 @@ pub mod win {
 
     use super::{
         COLLECT_MAX, COLLECT_MAX_BYTES, COLLECT_MAX_FILES, Collected, ElevationDeclined, HttpSink,
-        MenuItem, TooManyFiles, TrayEvent, collect_wait, copy_wide, decode_utf16_le, dedup_paths,
-        parse_multiselect, same_exe_path, split_https_url, split_wide_list, verb_command,
-        verb_label,
+        MenuItem, TextPrompt, TooManyFiles, TrayEvent, collect_wait, copy_wide, decode_utf16_le,
+        dedup_paths, parse_multiselect, same_exe_path, split_https_url, split_wide_list,
+        verb_command, verb_label,
     };
     use crate::diag;
     use crate::verify::{DialogLive, DialogView};
@@ -765,6 +798,30 @@ pub mod win {
     pub fn stop_sound() {
         // SAFETY: a null sound stops this process's playback.
         unsafe { PlaySoundW(null(), null_mut(), 0) };
+    }
+
+    /// Local time as `YYYY-MM-DD-HHMM`.
+    pub fn local_stamp() -> Option<String> {
+        // SAFETY: GetLocalTime only fills the SYSTEMTIME it is given.
+        let t = unsafe {
+            let mut t: SYSTEMTIME = std::mem::zeroed();
+            GetLocalTime(&mut t);
+            t
+        };
+        Some(format!(
+            "{:04}-{:02}-{:02}-{:02}{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
+        ))
+    }
+
+    /// "Send text" has no native fallback on Windows (the send window needs WebView2).
+    pub fn prompt_text(
+        _title: &str,
+        _text_label: &str,
+        _name_label: &str,
+        _default: &str,
+    ) -> TextPrompt {
+        TextPrompt::Unavailable
     }
 
     pub fn ui_language_is_italian() -> bool {

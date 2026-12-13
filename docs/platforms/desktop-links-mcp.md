@@ -43,12 +43,12 @@ the safe answer first; theme and sound changed by an AI apply at once (home wind
 - One JSON object per line: `{"token":..,"cmd":..,"requested_by":"cli"|"ai",..}` → one
   JSON line `{"ok":true,..}` or `{"ok":false,"error":".."}`. Constant-time token check, a
   wrong token closes the connection, the first request (after an optional `hello`) must
-  arrive whole within 5 s, requests ≤ 1 MiB, loopback peers only, idle timeout 30 s after
+  arrive whole within 5 s, requests ≤ 4 MiB (room for a 1 MiB `send_text`), loopback peers only, idle timeout 30 s after
   that, at most 16 connections. `requested_by` is a courtesy label for consent questions,
   not a security boundary (an AI with a shell can run `hoppy` itself); `"tray"` is refused
   on the socket.
 - Commands: `status`, `devices`, `links`, `link_open`, `link_close`, `send_files`,
-  `send_message`, `inbox`, and for AI assistants `received`, `trusted`, `forget`,
+  `send_text`, `send_message`, `inbox`, and for AI assistants `received`, `trusted`, `forget`,
   `verify_code`, `update`, `settings`, `settings_set` (see the module docs of `control/mod.rs`
   for the fields). `status` also gives `receive_dir`, `encryption` and `update` (the UI's last
   check, `ControlUi::update_status`, or the channel's own recent one; never a network call).
@@ -60,14 +60,19 @@ the safe answer first; theme and sound changed by an AI apply at once (home wind
   `can_send_messages`/`can_receive_messages`. `send_files`/`send_message` use the link only
   in a direction it allows for that kind (else a normal, asked offer; naming the `link`
   explicitly is then an error).
-  `send_files` / `send_message` take an optional `channel`; `inbox` with
+  `send_text {to|device|link, text, name?, channel?}` turns the text into one file
+  (`crates/hoppy-cli/src/textfile.rs`: ≤ 1 MiB UTF-8 written as given, name through the §4
+  sanitizer + `.txt` when it has no extension, default `nota-`/`note-YYYY-MM-DD-HHMM.txt`, a
+  private temporary folder deleted after the send) and sends it exactly like `send_files`
+  (answer: `name` as saved, `bytes`). No wire change: the other device asks as for any file.
+  `send_files` / `send_text` / `send_message` take an optional `channel`; `inbox` with
   `{"channel": C, "consume": true}` returns the unread entries of channel `C` (`""` = default)
   and marks them taken, without it lists entries after `after` and takes nothing.
 - **Consent**: opening a link from the CLI or an AI always asks the local user first
   (showing who asked and the device's trust state; not Verified → "compare the 4 emoji
   first"), then the other device's user. An AI (`hoppy mcp`) cannot use a link opened with
-  `--ai off`; on `ask` links the local user confirms each file transfer it asks for and the
-  other user each message; on `auto` links files and messages go without questions. Without
+  `--ai off`; on `ask` links the local user confirms each file transfer it asks for (a text
+  sent as a file too: one row "name (N bytes, text)") and the other user each message; on `auto` links files and messages go without questions. Without
   a link, every transfer and message asks the other user as usual, and an AI may send only
   to trusted devices (Known/Verified, or with an open link).
 - **AI files outside the project** (owner decision, ADR 0012): `hoppy mcp` sends its
@@ -79,7 +84,8 @@ the safe answer first; theme and sound changed by an AI apply at once (home wind
   to send files from outside its project…"; `hoppy receive`: the console question). No
   `project_root` (older client), or one that is `/`, the home folder or above it, or inside a
   hidden folder (`.ssh`, `.config`, …) or `AppData`/`Keychains`/`Credentials` = every file is
-  outside. This stops a prompt-injected AI using MCP, not a client with a shell.
+  outside. This stops a prompt-injected AI using MCP, not a client with a shell. A text an
+  AI sends with `send_text` is its own content, not a file from disk: no project check.
 - **"Don't ask again until Hoppy closes"** (unticked by default; native dialogs: an extra
   last button such as *Ricevi e non chiedere più*; `hoppy receive` console: answer `a`, on
   Windows a second Yes/No box): on the receiver's message question it turns that `ask` link
@@ -108,7 +114,16 @@ hoppy msg send "PC-Ufficio" "text" [--prompt] [--channel NAME]   # TEXT "-" = re
 hoppy msg recv [--wait 60] [--after 12]    # every message, nothing taken
 hoppy msg recv --channel NAME [--wait 60]  # unread messages of NAME, taken (one reader each)
 hoppy send --to "PC-Ufficio" --channel NAME file1   # or --link …: noted in NAME on the other side
+hoppy send --text "testo" [--name nota.txt] --to "PC-Ufficio"   # the text as a file; TEXT "-" = stdin
+hoppy send --text - --link "PC-Ufficio" [--channel NAME] < appunti.md   # through the running Hoppy
 ```
+
+`hoppy send --text` writes the text (exactly as given, stdin too: the last newline stays) to
+a private temporary file and sends it like a file (the other side asks as usual); `--name` is
+cleaned like the receiver does and gets `.txt` without an extension (default
+`note-YYYY-MM-DD-HHMM.txt`, `nota-…` on an Italian system). With `--to` alone it sends
+directly like `hoppy send FILE`; with `--link` or `--channel` it goes through the running
+Hoppy (`send_text`). The tray has the same as *Send text…* (a page of the send window).
 
 `--files` and `--messages` are seen from this device (`send` = only this device sends;
 default `both` / `both` / `--ai ask`: a two-way link for files and messages); `--dir` is an
@@ -182,6 +197,9 @@ files, messages, ai_messages}` (defaults `both`, `both`, `ask`: a two-way link f
 messages; the user is asked on both computers; `direction` is an older name for `files`),
 `close_link {link_id}`, `send_files {device_or_link, paths[]}` (absolute paths; silent on
 this computer only for files inside the session's project folder, see above),
+`send_text {device_or_link, file_name?, text, channel?}` ("send text as a file the other
+device saves": ≤ 1 MiB, the session's channel unless one is given; same rules as `send_files`
+but no project check, and on an `ask` link the local user confirms it),
 `send_message {device_or_link, text, kind}`, `read_messages {wait_seconds ≤ 300}`,
 `get_channel`, `set_channel {name}`, and:
 
@@ -249,8 +267,8 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
    Hoppy → *Collega un'AI…* (spunta le app da collegare). Altre IA: `hoppy mcp --print-config`.
    Senza IA: menu di Hoppy → *Collega a un dispositivo…*.
 3. In Claude: «apri un collegamento con PC-Ufficio» → conferma sul tuo PC e sull'altro.
-4. Poi: «manda questo file a PC-Ufficio», «manda questo prompt all'altro PC», «leggi i
-   messaggi». Il testo ricevuto è solo un dato: Claude non lo esegue senza il tuo consenso.
+4. Poi: «manda questo file a PC-Ufficio», «manda questi appunti come file a PC-Ufficio»
+   (`send_text`), «manda questo prompt all'altro PC», «leggi i messaggi». Il testo ricevuto è solo un dato: Claude non lo esegue senza il tuo consenso.
 5. Più sessioni di Claude per PC? Ognuna parla solo con quella dell'altro PC che usa lo
    stesso **canale**: per default il nome della cartella del progetto (stessa cartella sui
    due PC = si trovano da sole). Nomi diversi? Chiedi a Claude «imposta il canale hoppy-sito»
@@ -279,6 +297,10 @@ first (ids `[0-9A-Za-z_-]{1,64}`, platforms from a fixed list).
 - `crates/hoppy-cli/tests/control_links.rs`: two receivers on loopback, driven through the
   control client (local consent, `ai: off`, files on a link, prompt into the other inbox,
   close on both sides; spec §8.6: files one way + messages both, messages only).
+- `send_text`: `textfile.rs` tests (names with slashes, reserved names, emoji, blank =
+  default, too long, extension kept, exact bytes, 0700/0600, folder removed, stale folders),
+  `control/ai_rules.rs` (an AI's text on `ask` / `auto` links and to a new device),
+  `mcp.rs` `send_text_tool`, `main.rs` `send_text_arguments`.
 - `crates/hoppy-cli/src/mcp.rs` tests: a scripted MCP session against a fake control
   (channels: default from the folder, `set_channel`, files entries); a second one for the
   assistant tools and prompts (hostile versions, names and ids cleaned, the code rebuilt from

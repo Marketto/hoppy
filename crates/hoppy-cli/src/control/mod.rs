@@ -29,6 +29,10 @@
 //! (default ask)}`,
 //! `link_close {id | device}`, `send_files {to | device | link, paths: [absolute], channel?,
 //! project_root?}`,
+//! `send_text {to | device | link, text, name?, channel?}` (the text becomes one file,
+//! `crate::textfile`: ≤ 1 MiB, name sanitized, `.txt` added, default `nota-…`/`note-…`; then
+//! as `send_files`, an AI's text asked here on a non-`auto` link but never checked against
+//! the project folder),
 //! `send_message {to | device | link, text, kind: text|prompt, channel?}`,
 //! `inbox {after, wait_ms ≤ 300000, channel?, consume?}`. A device is an id or a
 //! (case-insensitive) name; `to` is a link id or a device. `channel` (spec §8.5): a label of
@@ -104,8 +108,9 @@ use crate::{DialogGuard, config, display_name, display_platform};
 
 /// Next to `device.json`.
 pub const CONTROL_FILE: &str = "control.json";
-/// Longest request line (bytes, newline included).
-pub const MAX_REQUEST: usize = 1 << 20;
+/// Longest request line (bytes, newline included): room for a 1 MiB `send_text` even with
+/// JSON escapes.
+pub const MAX_REQUEST: usize = 4 << 20;
 /// `inbox` waits at most this long.
 pub const MAX_WAIT_MS: u64 = 300_000;
 /// An idle connection (no complete request line) is closed after this.
