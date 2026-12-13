@@ -111,6 +111,13 @@ class SendActivity : ThemedActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null && redirectSharedText(intent)) return
+        // A "Send text" note restored after process death: the token is from the old process,
+        // so the note cannot be trusted (or is gone). Say so instead of an empty screen.
+        if (intent.hasExtra(EXTRA_NOTE) && intent.getStringExtra(EXTRA_TOKEN) != inAppToken) {
+            Toast.makeText(this, R.string.text_note_expired, Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         b = ActivitySendBinding.inflate(layoutInflater)
         setContentView(b.root)
         if (!Legal.accepted(this)) {
@@ -166,7 +173,14 @@ class SendActivity : ThemedActivity() {
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         if (text.isNullOrBlank()) return false
         val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
-        startActivity(TextActivity.sharedIntent(this, text, subject, intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)))
+        // A text near the binder limit can fail to travel again (TransactionTooLargeException,
+        // wrapped in a RuntimeException by startActivity): tell the user instead of crashing.
+        runCatching {
+            startActivity(TextActivity.sharedIntent(this, text, subject, intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)))
+        }.onFailure {
+            Log.w(TAG, "shared text not handed over: ${it.javaClass.simpleName}")
+            Toast.makeText(this, R.string.text_too_big_to_share, Toast.LENGTH_LONG).show()
+        }
         finish()
         return true
     }

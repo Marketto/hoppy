@@ -108,9 +108,9 @@ use crate::{DialogGuard, config, display_name, display_platform};
 
 /// Next to `device.json`.
 pub const CONTROL_FILE: &str = "control.json";
-/// Longest request line (bytes, newline included): room for a 1 MiB `send_text` even with
-/// JSON escapes.
-pub const MAX_REQUEST: usize = 4 << 20;
+/// Longest request line (bytes, newline included): room for a 1 MiB `send_text` even when
+/// every byte is a control character escaped as `\u00XX` (6 bytes each), plus the envelope.
+pub const MAX_REQUEST: usize = 6 * crate::textfile::MAX_TEXT_BYTES + 4096;
 /// `inbox` waits at most this long.
 pub const MAX_WAIT_MS: u64 = 300_000;
 /// An idle connection (no complete request line) is closed after this.

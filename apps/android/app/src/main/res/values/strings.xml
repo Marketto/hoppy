@@ -73,6 +73,8 @@
     <string name="text_empty">Write some text first</string>
     <string name="text_next">Next</string>
     <string name="text_write_failed">Could not prepare the text: %1$s</string>
+    <string name="text_note_expired">This text is no longer here: write it again</string>
+    <string name="text_too_big_to_share">This text is too big to share this way: save it as a file and send the file</string>
     <string name="channel_receiver">Receiver</string>
     <string name="channel_incoming">Incoming files</string>
     <string name="channel_done">Received files</string>

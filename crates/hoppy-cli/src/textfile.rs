@@ -153,8 +153,8 @@ impl TextFile {
     ) -> Result<TextFile, TextError> {
         check_text(text)?;
         let name = file_name(name, default)?;
-        remove_stale(base);
         let dir = private_dir(base).map_err(TextError::Io)?;
+        remove_stale(base, &dir);
         // From here on `file` owns the folder: an error below removes it.
         let mut file = TextFile {
             path: dir.join(&name),
@@ -223,9 +223,18 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Removes our folders in `base` older than [`STALE_AFTER`] (a crash, or a Windows send torn
-/// down with the file still open). Real folders only (a symlink is never followed); other
-/// users' folders simply fail to go.
-fn remove_stale(base: &Path) {
+/// down with the file still open). Real folders only (a symlink is never followed). On Unix
+/// only folders owned by the same user as `mine` (the folder this process just created, so
+/// no `libc` call is needed): in a shared `/tmp` another user's `hoppy-text-*` is left alone
+/// even when the sticky bit is missing. On Windows `%TEMP%` is per user.
+fn remove_stale(base: &Path, mine: &Path) {
+    #[cfg(unix)]
+    let Ok(my_uid) = fs::symlink_metadata(mine).map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+    else {
+        return;
+    };
+    #[cfg(not(unix))]
+    let _ = mine;
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
@@ -236,6 +245,10 @@ fn remove_stale(base: &Path) {
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::uid(&meta) != my_uid {
+            continue;
+        }
         let old = meta
             .modified()
             .ok()
@@ -377,8 +390,21 @@ mod tests {
         for d in [&old, &other] {
             fs::File::open(d).unwrap().set_modified(past).unwrap();
         }
-        remove_stale(base.path());
+        // Another user's folder (only testable as root: chown needs it) stays.
+        let foreign = base.path().join(format!("{DIR_PREFIX}foreign"));
+        fs::create_dir(&foreign).unwrap();
+        fs::File::open(&foreign)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let can_chown = std::os::unix::fs::chown(&foreign, Some(54321), None).is_ok();
+        remove_stale(base.path(), &fresh);
         assert!(!old.exists());
         assert!(fresh.exists() && other.exists());
+        assert_eq!(
+            foreign.exists(),
+            can_chown,
+            "a folder of another user stays"
+        );
     }
 }

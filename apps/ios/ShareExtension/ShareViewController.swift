@@ -81,11 +81,15 @@ final class ShareModel: ObservableObject {
         Outbox.clear() // leftovers of an extension killed mid-send
         if !needsLegal { startNode() }
         if Self.isPlainText(providers) {
-            Self.loadText(providers) { [weak self] text in
-                if let text = text {
+            Self.loadText(providers) { [weak self] loaded in
+                switch loaded {
+                case .text(let text):
                     self?.textDraft = text
                     self?.loading = false
-                } else {
+                case .tooLong:
+                    self?.status = .failed(L("text_too_long"))
+                    self?.loading = false
+                case .notText:
                     self?.stageFiles(providers) // e.g. a text file behind a file URL
                 }
             }
@@ -116,30 +120,44 @@ final class ShareModel: ObservableObject {
         }
     }
 
-    /// The shared texts joined by a blank line, on the main queue; nil if one is not a string.
-    private static func loadText(_ providers: [NSItemProvider], completion: @escaping (String?) -> Void) {
+    enum LoadedText { case text(String), tooLong, notText }
+
+    /// The shared texts joined by a blank line, on the main queue. Each part is measured
+    /// before it is kept (Data: its byte count; String: its UTF-16 length first, which is
+    /// O(1), then UTF-8), so more than 1 MiB is refused without copying or decoding it.
+    private static func loadText(_ providers: [NSItemProvider], completion: @escaping (LoadedText) -> Void) {
         var parts = [String?](repeating: nil, count: providers.count)
+        var tooLong = false
         let group = DispatchGroup()
         let lock = NSLock()
+        let max = TextNote.maxBytes
         for (i, p) in providers.enumerated() {
             group.enter()
             p.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
                 var text: String?
+                var big = false
                 if let s = item as? String {
-                    text = s
+                    big = (s as NSString).length > max || s.utf8.count > max
+                    if !big { text = s }
                 } else if let a = item as? NSAttributedString {
-                    text = a.string
-                } else if let d = item as? Data, d.count <= TextNote.maxBytes * 4 {
-                    text = String(data: d, encoding: .utf8)
+                    big = a.length > max || a.string.utf8.count > max
+                    if !big { text = a.string }
+                } else if let d = item as? Data {
+                    big = d.count > max
+                    if !big { text = String(data: d, encoding: .utf8) }
                 }
                 lock.lock()
                 parts[i] = text
+                if big { tooLong = true }
                 lock.unlock()
                 group.leave()
             }
         }
         group.notify(queue: .main) {
-            completion(parts.contains { $0 == nil } ? nil : parts.compactMap { $0 }.joined(separator: "\n\n"))
+            if tooLong { return completion(.tooLong) }
+            if parts.contains(where: { $0 == nil }) { return completion(.notText) }
+            let joined = parts.compactMap { $0 }.joined(separator: "\n\n")
+            completion(TextNote.byteCount(joined) > max ? .tooLong : .text(joined))
         }
     }
 

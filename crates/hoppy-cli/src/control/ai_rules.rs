@@ -10,6 +10,9 @@ pub enum Allow {
     Link(LinkTerms),
     /// AI `send_files` on an `ask` link (files inside the AI's project folder).
     Files,
+    /// AI `send_text` on an `ask` link: separate from [`Allow::Files`], so silencing one
+    /// question never silences the other.
+    Text,
     /// AI `send_files` of files directly in this folder (canonical; not its subfolders)
     /// outside the AI's project folder.
     Folder(PathBuf),
@@ -200,8 +203,9 @@ impl ControlState {
     /// read from disk), so there is no project-folder check; on a link whose AI mode is not
     /// `auto` the local user confirms it like files ([`ControlUi::confirm_ai_files`] with one
     /// row "name (N bytes, text)"), unless they said "don't ask again until Hoppy closes" for
-    /// this device's key (the same allowance as files). Without a link the other user is
-    /// asked anyway.
+    /// texts to this device's key ([`Allow::Text`], separate from files). On an `auto` link
+    /// it is sent like `send_message`: the content comes from the AI, which is what `auto`
+    /// means. Without a link the other user is asked anyway.
     pub(super) fn confirm_ai_text(
         &self,
         peer: &Peer,
@@ -214,7 +218,7 @@ impl ControlState {
         };
         let (id, fp) = (l.peer_id.clone(), l.peer_fingerprint());
         let known = !fp.is_empty() && self.trust_of(&id).1 == fp;
-        if known && self.allowed.allows(&Allow::Files, &id, &fp) {
+        if known && self.allowed.allows(&Allow::Text, &id, &fp) {
             return Ok(());
         }
         let row = [PathBuf::from(format!("{name} ({bytes} bytes, text)"))];
@@ -227,7 +231,7 @@ impl ControlState {
         };
         match self.ui.confirm_ai_files(peer, &ask) {
             Consent::No => bail!("not sent: the user of this computer said no (or did not answer)"),
-            Consent::YesUntilExit if known => self.allowed.allow(Allow::Files, &id, &fp),
+            Consent::YesUntilExit if known => self.allowed.allow(Allow::Text, &id, &fp),
             Consent::Yes | Consent::YesUntilExit => {}
         }
         Ok(())
@@ -626,5 +630,11 @@ mod tests {
         }
         assert!(!a.allows(&Allow::Files, "x", "fp"));
         assert!(!a.allows(&Allow::Link(both), "x", "other"));
+        // Texts and files are separate allowances.
+        a.allow(Allow::Text, "x", "fp");
+        assert!(a.allows(&Allow::Text, "x", "fp"));
+        assert!(!a.allows(&Allow::Files, "x", "fp"));
+        a.allow(Allow::Files, "y", "fp");
+        assert!(!a.allows(&Allow::Text, "y", "fp"));
     }
 }

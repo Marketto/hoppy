@@ -1185,10 +1185,20 @@ fn read_text(arg: String) -> Result<String> {
     if arg != "-" {
         return Ok(arg);
     }
-    let mut buf = String::new();
-    io::Read::read_to_string(&mut io::stdin().lock(), &mut buf)
-        .context("--text -: standard input is not UTF-8 text")?;
-    Ok(buf)
+    read_text_from(io::stdin().lock())
+}
+
+/// At most [`hoppy::textfile::MAX_TEXT_BYTES`] + 1 bytes are read, so an endless or huge
+/// standard input is refused without filling memory.
+fn read_text_from(input: impl io::Read) -> Result<String> {
+    let max = hoppy::textfile::MAX_TEXT_BYTES;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(input, max as u64 + 1), &mut buf)
+        .context("--text -: cannot read standard input")?;
+    if buf.len() > max {
+        bail!("--text -: standard input is more than 1 MiB: send it as a file");
+    }
+    String::from_utf8(buf).context("--text -: standard input is not UTF-8 text")
 }
 
 /// `hoppy send --text`: the text as a file in a private temporary folder (see
@@ -1615,6 +1625,21 @@ mod tests {
         Cli::try_parse_from(std::iter::once("hoppy").chain(args.iter().copied()))
             .unwrap()
             .command
+    }
+
+    #[test]
+    fn stdin_text_is_capped() {
+        let max = hoppy::textfile::MAX_TEXT_BYTES;
+        assert_eq!(read_text_from("ciao 👋".as_bytes()).unwrap(), "ciao 👋");
+        assert_eq!(
+            read_text_from(vec![b'a'; max].as_slice()).unwrap().len(),
+            max
+        );
+        let err = read_text_from(std::io::repeat(b'a'))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 MiB"), "{err}");
+        assert!(read_text_from(&[0xff, 0xfe][..]).is_err());
     }
 
     #[test]

@@ -43,7 +43,7 @@ the safe answer first; theme and sound changed by an AI apply at once (home wind
 - One JSON object per line: `{"token":..,"cmd":..,"requested_by":"cli"|"ai",..}` → one
   JSON line `{"ok":true,..}` or `{"ok":false,"error":".."}`. Constant-time token check, a
   wrong token closes the connection, the first request (after an optional `hello`) must
-  arrive whole within 5 s, requests ≤ 4 MiB (room for a 1 MiB `send_text`), loopback peers only, idle timeout 30 s after
+  arrive whole within 5 s, requests ≤ 6 MiB + 4 KiB (room for a 1 MiB `send_text` even if every byte is escaped as `\u00XX`), loopback peers only, idle timeout 30 s after
   that, at most 16 connections. `requested_by` is a courtesy label for consent questions,
   not a security boundary (an AI with a shell can run `hoppy` itself); `"tray"` is refused
   on the socket.
@@ -85,14 +85,17 @@ the safe answer first; theme and sound changed by an AI apply at once (home wind
   `project_root` (older client), or one that is `/`, the home folder or above it, or inside a
   hidden folder (`.ssh`, `.config`, …) or `AppData`/`Keychains`/`Credentials` = every file is
   outside. This stops a prompt-injected AI using MCP, not a client with a shell. A text an
-  AI sends with `send_text` is its own content, not a file from disk: no project check.
+  AI sends with `send_text` is its own content, not a file from disk: no project check. On
+  an `auto` link it is sent like `send_message` (the content comes from the AI: that is what
+  `auto` means); on an `ask` link this computer asks first (one row "name (N bytes, text)").
 - **"Don't ask again until Hoppy closes"** (unticked by default; native dialogs: an extra
   last button such as *Ricevi e non chiedere più*; `hoppy receive` console: answer `a`, on
   Windows a second Yes/No box): on the receiver's message question it turns that `ask` link
   into `auto` here, or, for a message without a link, lets that device (id + key) send
   messages without asking (its `ask` link too); on this computer's AI confirmations it skips
   `confirm_ai_files` for that device's key (for files outside the project: only for files
-  directly in the same folders, not subfolders), and `confirm_ai_link` for that device's pinned key
+  directly in the same folders, not subfolders; texts from `send_text` are a separate
+  allowance, so silencing one never silences the other), and `confirm_ai_link` for that device's pinned key
   with the same options: files direction, messages direction and AI mode (no box for a never-seen device; it covers whoever asks on this
   computer, AI or `hoppy link`). Memory only: a restart, forgetting
   the device, or *Ask again* in *Active links* asks again; a changed key never matches; link

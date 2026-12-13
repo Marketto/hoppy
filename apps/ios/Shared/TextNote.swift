@@ -21,9 +21,10 @@ enum TextNote {
 
     static func byteCount(_ text: String) -> Int { text.utf8.count }
 
-    /// True when there is something to send and it fits the limit.
+    /// True when there is something to send and it fits the limit. Whitespace is content
+    /// (like the Rust and Kotlin cores): only an empty text is refused.
     static func isSendable(_ text: String) -> Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && byteCount(text) <= maxBytes
+        !text.isEmpty && byteCount(text) <= maxBytes
     }
 
     /// The local file name: trimmed, no path separators or control characters, no leading
@@ -44,13 +45,25 @@ enum TextNote {
         return truncated(name)
     }
 
-    /// Cuts the stem (on a character boundary) so the whole name fits `maxNameBytes`.
+    /// Longest extension kept when cutting (UTF-8 bytes, after the dot): same as the core's
+    /// MAX_EXT_BYTES.
+    static let maxExtBytes = 20
+
+    /// Cuts the name (on a character boundary) so it fits `maxNameBytes`, like the §4
+    /// sanitizer: the extension is kept only when it is at most `maxExtBytes`; otherwise
+    /// the whole name is cut. The result is always ≤ `maxNameBytes`.
     private static func truncated(_ name: String) -> String {
         guard name.utf8.count > maxNameBytes else { return name }
-        let ext = "." + (name as NSString).pathExtension
-        var stem = String((name as NSString).deletingPathExtension)
-        while !stem.isEmpty && stem.utf8.count + ext.utf8.count > maxNameBytes { stem.removeLast() }
-        return (stem.isEmpty ? "nota" : stem) + ext
+        let extOnly = (name as NSString).pathExtension
+        if !extOnly.isEmpty && extOnly.utf8.count <= maxExtBytes {
+            let ext = "." + extOnly
+            var stem = String((name as NSString).deletingPathExtension)
+            while !stem.isEmpty && stem.utf8.count + ext.utf8.count > maxNameBytes { stem.removeLast() }
+            if !stem.isEmpty { return stem + ext }
+        }
+        var cut = name
+        while cut.utf8.count > maxNameBytes { cut.removeLast() }
+        return cut
     }
 
     enum Failure: Error { case empty, tooLong }
@@ -58,7 +71,7 @@ enum TextNote {
     /// Writes `text` as UTF-8 into a new folder under `root` (the outbox); the caller
     /// removes that folder after the send or on cancel (`Outbox.remove`).
     static func write(_ text: String, name: String, fallback: String, in root: URL) throws -> URL {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.empty }
+        guard !text.isEmpty else { throw Failure.empty }
         guard byteCount(text) <= maxBytes else { throw Failure.tooLong }
         let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
