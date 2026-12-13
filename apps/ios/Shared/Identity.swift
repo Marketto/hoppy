@@ -165,6 +165,11 @@ enum Outbox {
         return trimmed.isEmpty || trimmed == "." || trimmed == ".." ? "file" : trimmed
     }
 
+    /// "Invia testo": the text as a UTF-8 file in its own outbox folder (TextNote).
+    static func stageText(_ text: String, name: String) throws -> URL {
+        try TextNote.write(text, name: name, fallback: TextNote.defaultName(prefix: L("text_name_prefix")), in: root)
+    }
+
     static func remove(_ files: [URL]) {
         for f in files where f.path.hasPrefix(root.path) {
             try? FileManager.default.removeItem(at: f.deletingLastPathComponent())

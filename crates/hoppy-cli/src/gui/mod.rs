@@ -20,6 +20,10 @@
 //!   "Sound when delivered"). The receiver never plays it (its balloon has the system sound). Explorer's "Send with Hoppy" verb starts one instance
 //!   per selected file: the first collects the others' files (`platform::gather_send_files`).
 //!   Without files (desktop shortcut double-clicked) it opens the file picker first.
+//! - `hoppyw send-text` ("Send text…" in the tray menu / home window): the same window opens
+//!   on a text page (file name + text, `sendui::Screen::Compose`); "Next" writes the text to a
+//!   private temporary file (`textfile`) that is sent like any file, then deleted. No webview:
+//!   zenity/kdialog on Linux, a message elsewhere.
 //! - Updates: the tray checks GitHub Releases 30 s after start, every 3 h, after a wake-up
 //!   from sleep and when its menu opens (those two at most every 10 min; `update.rs`), and
 //!   at once from "Check for updates" (always answered with a balloon);
@@ -88,13 +92,16 @@ use crate::control::{self, AiFiles, Consent, ControlUi, LinkTerms, UpdateStatus,
 use crate::firewall::{self, Verdict};
 use crate::legal::{self, Need};
 use crate::platform::ui::{self, Tray, Waker};
-use crate::platform::{self, ElevationDeclined, HttpSink, MenuItem, TooManyFiles, TrayEvent};
+use crate::platform::{
+    self, ElevationDeclined, HttpSink, MenuItem, TextPrompt, TooManyFiles, TrayEvent,
+};
 use crate::sendui::dialog::{
     self as pages, ActiveLink, AiMode, DeviceRow, DialogPage, LinkOpen, LinkRequest, LinkWay,
     MessageKind, MessagePage,
 };
 use crate::sendui::host::{self, LinkAnswer};
 use crate::sendui::{self, DeviceCard};
+use crate::textfile::{self, TextError, TextFile};
 use crate::theme::{self, SystemLook, Theme};
 use crate::verify::{CodeView, DialogKind, DialogLive, DialogView};
 use crate::{
@@ -157,7 +164,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     };
     match mode {
         None => diag::init("tray"),
-        Some(Some("send")) => diag::init("send"),
+        Some(Some("send" | "send-text")) => diag::init("send"),
         Some(Some("legal")) => diag::init("legal"),
         Some(Some("dialog")) => diag::init("dialog"),
         _ => {}
@@ -170,6 +177,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let result = match mode {
         None => tray_mode(s, opened_by_user),
         Some(Some("send")) => send_mode(s, args[1..].iter().map(PathBuf::from).collect()),
+        Some(Some("send-text")) => send_text_mode(s),
         Some(Some("firewall")) => return firewall_mode(&args[1..]),
         Some(Some("legal")) => {
             let code = legal_mode(s);

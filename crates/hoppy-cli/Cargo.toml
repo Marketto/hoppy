@@ -60,6 +60,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_LibraryLoader",
     # SHELLEXECUTEINFOW / ShellExecuteExW (UAC "runas" for the firewall rules).
     "Win32_System_Registry",
+    # GetLocalTime (the default name of "Send text").
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     # HIGHCONTRASTW (high contrast → the Manga theme).
     "Win32_UI_Accessibility",

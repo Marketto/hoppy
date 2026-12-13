@@ -22,7 +22,7 @@
   folder when clicked. `hoppy receive --yes` (CLI) skips the question (trusted networks
   only).
 - Tray menu (left or right click; it opens at the point Windows reports for the click):
-  *Send files…*, *Link to a device…*, *Active links (N)…* and *Messages (N)…* (only while
+  *Send files…*, *Send text…* (see [Send text](#send-text)), *Link to a device…*, *Active links (N)…* and *Messages (N)…* (only while
   there are some; see [Links and messages](#links-and-messages)), *Open received folder*, *♪ Sound when delivered* (check mark = on),
   *Theme* ▸ (the send window's look; check mark = in use), on
   Windows 11 *"Send with Hoppy" directly on right-click (classic menu)* (check mark = on),
@@ -115,6 +115,24 @@ folder is `%LOCALAPPDATA%\Hoppy\WebView2`.
 Fallback: no WebView2 runtime (some Windows 10 LTSC/Server images), or the page not loading
 within 10 s → the native menu at the mouse (log: `send: window unavailable (…); native
 picker`). Log lines: `send window: WebView2 <version>`, `send window: shown after N ms`.
+
+### Send text
+
+Tray menu → *Send text…* / *Invia testo…* starts `hoppyw send-text`: the same window opens on
+a page with a *File name* field (placeholder = the default `nota-YYYY-MM-DD-HHMM.txt` /
+`note-…`, local time) and a multi-line *Text* area with a live counter ("N characters · size of
+1 MB"). Enter in the text area is a new line; Ctrl+Enter (⌘+Return on a Mac) or Enter in the
+name field = *Next*; Esc closes the window only while the text is empty (else *Cancel*). *Next*
+writes the text, byte for byte as typed (UTF-8, no BOM, line breaks untouched), to a private
+`%TEMP%\hoppy-text-<random>\<name>` (`crates/hoppy-cli/src/textfile.rs`), then the usual
+device cards, progress, emoji and result follow; the other device asks as for any file (no
+wire change). The name is cleaned by the receiver's §4 sanitizer first (what you see is what
+it keeps), `.txt` is added without an extension; empty text, more than 1 MiB or a name with
+nothing usable left are refused on the page. The folder is deleted when the window closes
+(sent, declined, cancelled); one left behind (a crash, or a file still open while the window
+was torn down) is removed by the next *Send text* after 24 h. No WebView2: a message says the
+window needs it (no native editor). CLI: `hoppy send --text "…" [--name nota.txt] --to PC`
+(`--text -` = stdin); details in [desktop-links-mcp.md](desktop-links-mcp.md#cli).
 
 Manual checks on a real PC: first start with a fresh `%LOCALAPPDATA%\Hoppy` (legal screen
 before the tray icon appears; Quit = no icon, no firewall prompt; links → page → "Back"
@@ -413,8 +431,10 @@ Developer notes for `crates/hoppy-cli` and `apps/windows/` (the agent skill
   run on workers; worker errors become `Notice`s (balloon) + log lines. Handlers run inside
   `diag::UiWatch::handler`; wrap modal calls (menus, dialogs) in `h.modal(...)`.
 - `crates/hoppy-cli/src/sendui/` — the send window, shared by all desktops (ADR 0011):
-  `mod.rs` pure state machine `Flow` + `View` JSON + `parse_action` (IPC validation),
-  unit-tested on Linux; `window.rs` wry/tao (`run` → `Unavailable` before showing anything
+  `mod.rs` pure state machine `Flow` + `View` JSON + `parse_action` / `parse_text` (IPC
+  validation; `Screen::Compose` = the *Send text* page), unit-tested on Linux;
+  `crates/hoppy-cli/src/textfile.rs` the text → private temporary file (`TextFile`, removed
+  on drop) used by the window, `hoppy send --text`, `send_text` and MCP; `window.rs` wry/tao (`run` → `Unavailable` before showing anything
   = fallback to `gui::send_native`); `web.rs` embedded page + CSP + custom protocol table;
   `web/` HTML/CSS/JS + WOFF2 fonts (`tools/fonts.py --desktop`); `smoke.rs`
   (`hoppyw --smoke-test-window`, `--dump-views`). Platform glue stays tiny: `ui::activate_app`
@@ -602,6 +622,14 @@ send window's own list is in [Send window](#send-window)):
   Narrator reads title/files/emoji names; with `HOPPY_NATIVE_DIALOGS=1` the native one.
 - **Themed windows** About / Trusted devices / key-changed / "Restart File Explorer" /
   too-many-files in each theme and at 100/150/200 %.
+- **Send text**: tray → *Send text…*: the window comes to the front with the caret in the
+  text area; type Italian accents, emoji and several lines (also pasted CRLF text), Enter = new
+  line, Ctrl+Enter = Next; empty name → `nota-<today, local time>.txt` arrives on a phone and
+  on another PC with the same bytes (Notepad shows the lines; no BOM); a name like `CON` or
+  `a:b` arrives as `_CON.txt` / `a_b.txt`; > 1 MB pasted → Next disabled with the message;
+  Esc with text does nothing, *Cancel* closes; after sending, declining and cancelling no
+  `%TEMP%\hoppy-text-*` folder is left; Narrator reads the two labels, the counter and the
+  key hint; 100/150/200 %; the no-WebView2 message.
 - **Sound**: send silent until delivery, then the jingle once; "♪ Sound when delivered"
   toggle; installer music + checkbox.
 - **Updates**: balloon → download % → silent install → tray back; portable → portal;

@@ -10,8 +10,9 @@ Playwright Chromium at the window's size, feeds it every sample view produced by
 best practice) on each; with reduced motion so nothing moves. The screens include the legal
 (terms acceptance) screen and every `hoppyw dialog` page (`sendui::dialog::sample_views`); the
 keyboard checks cover the device list, the legal boxes, Enter = Decline on the accept question,
-the radio groups of "open a link", the "don't ask again until Hoppy closes" checkbox and the
-"Connect an AI" checkboxes (`ai_clients`); the six legal pages are audited too, as the window serves them
+the radio groups of "open a link", the "don't ask again until Hoppy closes" checkbox, the
+"Connect an AI" checkboxes (`ai_clients`) and the "Send text" page (`compose`: Enter is a new
+line, Ctrl+Enter = Next, Esc keeps a typed text, the counter); the six legal pages are audited too, as the window serves them
 (with the "back" link and their own CSP), in light and dark. `--shots DIR` also saves
 `send-ui-chromium-<lang>-<theme>-<screen>.png` (and `legal-page-<lang>-<page>-<scheme>.png`).
 Exits 1 on any violation.
@@ -115,7 +116,7 @@ def main() -> int:
                             for v in res["violations"] for n in v["nodes"]]
                 # Keyboard: something is focused, and it is a button (legal: the first checkbox).
                 focus = page.evaluate("document.activeElement && document.activeElement.tagName")
-                want = "INPUT" if item["view"]["screen"] == "legal" else "BUTTON"
+                want = {"legal": "INPUT", "compose": "TEXTAREA"}.get(item["view"]["screen"], "BUTTON")
                 if focus != want:
                     problems.append(("focus", item["name"], f"focus on {focus}, not {want}"))
                 if shots:
@@ -138,6 +139,29 @@ def main() -> int:
             failures += 1
         else:
             print("✓ keyboard: ↓ Enter picks the 2nd device, Esc asks to close")
+        # "Send text": labelled fields, the text area focused; Enter = new line, Esc with a
+        # text does nothing, Ctrl+Enter sends name + text in one message; the counter follows.
+        compose = next(i for i in data["views"] if i["name"] == "compose")
+        page.evaluate("v => { window.__sent = []; hoppy.render({...v, screen: 'dialog'}); hoppy.render(v); }",
+                      compose["view"])
+        labels = page.evaluate("""() => ['compose-name', 'compose-text'].map(id =>
+            (document.querySelector('label[for="' + id + '"]') || {}).textContent || '')""")
+        focus = page.evaluate("document.activeElement && document.activeElement.dataset.key")
+        page.keyboard.type("riga 1")
+        page.keyboard.press("Enter")
+        page.keyboard.type("è 🐰")
+        page.keyboard.press("Escape")
+        counter = page.evaluate("document.getElementById('compose-count').textContent")
+        page.keyboard.press("Control+Enter")
+        sent = page.evaluate("window.__sent")
+        want = [json.dumps({"t": "compose", "name": "", "text": "riga 1\nè 🐰"}, ensure_ascii=False,
+                           separators=(",", ":"))]
+        if (not all(x.strip() for x in labels) or focus != "compose:text" or sent != want
+                or not counter.startswith("10 ")):
+            print(f"✗ keyboard (compose): labels {labels}, focus {focus}, counter {counter!r}, sent {sent}")
+            failures += 1
+        else:
+            print("✓ keyboard (compose): labelled fields, Enter = new line, Esc keeps the text, Ctrl+Enter sends")
         # Legal screen: Space ticks the focused box; "Accept" stays disabled until Rust says
         # every box is ticked (here: never, the stub does not answer).
         legal = next(i for i in data["views"] if i["name"] == "legal")

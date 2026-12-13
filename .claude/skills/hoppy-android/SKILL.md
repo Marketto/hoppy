@@ -35,6 +35,7 @@ Two modules in `apps/android/`:
     holds bar lengths and fade curves. Hooks: `SendActivity` (`transferStarted/Ended`),
     `ThemePickerActivity` (`preview`), menu item *Music*. Rules in `docs/design/themes.md`.
   - `ui/MainActivity.kt` (home), `ui/SendActivity.kt` (share target + picker), `ui/Common.kt`
+  - `ui/TextActivity.kt` + pure `ui/TextNote.kt` ("Send text": text → private `.txt` in `cacheDir/hoppy-text/<uuid>/`, deleted when `SendActivity` closes; shared plain text opens it)
     (`ThemedActivity`, `PeerAdapter`, `UriSource`, `Format`). Home mascot moods via the pure
     `ui/theme/MoodClock.kt` (+ test): WOW ~3 s on an arrival (or once if the home opens ≤ 30 s
     later), SLEEP after 2 idle minutes (touch, key, transfer, new device wake him); no sleep on

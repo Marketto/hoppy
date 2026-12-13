@@ -51,7 +51,7 @@ use objc2_user_notifications::{
     UNUserNotificationCenterDelegate,
 };
 
-use crate::platform::{COLLECT_MAX_FILES, HttpSink, MenuItem, TooManyFiles, TrayEvent};
+use crate::platform::{COLLECT_MAX_FILES, HttpSink, MenuItem, TextPrompt, TooManyFiles, TrayEvent};
 use crate::verify::{DialogLive, DialogView, LIVE_POLL};
 use crate::{diag, gui};
 
@@ -665,6 +665,12 @@ pub fn signal_existing(_window_title: &str) -> bool {
 }
 
 // ---------------------------------------------------------------- dialogs
+
+/// "Send text" has no native fallback on macOS (WKWebView is always there: the send window
+/// only fails when no window can open at all).
+pub fn prompt_text(_title: &str, _text: &str, _name: &str, _default: &str) -> TextPrompt {
+    TextPrompt::Unavailable
+}
 
 /// Error box. Blocks until closed; any thread (runs on the main thread).
 pub fn message_box_error(title: &str, body: &str) {

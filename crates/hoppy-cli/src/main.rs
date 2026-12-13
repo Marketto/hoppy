@@ -187,9 +187,17 @@ enum MsgAction {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Send files, picking the destination from nearby devices.
+    /// Send files (or a text, as a text file), picking the destination from nearby devices.
     Send {
         files: Vec<PathBuf>,
+        /// Send this text as a text file instead of files ("-" = read it from stdin, as is).
+        /// The other device asks and saves it like any file. At most 1 MiB of UTF-8.
+        #[arg(long, conflicts_with = "files", allow_hyphen_values = true)]
+        text: Option<String>,
+        /// File name for --text (default: note-YYYY-MM-DD-HHMM.txt, "nota-…" in Italian;
+        /// cleaned like the receiver does, ".txt" added when there is no extension).
+        #[arg(long)]
+        name: Option<String>,
         /// Destination: device name, id, or IP[:PORT]. Omit to pick interactively.
         #[arg(long)]
         to: Option<String>,
@@ -450,6 +458,24 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Mcp { .. } => return Ok(hoppy::mcp::serve_stdio()?),
         Command::Send {
+            text: None,
+            name: Some(_),
+            ..
+        } => bail!("--name is the file name of --text"),
+        Command::Send {
+            text: Some(text),
+            name,
+            to,
+            link,
+            channel,
+            ..
+        } if link.is_some() || channel.is_some() => {
+            let to = link
+                .or(to)
+                .context("--channel needs --to DEVICE (or --link)")?;
+            return cmd_send_text_on_link(&read_text(text)?, name.as_deref(), &to, channel);
+        }
+        Command::Send {
             files,
             link: Some(link),
             channel,
@@ -478,18 +504,31 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Send {
             files,
+            text,
+            name,
             to,
             wait,
             no_direct,
             ..
-        } => cmd_send(
-            &loaded_local(&identity)?,
-            &seeds,
-            files,
-            to,
-            wait,
-            no_direct,
-        ),
+        } => {
+            // `--text`: a private temporary file, deleted when this block ends (sent or not).
+            let text_file = match text {
+                Some(text) => Some(text_file(&read_text(text)?, name.as_deref())?),
+                None => None,
+            };
+            let files = match &text_file {
+                Some(f) => vec![f.path().to_path_buf()],
+                None => files,
+            };
+            cmd_send(
+                &loaded_local(&identity)?,
+                &seeds,
+                files,
+                to,
+                wait,
+                no_direct,
+            )
+        }
         Command::Receive {
             dir,
             yes,
@@ -1141,6 +1180,62 @@ fn cmd_send_on_link(files: Vec<PathBuf>, link: &str, channel: Option<&str>) -> R
     Ok(())
 }
 
+/// `--text TEXT`, or stdin for `-` (exactly as given: line breaks and the last newline kept).
+fn read_text(arg: String) -> Result<String> {
+    if arg != "-" {
+        return Ok(arg);
+    }
+    read_text_from(io::stdin().lock())
+}
+
+/// At most [`hoppy::textfile::MAX_TEXT_BYTES`] + 1 bytes are read, so an endless or huge
+/// standard input is refused without filling memory.
+fn read_text_from(input: impl io::Read) -> Result<String> {
+    let max = hoppy::textfile::MAX_TEXT_BYTES;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(input, max as u64 + 1), &mut buf)
+        .context("--text -: cannot read standard input")?;
+    if buf.len() > max {
+        bail!("--text -: standard input is more than 1 MiB: send it as a file");
+    }
+    String::from_utf8(buf).context("--text -: standard input is not UTF-8 text")
+}
+
+/// `hoppy send --text`: the text as a file in a private temporary folder (see
+/// `hoppy::textfile`).
+fn text_file(text: &str, name: Option<&str>) -> Result<hoppy::textfile::TextFile> {
+    let default = hoppy::textfile::default_name_now();
+    let file = hoppy::textfile::TextFile::create(name.unwrap_or(""), text, &default)?;
+    println!("📝 {} ({})", file.name(), human(file.len()));
+    Ok(file)
+}
+
+/// `hoppy send --text … --link L` / `--to DEVICE --channel C`: through the running receiver
+/// (`send_text`), which makes the file and sends it on the link if there is one.
+fn cmd_send_text_on_link(
+    text: &str,
+    name: Option<&str>,
+    to: &str,
+    channel: Option<String>,
+) -> Result<()> {
+    // Checked here too: a clear error before connecting (and before a 1 MiB request).
+    hoppy::textfile::check_text(text)?;
+    let client = control::Client::connect()?;
+    let reply = client.request(serde_json::json!({"cmd": "send_text", "to": to,
+        "text": text, "name": name, "channel": channel, "requested_by": "cli"}))?;
+    println!(
+        "✓ Delivered {} to {}{}",
+        display_file_name(reply["name"].as_str().unwrap_or("")),
+        display_name(reply["device_name"].as_str().unwrap_or("")),
+        if reply["via"] == "link" {
+            " (on the link)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
 /// " (channel NAME)" for a message on a channel (spec §8.5), "" for the default one.
 fn channel_note(channel: &str) -> String {
     if hoppy_core::protocol::is_valid_channel(channel) {
@@ -1530,6 +1625,49 @@ mod tests {
         Cli::try_parse_from(std::iter::once("hoppy").chain(args.iter().copied()))
             .unwrap()
             .command
+    }
+
+    #[test]
+    fn stdin_text_is_capped() {
+        let max = hoppy::textfile::MAX_TEXT_BYTES;
+        assert_eq!(read_text_from("ciao 👋".as_bytes()).unwrap(), "ciao 👋");
+        assert_eq!(
+            read_text_from(vec![b'a'; max].as_slice()).unwrap().len(),
+            max
+        );
+        let err = read_text_from(std::io::repeat(b'a'))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1 MiB"), "{err}");
+        assert!(read_text_from(&[0xff, 0xfe][..]).is_err());
+    }
+
+    #[test]
+    fn send_text_arguments() {
+        let Command::Send {
+            files, text, name, ..
+        } = parse(&["send", "--text", "-", "--name", "a.md", "--to", "PC"])
+        else {
+            panic!()
+        };
+        assert!(files.is_empty());
+        assert_eq!(
+            (text.as_deref(), name.as_deref()),
+            (Some("-"), Some("a.md"))
+        );
+        let Command::Send { text, .. } = parse(&["send", "--text", "-x fine", "--link", "L"])
+        else {
+            panic!()
+        };
+        assert_eq!(text.as_deref(), Some("-x fine"));
+        let bad = |a: &[&str]| {
+            Cli::try_parse_from(std::iter::once("hoppy").chain(a.iter().copied())).is_err()
+        };
+        assert!(bad(&["send", "--text", "x", "file.txt"]), "text or files");
+        // --name without --text: refused before anything else runs.
+        let cli = Cli::try_parse_from(["hoppy", "send", "--name", "a.txt", "file.txt"]).unwrap();
+        let e = run(cli).unwrap_err();
+        assert!(e.to_string().contains("--name"), "{e}");
     }
 
     #[test]

@@ -89,6 +89,7 @@ targets:
       - path: Tests
       - path: Shared/HoppyCore.swift
       - path: Shared/Legal.swift
+      - path: Shared/TextNote.swift
       - path: Hoppy/Legal
         type: folder
         buildPhase: resources

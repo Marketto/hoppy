@@ -18,10 +18,12 @@ import app.hoppy.legal.LegalVersion
 import app.hoppy.security.Security
 import app.hoppy.ui.RecentTarget
 import app.hoppy.ui.ShareTargets
+import app.hoppy.ui.TextActivity
 import app.hoppy.ui.theme.HoppyTheme
 import app.hoppy.update.Updater
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.concurrent.thread
 
 class HoppyApp : Application() {
     override fun onCreate() {
@@ -48,6 +50,9 @@ class HoppyApp : Application() {
         Security.warm(this)
         Music.init(this)
         Updater.init(this)
+        // Unsent texts left by a killed process ("Send text"): deleted once, off the main thread.
+        val app = this
+        thread(name = "hoppy-text-prune") { TextActivity.store(app).pruneOnce() }
     }
 
     override fun onTrimMemory(level: Int) {

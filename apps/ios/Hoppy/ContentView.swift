@@ -1,5 +1,6 @@
-// The one screen: mascot on top, "Pronto a ricevere", nearby devices, "Invia file"; the
-// incoming-offer sheet with the verification code (spec §7), KeyChanged alert.
+// The one screen: mascot on top, "Pronto a ricevere", nearby devices, "Invia file" (and the
+// secondary "Invia testo": TextNoteView, the text goes as a .txt file); the incoming-offer
+// sheet with the verification code (spec §7), KeyChanged alert.
 import PhotosUI
 import QuickLook
 import SwiftUI
@@ -14,6 +15,7 @@ struct ContentView: View {
     @State private var chooseSource = false
     @State private var showFiles = false
     @State private var showPhotos = false
+    @State private var showText = false
     /// Device tapped in the home list: the picked files go straight to it.
     @State private var target: HoppyPeer? = nil
     @State private var preview: [URL] = []
@@ -59,6 +61,7 @@ struct ContentView: View {
         .confirmationDialog(L("send_files"), isPresented: $chooseSource, titleVisibility: .visible) {
             Button(L("pick_files")) { showFiles = true }
             Button(L("pick_photos")) { showPhotos = true }
+            Button(L("pick_text")) { showText = true }
             Button(L("cancel"), role: .cancel) { target = nil }
         }
         .sheet(isPresented: $showFiles) {
@@ -71,6 +74,14 @@ struct ContentView: View {
                 Outbox.stage(providers) { urls in picked(urls) }
             }
             .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showText, onDismiss: { target = nil }) {
+            // «Avanti» stages the .txt in the outbox; then the usual device picker / send
+            // (Outbox.remove after the send or on cancel).
+            TextNoteView(palette: palette, onNext: { url in
+                showText = false
+                picked([url])
+            }, onCancel: { showText = false })
         }
         .sheet(isPresented: Binding(get: { !model.pendingFiles.isEmpty && !model.needsLegal }, set: { if !$0 { model.cancelPending() } })) {
             DeviceSheet(files: model.pendingFiles).environmentObject(model)
@@ -197,6 +208,16 @@ struct ContentView: View {
                 Label(L("send_files"), systemImage: "paperplane.fill")
             }
             .buttonStyle(HoppyButtonStyle(palette: palette))
+            Button {
+                target = nil
+                showText = true
+            } label: {
+                Label(L("send_text"), systemImage: "text.alignleft")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityHint(L("send_text_hint"))
             if let text = statusText {
                 Text(text)
                     .font(.subheadline.weight(.semibold))

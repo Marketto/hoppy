@@ -16,7 +16,8 @@
 //! navigation elsewhere (except the embedded legal pages; their `https://` links open in
 //! the system browser instead), new windows, devtools, zoom hotkeys, clipboard access and
 //! autoplay are off; IPC messages are only taken from our own page and are parsed by
-//! [`super::parse_action`] (anything unexpected is logged by kind and dropped).
+//! [`super::parse_action`] (anything unexpected is logged by kind and dropped), or, for the
+//! one larger message ("Send text"), by [`super::parse_text`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use wry::http::{Request, Response, StatusCode, header};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 use super::web;
-use super::{Action, Init, View, parse_action, script_call};
+use super::{Action, Init, TEXT_IPC_START, TextInput, View, parse_action, parse_text, script_call};
 use crate::diag;
 use crate::theme::Theme;
 
@@ -89,7 +90,7 @@ impl Waker {
 }
 
 /// What the handler is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
     /// The loop is about to start (the window is still hidden): start the workers.
     Started,
@@ -97,6 +98,8 @@ pub enum Input {
     Ready,
     /// A validated message from the page (the close button arrives as `Cancel`).
     Action(Action),
+    /// "Next" on the "Send text" page: the typed name and text ([`super::parse_text`]).
+    Text(TextInput),
     /// A worker called [`Waker::wake`].
     Wake,
 }
@@ -234,6 +237,16 @@ pub fn run_with(
         };
         match event {
             Event::UserEvent(UserEvent::Wake) => handler(&mut ctl, Input::Wake),
+            Event::UserEvent(UserEvent::Ipc(raw)) if raw.starts_with(TEXT_IPC_START) => {
+                match parse_text(&raw) {
+                    Some(text) if ctl.flags.ready => handler(&mut ctl, Input::Text(text)),
+                    Some(_) => {}
+                    None => diag::log(format!(
+                        "send window: ignored an invalid text ({} bytes)",
+                        raw.len()
+                    )),
+                }
+            }
             Event::UserEvent(UserEvent::Ipc(raw)) => match parse_action(&raw) {
                 Some(Action::Ready) => {
                     // Also after coming back from a legal page (the page loads again):

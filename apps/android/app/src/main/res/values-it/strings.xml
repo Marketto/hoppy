@@ -58,7 +58,19 @@
     <string name="auto_accept">Accetta automaticamente</string>
     <string name="auto_accept_warning">Chiunque sulla tua rete potrà inviarti file senza chiedere. Usalo solo su reti fidate.</string>
     <string name="platform_unknown">Dispositivo</string>
-    <string name="shared_text_file">Testo condiviso.txt</string>
+    <!-- "Invia testo" (ui/TextActivity.kt). -->
+    <string name="send_text">Invia testo</string>
+    <string name="text_name_label">Nome del file</string>
+    <string name="text_body_label">Testo</string>
+    <string name="text_body_hint">Scrivi o incolla il testo da inviare</string>
+    <string name="text_default_name">nota-%1$s.txt</string>
+    <string name="text_counter">%1$s di %2$s</string>
+    <string name="text_too_long">Troppo lungo: %1$s, il massimo è %2$s</string>
+    <string name="text_empty">Scrivi prima un testo</string>
+    <string name="text_next">Avanti</string>
+    <string name="text_write_failed">Impossibile preparare il testo: %1$s</string>
+    <string name="text_note_expired">Questo testo non c\'è più: scrivilo di nuovo</string>
+    <string name="text_too_big_to_share">Questo testo è troppo grande da condividere così: salvalo in un file e invia il file</string>
     <string name="channel_receiver">Ricezione</string>
     <string name="channel_incoming">File in arrivo</string>
     <string name="channel_done">File ricevuti</string>

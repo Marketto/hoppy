@@ -43,7 +43,8 @@ import app.hoppy.update.Updater
 import kotlin.concurrent.thread
 
 /**
- * Home: mascot, receive switch, nearby devices, "send files". Deliberately minimal. Active
+ * Home: mascot, receive switch, nearby devices, "send files" (+ the secondary "send text").
+ * Deliberately minimal. Active
  * links (docs/protocol.md §8) appear in a card with Close, plus the received messages; a
  * long press on a device (or the menu) opens the link screen. The mascot's mood follows
  * [MoodClock]: WOW when something arrives, SLEEP after 2 idle minutes, a touch wakes him.
@@ -120,6 +121,7 @@ class MainActivity : ThemedActivity() {
 
         b.peers.adapter = adapter
         b.sendButton.setOnClickListener { pickFor(null) }
+        b.sendTextButton.setOnClickListener { startActivity(TextActivity.intent(this)) }
         b.receiveSwitch.setOnCheckedChangeListener { _, checked ->
             if (checked == ReceiveService.running) return@setOnCheckedChangeListener
             springSwitch()

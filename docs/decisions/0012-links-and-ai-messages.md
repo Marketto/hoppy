@@ -225,3 +225,10 @@ Owner request: "make Hoppy easy to drive from any AI, safely".
 Consequences: an AI can see more (file names in the receive folder, the trust list), never do
 more without the human: every state change that matters to security (forget, verified) is a
 local question with "no" as the default.
+
+## Amendment (2026-12-13): AI `send_text`
+
+An AI's `send_text` is its own content, not a file from disk: no project-folder check. On an
+`auto` link it is sent like `send_message` (that is what `auto` means); on an `ask` link the
+local user confirms it, and "don't ask again until Hoppy closes" for texts is a separate
+allowance from the one for project files (neither silences the other).

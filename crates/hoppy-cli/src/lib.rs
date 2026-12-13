@@ -11,6 +11,7 @@
 //! local control channel (links, messages; ADR 0012), used by the `hoppy link|msg` CLI and by
 //! `mcp.rs` (`hoppy mcp`, the MCP server for AI clients); `claude_setup.rs` registers it with
 //! AI clients (Claude Code, Claude Desktop, Cursor, VS Code, Codex CLI, Gemini CLI, Windsurf).
+//! `textfile.rs` turns a typed text into a one-file transfer ("Send text", `hoppy send --text`).
 
 pub mod claude_setup;
 pub mod config;
@@ -30,6 +31,7 @@ pub mod macos;
 pub mod mcp;
 pub mod platform;
 pub mod sendui;
+pub mod textfile;
 pub mod theme;
 #[cfg(not(windows))]
 pub mod unix;

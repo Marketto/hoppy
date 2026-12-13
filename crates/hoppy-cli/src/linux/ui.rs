@@ -26,7 +26,7 @@ use anyhow::{Result, bail};
 use super::notify::{self, DEFAULT_ACTION, Note, Signal, Urgency};
 use super::sni::{Item, Sni};
 use super::{dialog, http, sound};
-use crate::platform::{COLLECT_MAX_FILES, HttpSink, MenuItem, TooManyFiles, TrayEvent};
+use crate::platform::{COLLECT_MAX_FILES, HttpSink, MenuItem, TextPrompt, TooManyFiles, TrayEvent};
 use crate::verify::{DialogLive, DialogView, LIVE_POLL};
 use crate::{diag, gui};
 
@@ -172,6 +172,16 @@ pub fn signal_existing(_window_title: &str) -> bool {
 }
 
 // ---------------------------------------------------------------- dialogs
+
+/// "Send text" without the send window: zenity/kdialog (an editable text box, then the file
+/// name with `default` filled in).
+pub fn prompt_text(title: &str, text_label: &str, name_label: &str, default: &str) -> TextPrompt {
+    match dialog::prompt_text(title, text_label, name_label, default) {
+        Some(Some((name, text))) => TextPrompt::Entered { name, text },
+        Some(None) => TextPrompt::Cancelled,
+        None => TextPrompt::Unavailable,
+    }
+}
 
 /// Error box (dialog, else notification, else stderr). Blocks until closed.
 pub fn message_box_error(title: &str, body: &str) {

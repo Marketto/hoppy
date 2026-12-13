@@ -123,6 +123,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 // A person may click: log it, never act on it.
                 Input::Action(a) => println!("action {a:?}"),
+                Input::Text(t) => println!("text: {} byte(s)", t.text.len()),
                 Input::Wake => {}
             }
         },

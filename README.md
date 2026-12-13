@@ -22,6 +22,10 @@ veloce (Wi-Fi locale, Wi-Fi diretto, Bluetooth, internet), in locale o in remoto
 | **macOS** (12 o successivo, Mac Intel dal 2015 e chip Apple) | Finder: tasto destro sui file → *Servizi → Invia con Hoppy*, file trascinati sull'icona di Hoppy, *Apri con → Hoppy*, o clic sul coniglietto → *Invia file…* | coniglietto nella barra dei menu, conferma *Rifiuta/Accetta* |
 | **iPhone / iPad** (iOS/iPadOS 15 o successivo, installazione con Sideloadly) | *Condividi → Hoppy* da Foto, File e altre app, o pulsante *Invia file* nell'app | con Hoppy aperto e *Pronto a ricevere* attivo, conferma *Rifiuta/Accetta*; i file finiscono in *File → Sul mio iPad → Hoppy* |
 
+Sui computer (Windows, Linux, Mac) c'è anche **Invia testo…** / *Send text…*: scrivi un testo
+e il nome del file, Hoppy lo manda come file di testo (con la solita conferma e la cifratura);
+da terminale `hoppy send --text "…" --name nota.txt`.
+
 Cinque temi animati da scegliere al primo avvio: **Purikura** (predefinito), **Showa**,
 **Manga** (proposto con il contrasto elevato), **Yume** e **Notte** (proposto con il tema scuro).
 

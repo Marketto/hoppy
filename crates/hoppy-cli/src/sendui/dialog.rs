@@ -632,6 +632,7 @@ pub const HOME_MESSAGES: u32 = 134;
 pub const HOME_OPEN: u32 = 135;
 pub const HOME_ABOUT: u32 = 136;
 pub const HOME_QUIT: u32 = 137;
+pub const HOME_SEND_TEXT: u32 = 138;
 /// Theme picked: `HOME_THEME_FIRST + index` in `Theme::ALL`.
 pub const HOME_THEME_FIRST: u32 = 140;
 
@@ -923,6 +924,7 @@ impl DialogFlow {
             Page::Home(p) => {
                 let mut b = vec![
                     choose(HOME_SEND, s.menu_send, true),
+                    choose(HOME_SEND_TEXT, s.menu_send_text, false),
                     choose(HOME_LINK, s.menu_link, false),
                 ];
                 // The tray's own texts ("Active links (2)…", "New messages (1)…").
@@ -2501,6 +2503,7 @@ mod tests {
             ids,
             [
                 HOME_SEND,
+                HOME_SEND_TEXT,
                 HOME_LINK,
                 HOME_MESSAGES,
                 HOME_OPEN,

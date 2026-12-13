@@ -8,8 +8,11 @@
 // Terms / privacy (docs/legal/README.md): the extension cannot read the app's acceptance (no
 // App Group), so it asks once itself with the same bundled Legal/ texts, stored in its own
 // defaults; its node starts only after that.
+// Plain text (Notes, Safari selection…, not a file) opens the "Invia testo" screen prefilled
+// (TextNoteView): «Avanti» writes it as a .txt in the outbox and it is sent like a file.
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 final class ShareViewController: UIViewController {
     private let model = ShareModel()
@@ -45,6 +48,8 @@ final class ShareViewController: UIViewController {
 final class ShareModel: ObservableObject {
     @Published private(set) var files: [URL] = []
     @Published private(set) var loading = true
+    /// Shared plain text waiting for a file name ("Invia testo" screen); nil otherwise.
+    @Published private(set) var textDraft: String?
     @Published private(set) var peers: [HoppyPeer] = []
     @Published private(set) var status: SendStatus = .idle
     @Published private(set) var security: HoppySecurity?
@@ -75,9 +80,84 @@ final class ShareModel: ObservableObject {
     func load(_ providers: [NSItemProvider]) {
         Outbox.clear() // leftovers of an extension killed mid-send
         if !needsLegal { startNode() }
+        if Self.isPlainText(providers) {
+            Self.loadText(providers) { [weak self] loaded in
+                switch loaded {
+                case .text(let text):
+                    self?.textDraft = text
+                    self?.loading = false
+                case .tooLong:
+                    self?.status = .failed(L("text_too_long"))
+                    self?.loading = false
+                case .notText:
+                    self?.stageFiles(providers) // e.g. a text file behind a file URL
+                }
+            }
+        } else {
+            stageFiles(providers)
+        }
+    }
+
+    private func stageFiles(_ providers: [NSItemProvider]) {
         Outbox.stage(providers) { [weak self] urls in
             self?.files = urls
             self?.loading = false
+        }
+    }
+
+    /// «Avanti» on the text screen: the staged .txt is what gets sent.
+    func useText(_ url: URL) {
+        files = [url]
+        textDraft = nil
+    }
+
+    /// Only text, no file behind it: every item is plain text and none is a file or media.
+    static func isPlainText(_ providers: [NSItemProvider]) -> Bool {
+        let media: [UTType] = [.fileURL, .image, .movie, .audio, .pdf]
+        return !providers.isEmpty && providers.allSatisfy { p in
+            p.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) &&
+                !media.contains { p.hasItemConformingToTypeIdentifier($0.identifier) }
+        }
+    }
+
+    enum LoadedText { case text(String), tooLong, notText }
+
+    /// The shared texts joined by a blank line, on the main queue. Each part is measured
+    /// before it is kept (Data: its byte count; String: its UTF-16 length first, which is
+    /// O(1), then UTF-8), so more than 1 MiB is refused without copying or decoding it.
+    private static func loadText(_ providers: [NSItemProvider], completion: @escaping (LoadedText) -> Void) {
+        var parts = [String?](repeating: nil, count: providers.count)
+        var tooLong = false
+        let group = DispatchGroup()
+        let lock = NSLock()
+        let max = TextNote.maxBytes
+        for (i, p) in providers.enumerated() {
+            group.enter()
+            p.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                var text: String?
+                var big = false
+                if let s = item as? String {
+                    big = (s as NSString).length > max || s.utf8.count > max
+                    if !big { text = s }
+                } else if let a = item as? NSAttributedString {
+                    big = a.length > max || a.string.utf8.count > max
+                    if !big { text = a.string }
+                } else if let d = item as? Data {
+                    big = d.count > max
+                    if !big { text = String(data: d, encoding: .utf8) }
+                }
+                lock.lock()
+                parts[i] = text
+                if big { tooLong = true }
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if tooLong { return completion(.tooLong) }
+            if parts.contains(where: { $0 == nil }) { return completion(.notText) }
+            let joined = parts.compactMap { $0 }.joined(separator: "\n\n")
+            completion(TextNote.byteCount(joined) > max ? .tooLong : .text(joined))
         }
     }
 
@@ -214,6 +294,8 @@ struct ShareView: View {
             }
             .navigationViewStyle(.stack)
             .tint(palette.accent)
+        } else if let draft = model.textDraft {
+            TextNoteView(text: draft, palette: palette, onNext: { model.useText($0) }, onCancel: { model.cancel() })
         } else {
             sendScreen(palette)
         }

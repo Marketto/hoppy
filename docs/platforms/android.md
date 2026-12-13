@@ -40,6 +40,23 @@
 - *Send files* on the home screen opens the system document picker and hands the URIs to
   `SendActivity` as `ACTION_SEND` / `ACTION_SEND_MULTIPLE` (EXTRA_STREAM + ClipData + read
   grant), the same shape as an external share.
+- *Send text* (text button under *Send files*; `ui/TextActivity.kt`, `layout/activity_text.xml`)
+  sends a typed text as an ordinary `.txt` file transfer (no wire change): a file name field
+  (empty = `note-YYYY-MM-DD-HHMM.txt`, Italian `nota-…`) and a multi-line text with a size
+  counter, at most 1 MiB of UTF-8; *Next* opens the usual device picker. The name is trimmed,
+  line breaks/tabs become spaces, `/` and `\` become `_`, it goes through the §4 sanitizer
+  (so it is exactly what the receiver keeps) and gets `.txt` when it has no extension. The
+  text is written off the main thread to a private `cache/hoppy-text/<random uuid>/<name>`
+  (`ui/TextNote.kt`, pure, `TextNoteTest`); `SendActivity` gets only that id plus the
+  in-process token (`SendActivity.noteIntent`, it is exported) and deletes the directory when
+  it closes (sent or not). Back from the picker the text is still there; after a delivery both
+  screens close. Leftovers of a killed process are deleted once at app start, before the first
+  new text is written. Texts over 64 KB are not put in the saved instance state (binder limit):
+  they survive rotation/theme changes in memory, not process death.
+- Plain text shared by another app (`ACTION_SEND` with `EXTRA_TEXT` and no `EXTRA_STREAM`)
+  opens *Send text* prefilled (`EXTRA_SUBJECT`, if any, → file name) instead of sending a
+  fixed-name file; a sharing shortcut's device travels along and is still only a preselection
+  checked against recent targets. A caption shared together with files is ignored, as before.
 - Shared URIs: only other apps' `content:` URIs are read; `file:` URIs and our own
   providers (`app.hoppy*`, also `<user>@app.hoppy…`) are refused (`ui/SafeText.kt`).
   Provider `DISPLAY_NAME`s go through the §4 sanitizer; unknown-size streams are copied to
